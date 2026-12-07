@@ -7,16 +7,16 @@
 //! refused and rolled back, and the message names Live mode as the way to work on it.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use digiplot_core::{
-    CropRegion, DetectedAxes, History, IoError, OpOutcome, Operation, ProjectFile, ProjectState,
-    RgbaImage, apply_with_image, detect_axes, digitise_command, image_colours, render_agent_view,
-    save_export, save_overlay,
+    CropRegion, DetectedAxes, History, IoError, OpOutcome, Operation, ProjectFile, RgbaImage,
+    apply_with_image, detect_axes, image_colours,
 };
 
-use crate::tools::{ExecResult, Executor, Exported, ProjectInfo, Saved, Step, View, ViewRequest};
+use crate::tools::{
+    ExecResult, Executor, Exported, Mode, ProjectInfo, Saved, Step, View, ViewRequest,
+};
 
 /// One open Project.
 struct Session {
@@ -28,9 +28,8 @@ struct Session {
 impl Session {
     fn info(&self, note: Option<String>) -> ProjectInfo {
         ProjectInfo {
-            folder: self.file.folder().to_path_buf(),
-            state: ProjectState::of(&self.history),
             note,
+            ..ProjectInfo::new(self.file.folder(), &self.history)
         }
     }
 
@@ -126,6 +125,10 @@ impl Headless {
 }
 
 impl Executor for Headless {
+    fn mode(&self) -> Mode {
+        Mode::Headless
+    }
+
     fn open_project(&mut self, folder: &Path) -> ExecResult<ProjectInfo> {
         let folder = absolute(folder);
         let key = key(&folder);
@@ -183,19 +186,7 @@ impl Executor for Headless {
 
     fn view(&mut self, request: ViewRequest) -> ExecResult<View> {
         let s = self.session()?;
-        let (image, info) = render_agent_view(
-            s.history.project(),
-            &s.image,
-            request.region,
-            request.zoom,
-            request.max_size,
-        )
-        .map_err(|e| format!("no view: {e}"))?;
-        let mut png = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(|e| format!("cannot encode the view as PNG: {e}"))?;
-        Ok(View { png, info })
+        View::render(s.history.project(), &s.image, request)
     }
 
     fn detect_axes(&mut self, region: Option<CropRegion>) -> ExecResult<DetectedAxes> {
@@ -254,16 +245,7 @@ impl Executor for Headless {
                 s.file.folder().to_path_buf(),
             )));
         }
-        let project = s.history.project();
-        let folder = s.file.folder();
-        let export = save_export(project, folder).map_err(|e| e.to_string())?;
-        let overlay =
-            save_overlay(project, folder).map_err(|e| format!("cannot write the Overlay: {e}"))?;
-        Ok(Exported {
-            digitise_command: digitise_command(project, &export),
-            export,
-            overlay,
-        })
+        Exported::write(s.history.project(), s.file.folder())
     }
 }
 

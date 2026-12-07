@@ -8,21 +8,28 @@
 //! [`History`], so it can be undone, and a Project is saved back into its own folder. The
 //! interaction rules live in `state.rs` (pure, unit-tested); this file wires them to the window.
 //!
-//! `digiplot [<name>.digiplot]` opens the given Project folder at start.
+//! `digiplot [<name>.digiplot]` opens the given Project folder at start. With
+//! `--control [<port>]` (default 7994) the window also listens on 127.0.0.1 for
+//! `digiplot-mcp --connect <port>` (Live mode, ADR 0005): each request runs on the UI thread
+//! through the History, as a user's edit would (`control.rs`).
 
+mod control;
 mod settings;
 mod state;
 mod view;
 
 use std::cell::RefCell;
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
+use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, History, Project, ProjectError,
-    digitise_command, export_file_name, format_value, overlay_file_name, save_export, save_overlay,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, History, IoError, Project,
+    ProjectError, ProjectFile, digitise_command, export_file_name, format_value, overlay_file_name,
+    save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::{
@@ -38,9 +45,10 @@ use view::{
 
 slint::include_modules!();
 
-/// An open Project: its folder, its History, the state last saved, and the view of its image.
+/// An open Project: its folder (with the stamp of `project.json` as last read or written, for
+/// the two-writer guard), its History, the state last saved, and the view of its image.
 struct Session {
-    folder: PathBuf,
+    file: ProjectFile,
     history: History,
     saved: Project,
     view: View,
@@ -56,6 +64,26 @@ struct Session {
 }
 
 impl Session {
+    /// A Project as opened or created, with its image decoded.
+    fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
+        let image = project.load_image(file.folder())?.to_rgba8();
+        let (w, h) = image.dimensions();
+        Ok(Self {
+            file,
+            history: History::new(project.clone()),
+            saved: project,
+            view: View::new(f64::from(w), f64::from(h)),
+            auto_fit: true,
+            image,
+            image_colours: Vec::new(),
+            colours_for: None,
+        })
+    }
+
+    fn folder(&self) -> &Path {
+        self.file.folder()
+    }
+
     fn project(&self) -> &Project {
         self.history.project()
     }
@@ -145,6 +173,8 @@ struct App {
     /// Recent Projects as last pushed to the menu.
     shown_recent: Option<Vec<PathBuf>>,
     refresh_hex: bool,
+    /// The Control port the window listens on (`--control`), shown in the title.
+    control_port: Option<u16>,
     models: Models,
 }
 
@@ -178,6 +208,7 @@ impl App {
             shown_hex: None,
             shown_recent: None,
             refresh_hex: false,
+            control_port: None,
             models: Models::new(),
         }
     }
@@ -921,7 +952,7 @@ impl App {
         let Some(s) = &self.session else {
             return;
         };
-        match save_export(s.project(), &s.folder) {
+        match save_export(s.project(), s.folder()) {
             Ok(path) => self.info(format!("Exported {}.", path.display())),
             Err(e) => self.error(e.to_string()),
         }
@@ -931,7 +962,7 @@ impl App {
         let Some(s) = &self.session else {
             return;
         };
-        match save_overlay(s.project(), &s.folder) {
+        match save_overlay(s.project(), s.folder()) {
             Ok(path) => self.info(format!("Overlay written to {}.", path.display())),
             Err(e) => self.error(format!("Could not write the Overlay: {e}")),
         }
@@ -1010,17 +1041,95 @@ impl App {
         }
     }
 
-    fn save(&mut self) {
+    /// Save `project.json` through the two-writer guard; `overwrite` writes over a file changed
+    /// on disk, which only the user may agree to ([`Ctx::save`] asks).
+    fn save(&mut self, overwrite: bool) {
         let Some(s) = &mut self.session else {
             return;
         };
-        let folder = s.folder.display().to_string();
-        match s.project().save(&s.folder) {
+        let folder = s.folder().display().to_string();
+        let project = s.project().clone();
+        let result = if overwrite {
+            s.file.save_overwriting(&project)
+        } else {
+            s.file.save_checked(&project)
+        };
+        match result {
             Ok(()) => {
-                s.saved = s.project().clone();
+                s.saved = project;
                 self.info(format!("Saved {folder}."));
             }
+            Err(IoError::ChangedOnDisk(_)) => self.error(format!(
+                "Not saved: project.json in {folder} changed on disk just now. Save again to choose whether to overwrite it."
+            )),
             Err(e) => self.error(format!("Could not save {folder}: {e}")),
+        }
+    }
+
+    /// Show the Session just made current (opened or created, by the user or the agent): its
+    /// image, a fitted view, Navigate mode and a fresh selection.
+    fn show_session(&mut self, ui: &AppWindow, message: String) {
+        let Some(s) = &self.session else {
+            return;
+        };
+        let (w, h) = s.image.dimensions();
+        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(s.image.as_raw(), w, h);
+        ui.set_source(Image::from_rgba8(pixels));
+        let mut selection = Selection::default();
+        selection.normalise(s.project());
+        let remembered = s.folder().to_path_buf();
+        self.mode = state::Mode::Navigate;
+        self.eyedropper = false;
+        self.drag = Drag::None;
+        self.cursor = None;
+        self.pointer = None;
+        self.selection = selection;
+        self.calibrate = Calibrate::default();
+        self.force_cal_values = true;
+        self.clear_dataset_name = true;
+        self.shown_fields = None;
+        self.frame(ui);
+        self.info(message);
+        self.remember_folder(&remembered);
+    }
+
+    /// Follow what an agent's request did (see [`control::dispatch`]), as after the user's own
+    /// edit, undo or Open.
+    fn after_agent(&mut self, ui: &AppWindow, change: control::Change, status: Option<String>) {
+        match change {
+            control::Change::None => {}
+            control::Change::Loaded => {
+                self.show_session(ui, status.unwrap_or_default());
+                return;
+            }
+            control::Change::Edited { crop, calibration } => {
+                // A drag in progress holds indexes the agent may just have changed: drop it.
+                self.drag = Drag::None;
+                // Indexes may now name other Points: drop the selected one.
+                self.selection.point = None;
+                if let Some(s) = &self.session {
+                    self.selection.normalise(s.project());
+                    if calibration {
+                        let cal = &s.project().calibration;
+                        if self.mode == state::Mode::Calibrate {
+                            self.calibrate.after_history(cal);
+                        } else if self
+                            .calibrate
+                            .slot
+                            .is_some_and(|slot| cal.point(slot).is_none())
+                        {
+                            self.calibrate.slot = None;
+                        }
+                        self.force_cal_values = true;
+                    }
+                }
+                if crop {
+                    self.frame(ui);
+                }
+            }
+        }
+        if let Some(status) = status {
+            self.info(status);
         }
     }
 }
@@ -1228,6 +1337,12 @@ fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Project>) {
     ui.set_meta_x(state::choice_index(&meta, MetaField::XCondition));
 }
 
+/// The window title's note that an agent can drive the window.
+fn port_tag(port: Option<u16>) -> String {
+    port.map(|p| format!(" (control port {p})"))
+        .unwrap_or_default()
+}
+
 /// Copy the App's state into the window (everything but the image itself).
 fn push(ui: &AppWindow, app: &mut App) {
     ui.set_status(app.status.as_str().into());
@@ -1265,7 +1380,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     }
 
     let Some(s) = &app.session else {
-        ui.set_window_title("digiplot".into());
+        ui.set_window_title(format!("digiplot{}", port_tag(app.control_port)).into());
         ui.set_has_project(false);
         ui.set_has_crop(false);
         ui.set_show_crop(false);
@@ -1298,11 +1413,13 @@ fn push(ui: &AppWindow, app: &mut App) {
     };
     let p = s.project();
     let dirty = if s.is_dirty() { "*" } else { "" };
-    ui.set_window_title(format!("{}{dirty} - digiplot", p.name).into());
+    ui.set_window_title(
+        format!("{}{dirty} - digiplot{}", p.name, port_tag(app.control_port)).into(),
+    );
     ui.set_has_project(true);
     ui.set_can_undo(s.history.can_undo());
     ui.set_can_redo(s.history.can_redo());
-    ui.set_project_folder(s.folder.display().to_string().into());
+    ui.set_project_folder(s.folder().display().to_string().into());
     ui.set_image_info(format!("{} × {} px", p.image_width, p.image_height).into());
     ui.set_crop_info(crop_text(p.crop).into());
     ui.set_has_crop(p.crop.is_some());
@@ -1455,7 +1572,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     sync(&app.models.points, rows);
 
     // Export.
-    let export_path = s.folder.join(export_file_name(p));
+    let export_path = s.folder().join(export_file_name(p));
     ui.set_digitise_command(digitise_command(p, &export_path).into());
     ui.set_export_names(
         format!(
@@ -1563,8 +1680,8 @@ impl Ctx {
                 parent
             }
         };
-        match Project::create(&image, &parent) {
-            Ok((project, folder)) => self.load(project, folder, "Created"),
+        match ProjectFile::create(&image, &parent) {
+            Ok((file, project)) => self.load(file, project, "Created"),
             Err(e) => self.update(move |_, app| {
                 app.error(format!(
                     "Could not create a Project from {} in {}: {e}",
@@ -1601,8 +1718,8 @@ impl Ctx {
     }
 
     fn open_folder(&self, folder: PathBuf) {
-        match Project::open(&folder) {
-            Ok(project) => self.load(project, folder, "Opened"),
+        match ProjectFile::open(&folder) {
+            Ok((file, project)) => self.load(file, project, "Opened"),
             Err(e) => self.update(move |_, app| {
                 app.forget_folder(&folder);
                 app.error(format!("Could not open {}: {e}", folder.display()))
@@ -1628,52 +1745,136 @@ impl Ctx {
     }
 
     /// Show a Project: decode its image, reset the History, the view and the selection.
-    fn load(&self, project: Project, folder: PathBuf, verb: &'static str) {
-        let decoded = match project.load_image(&folder) {
-            Ok(image) => image.to_rgba8(),
-            Err(e) => {
-                self.update(move |_, app| {
-                    app.forget_folder(&folder);
-                    app.error(format!(
-                        "Could not read the image of {}: {e}",
-                        folder.display()
-                    ))
-                });
+    fn load(&self, file: ProjectFile, project: Project, verb: &'static str) {
+        let folder = file.folder().to_path_buf();
+        match Session::new(file, project) {
+            Ok(session) => self.update(move |ui, app| {
+                app.session = Some(session);
+                app.show_session(ui, format!("{verb} {}.", folder.display()));
+            }),
+            Err(e) => self.update(move |_, app| {
+                app.forget_folder(&folder);
+                app.error(format!(
+                    "Could not read the image of {}: {e}",
+                    folder.display()
+                ))
+            }),
+        }
+    }
+
+    /// Save; when `project.json` changed on disk since it was opened or saved (an agent working
+    /// on the folder, another digiplot window), ask before overwriting it.
+    fn save(&self) {
+        let check = {
+            // As in `update`: if the App is borrowed (a callback in progress), save right after.
+            let Ok(app) = self.app.try_borrow() else {
+                let c = self.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || c.save());
                 return;
-            }
+            };
+            app.session
+                .as_ref()
+                .map(|s| (s.file.changed_on_disk(), s.folder().display().to_string()))
         };
-        let remembered = folder.clone();
-        let (w, h) = decoded.dimensions();
-        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(decoded.as_raw(), w, h);
-        self.update(move |ui, app| {
-            ui.set_source(Image::from_rgba8(pixels));
-            let message = format!("{verb} {}.", folder.display());
-            let mut selection = Selection::default();
-            selection.normalise(&project);
-            app.session = Some(Session {
-                folder,
-                history: History::new(project.clone()),
-                saved: project,
-                view: View::new(f64::from(w), f64::from(h)),
-                auto_fit: true,
-                image: decoded,
-                image_colours: Vec::new(),
-                colours_for: None,
-            });
-            app.mode = state::Mode::Navigate;
-            app.eyedropper = false;
-            app.drag = Drag::None;
-            app.cursor = None;
-            app.pointer = None;
-            app.selection = selection;
-            app.calibrate = Calibrate::default();
-            app.force_cal_values = true;
-            app.clear_dataset_name = true;
-            app.shown_fields = None;
-            app.frame(ui);
-            app.info(message);
-            app.remember_folder(&remembered);
+        let Some((changed, folder)) = check else {
+            return;
+        };
+        match changed {
+            Ok(false) => self.update(|_, app| app.save(false)),
+            Ok(true) if self.confirm_overwrite(&folder) => self.update(|_, app| app.save(true)),
+            Ok(true) => self.update(move |_, app| {
+                app.info(format!(
+                    "Not saved: project.json in {folder} was changed by another program, and stays as it is. Reopen the Project to see that version (this window's changes would be lost), or save again to overwrite it."
+                ))
+            }),
+            Err(e) => self.update(move |_, app| {
+                app.error(format!("Could not check project.json in {folder}: {e}"))
+            }),
+        }
+    }
+
+    /// Ask whether to write over a `project.json` another program changed.
+    fn confirm_overwrite(&self, folder: &str) -> bool {
+        let mut dialog = MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title("project.json changed on disk")
+            .set_description(format!(
+                "project.json in {folder} was changed by another program since you opened or last saved it (an agent working on the folder, or another digiplot window).\n\nOverwrite it with what this window shows? Their changes in the file would be lost. No leaves the file as it is and keeps this window's changes unsaved."
+            ))
+            .set_buttons(MessageButtons::YesNo);
+        if let Some(ui) = self.ui.upgrade() {
+            dialog = dialog.set_parent(&ui.window().window_handle());
+        }
+        dialog.show() == MessageDialogResult::Yes
+    }
+
+    /// Run one Control port request on the UI thread (see [`control::dispatch`]): change the
+    /// Project through its History, refresh the window, and send the reply back. Never shows a
+    /// dialog: what would need the user's consent is refused with a message for the agent.
+    fn agent(&self, request: Request, reply: mpsc::Sender<Reply>) {
+        let Some(ui) = self.ui.upgrade() else {
+            let _ = reply.send(Reply::Error("the digiplot window is closed".into()));
+            return;
+        };
+        // As in `update`: if the App is borrowed (a callback in progress), run right after.
+        let Ok(mut app) = self.app.try_borrow_mut() else {
+            let c = self.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || c.agent(request, reply));
+            return;
+        };
+        let handled = control::dispatch(&mut app.session, request);
+        app.after_agent(&ui, handled.change, handled.status);
+        push(&ui, &mut app);
+        let _ = reply.send(handled.reply);
+    }
+}
+
+thread_local! {
+    /// The window and its App, for the Control port's requests (run on the UI thread only).
+    static AGENT_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+}
+
+/// The Control port's handler, called on its listener thread: hand the request to the UI thread
+/// and wait for its reply. `hello` is answered here, so a client can connect while the UI thread
+/// is busy (a dialog is open).
+fn on_ui_thread(request: Request) -> Reply {
+    if request == Request::Hello {
+        return Reply::Hello(Hello::this());
+    }
+    let (tx, rx) = mpsc::channel();
+    let posted =
+        slint::invoke_from_event_loop(move || match AGENT_CTX.with(|c| c.borrow().clone()) {
+            Some(ctx) => ctx.agent(request, tx),
+            None => {
+                let _ = tx.send(Reply::Error("the digiplot window is not ready".into()));
+            }
         });
+    if let Err(e) = posted {
+        return Reply::Error(format!("the digiplot window is closing ({e})"));
+    }
+    rx.recv().unwrap_or_else(|_| {
+        Reply::Error("the digiplot window is closing: the request was not run".into())
+    })
+}
+
+/// Listen on the Control port (127.0.0.1 only) for `digiplot-mcp --connect`.
+fn start_control(ctx: &Ctx, port: u16) {
+    match digiplot_core::control::bind(port) {
+        Ok(listener) => {
+            AGENT_CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+            digiplot_core::control::serve(listener, on_ui_thread);
+            ctx.update(move |_, app| {
+                app.control_port = Some(port);
+                app.info(format!(
+                    "Control port 127.0.0.1:{port} open: an agent can drive this window with `digiplot-mcp --connect {port}`. Open an image or a Project to start."
+                ));
+            });
+        }
+        Err(e) => ctx.update(move |_, app| {
+            app.error(format!(
+                "Could not open the Control port {port}: {e}. Is another digiplot using it? Start with --control <another port>."
+            ))
+        }),
     }
 }
 
@@ -1726,7 +1927,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_quit(move || c.quit());
     let c = ctx.clone();
-    ui.on_save_project(move || c.update(|_, app| app.save()));
+    ui.on_save_project(move || c.save());
     let c = ctx.clone();
     ui.on_undo(move || c.update(|ui, app| app.history_step(ui, true)));
     let c = ctx.clone();
@@ -1797,12 +1998,13 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         let Some(command) = state::shortcut(&text, ctrl, shift) else {
             return false;
         };
-        c.update(move |ui, app| match command {
-            Command::Undo => app.history_step(ui, true),
-            Command::Redo => app.history_step(ui, false),
-            Command::Delete => app.delete_selected(),
-            Command::Save => app.save(),
-        });
+        match command {
+            // Saving may ask the user (project.json changed on disk): not inside `update`.
+            Command::Save => c.save(),
+            Command::Undo => c.update(|ui, app| app.history_step(ui, true)),
+            Command::Redo => c.update(|ui, app| app.history_step(ui, false)),
+            Command::Delete => c.update(|_, app| app.delete_selected()),
+        }
         true
     });
 
@@ -1889,6 +2091,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let command_line = control::parse_command_line(std::env::args_os().skip(1));
     let ui = AppWindow::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_loupe_size(LOUPE_SIZE as f32);
@@ -1915,10 +2118,19 @@ fn main() -> Result<(), slint::PlatformError> {
     connect(&ui, &ctx);
     ctx.update(|_, app| app.info("Open an image (PNG or JPEG) or a Project to start."));
 
-    if let Some(arg) = std::env::args_os().nth(1) {
+    let command_line = command_line.unwrap_or_else(|e| {
+        // Release builds have no console: the status line says it.
+        eprintln!("digiplot: {e}");
+        ctx.update(move |_, app| app.error(format!("Command line: {e}")));
+        control::CommandLine::default()
+    });
+    if let Some(port) = command_line.control {
+        start_control(&ctx, port);
+    }
+    if let Some(folder) = command_line.folder {
         let c = ctx.clone();
         // After the event loop starts, so the canvas has its size for the first fit.
-        slint::Timer::single_shot(Duration::ZERO, move || c.open_folder(PathBuf::from(arg)));
+        slint::Timer::single_shot(Duration::ZERO, move || c.open_folder(folder));
     }
     ui.run()
 }

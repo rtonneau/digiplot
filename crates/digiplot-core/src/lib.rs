@@ -11,7 +11,8 @@
 //! [`ProjectFile`] guards `project.json` against a second writer. [`detect_axes`] finds the plot's
 //! axis lines and tick pixels (candidates for the Calibration, which it never sets), and
 //! [`auto_trace`] finds a curve or marker symbols of a colour (the `auto_trace` Operation, which
-//! needs the source image: [`apply_with_image`]).
+//! needs the source image: [`apply_with_image`]). [`control`] is the Control port protocol by
+//! which `digiplot-mcp --connect` drives a window started with `digiplot --control` (Live mode).
 //!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
@@ -19,6 +20,7 @@ pub mod agent_view;
 pub mod axes;
 pub mod calibration;
 pub mod colours;
+pub mod control;
 pub mod export;
 pub mod history;
 pub mod io;

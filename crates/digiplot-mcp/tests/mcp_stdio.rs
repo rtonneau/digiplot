@@ -4,6 +4,8 @@
 //! the way an agent would: new_project, view, detect_axes, set_calibration, image_colours,
 //! add_dataset, auto_trace, set_metadata, export. The Export file is then read back and its
 //! values checked against the line drawn; the two-writer guard and undo/redo are exercised too.
+//! Also: `--project` at start, and Live mode (`--connect`) against a stand-in window on an
+//! in-process Control port, and with no window at all.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -63,7 +65,12 @@ impl ToolOutput {
 
 impl Client {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_digiplot-mcp"))
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -488,5 +495,104 @@ fn digitises_a_synthetic_plot_over_stdio() {
         Some(13)
     );
 
+    c.shutdown();
+}
+
+#[test]
+fn opens_the_project_given_at_start() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fig2.png");
+    write_plot(&image);
+    let (_, folder) = digiplot_core::Project::create(&image, dir.path()).expect("create project");
+
+    let mut c = Client::start_with(&["--project", folder.to_str().unwrap()]);
+    let init = c.handshake();
+    assert!(
+        init["instructions"]
+            .as_str()
+            .is_some_and(|i| i.contains("Headless mode")),
+        "{init}"
+    );
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(state["name"], "fig2", "{state}");
+    assert_eq!(PathBuf::from(state["folder"].as_str().unwrap()), folder);
+    assert!(
+        state.get("unsaved").is_none(),
+        "Headless mode saves at once"
+    );
+    c.shutdown();
+}
+
+#[test]
+fn live_mode_forwards_the_tools_to_the_window() {
+    use digiplot_core::control::{Hello, ProjectInfo, Reply, Request, View, bind, serve};
+
+    // A stand-in window on an in-process Control port, with a Project that has unsaved changes.
+    let mut history = digiplot_core::History::new(digiplot_core::Project::new("fig2"));
+    history
+        .edit(|p| {
+            p.image_width = 40;
+            p.add_dataset("OH").map(|_| ())
+        })
+        .unwrap();
+    let image = RgbaImage::from_pixel(40, 30, Rgba([255, 255, 255, 255]));
+    let listener = bind(0).expect("bind a free port");
+    let port = listener.local_addr().unwrap().port();
+    serve(listener, move |request| match request {
+        Request::Hello => Reply::Hello(Hello::this()),
+        Request::State => Reply::Project(Box::new(ProjectInfo {
+            unsaved: true,
+            ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history)
+        })),
+        Request::View(view) => match View::render(history.project(), &image, view) {
+            Ok(view) => Reply::View(view),
+            Err(e) => Reply::Error(e),
+        },
+        Request::Undo => Reply::Error("nothing to undo".into()),
+        other => Reply::Error(format!("not in this stand-in: {other:?}")),
+    });
+
+    let mut c = Client::start_with(&["--connect", &port.to_string()]);
+    let init = c.handshake();
+    let instructions = init["instructions"].as_str().unwrap_or_default();
+    assert!(
+        instructions.contains("Live mode") && instructions.contains(&format!("127.0.0.1:{port}")),
+        "{init}"
+    );
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(
+        (&state["name"], &state["unsaved"]),
+        (&json!("fig2"), &json!(true))
+    );
+    assert_eq!(state["datasets"][0]["name"], "OH");
+    let view = c.call("view", json!({"zoom": 2}));
+    assert!(!view.is_error, "{}", view.text());
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(view.content[0]["data"].as_str().expect("image data"))
+        .expect("base64");
+    assert_eq!(&png[1..4], b"PNG");
+    let info: Value = serde_json::from_str(view.text()).expect("view info JSON");
+    assert_eq!(info["output_width"], 80);
+    let err = c.call("undo", json!({}));
+    assert_eq!(err.error(), "nothing to undo");
+    c.shutdown();
+}
+
+#[test]
+fn live_mode_without_a_window_says_how_to_start_it() {
+    // A port nothing listens on: bound, then released.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut c = Client::start_with(&["--connect", &port.to_string()]);
+    c.handshake();
+    let err = c.call("project_state", json!({}));
+    assert!(
+        err.error().contains(&format!("digiplot --control {port}")),
+        "{}",
+        err.text()
+    );
     c.shutdown();
 }

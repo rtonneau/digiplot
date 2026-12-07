@@ -2,18 +2,20 @@
 //!
 //! The tools never touch a Project themselves: they decode their arguments into an [`Operation`]
 //! or a query and hand it to an [`Executor`]. [`crate::headless::Headless`] works on Project
-//! folders; a Live executor (ADR 0005) will forward the same calls to a running window. Every
+//! folders; [`digiplot_core::control::Remote`] (Live mode, ADR 0005) forwards the same calls to a
+//! window through its Control port. The instructions and tool texts say which mode runs. Every
 //! failure, a bad argument included where it can be caught here, comes back as an MCP tool error
 //! (`isError: true` with a message that says what was wrong and what is available).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
+pub use digiplot_core::control::{Exported, ProjectInfo, Saved, Step, View, ViewRequest};
 use digiplot_core::{
-    AgentViewInfo, AxisScale, CalibrationPoint, ColourSpec, CropRegion, DatasetRef, DetectedAxes,
-    MetaField, MetaValue, OpOutcome, Operation, Point, ProjectState, TraceKind, format_hex,
+    AxisScale, CalibrationPoint, ColourSpec, CropRegion, DatasetRef, DetectedAxes, MetaField,
+    MetaValue, OpOutcome, Operation, Point, TraceKind, format_hex,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -25,65 +27,20 @@ use serde_json::{Map, Value, json};
 /// What an executor call gives back: the result, or a message for the agent.
 pub type ExecResult<T> = Result<T, String>;
 
-/// A Project with the folder it lives in, as `open_project`, `new_project` and `project_state`
-/// return it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectInfo {
-    /// The Project folder (`<name>.digiplot`).
-    pub folder: PathBuf,
-    #[serde(flatten)]
-    pub state: ProjectState,
-    /// What happened on opening (a reload, a switch), if worth saying.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
-/// What the Agent view should show: `region` in full-image pixels (default: the Crop region,
-/// else the whole image), `zoom` in output pixels per image pixel, `max_size` the cap on the
-/// output's long side.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-pub struct ViewRequest {
-    pub region: Option<CropRegion>,
-    pub zoom: Option<f64>,
-    pub max_size: Option<u32>,
-}
-
-/// A rendered Agent view: PNG bytes and what they show.
-#[derive(Debug, Clone, PartialEq)]
-pub struct View {
-    pub png: Vec<u8>,
-    pub info: AgentViewInfo,
-}
-
-/// The result of an undo or redo.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Step {
-    pub message: String,
-    pub can_undo: bool,
-    pub can_redo: bool,
-}
-
-/// The result of a save.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Saved {
-    pub message: String,
-    pub folder: PathBuf,
-}
-
-/// The files an export wrote and the line that imports them into LiterArthur.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Exported {
-    /// The Export (WebPlotDigitizer JSON subset).
-    pub export: PathBuf,
-    /// The Overlay (verification evidence for a human).
-    pub overlay: PathBuf,
-    /// `literarthur digitise …`, quoted for a POSIX shell or PowerShell.
-    pub digitise_command: String,
+/// Which executor the tools run on; the server's instructions describe it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Project folders, no window; every change saved at once.
+    Headless,
+    /// The digiplot window listening on this Control port.
+    Live { port: u16 },
 }
 
 /// Where the tools' work is done. Every method acts on the current Project (set by
 /// `open_project` / `new_project`) and fails with a readable message when there is none.
 pub trait Executor: Send {
+    /// Headless or Live.
+    fn mode(&self) -> Mode;
     /// Open a Project folder and make it the current Project.
     fn open_project(&mut self, folder: &Path) -> ExecResult<ProjectInfo>;
     /// Create a Project folder from an image inside `parent` and make it the current Project.
@@ -109,8 +66,7 @@ pub trait Executor: Send {
 const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its axes, find its \
     curves and write an Export that LiterArthur imports. Tools act on the current Project, a \
     folder `<name>.digiplot` holding project.json and a copy of the image: new_project creates \
-    one from a PNG or JPEG, open_project opens one. Every change is saved to project.json at \
-    once; undo and redo work while this server runs. Positions are pixels of the full source \
+    one from a PNG or JPEG, open_project opens one. Positions are pixels of the full source \
     image (x to the right, y down, fractions allowed); values are data values in the figure's \
     own units. A dataset is named by its index (from 0, as in project_state) or its exact name.\n\
     Workflow: 1. new_project or open_project. 2. view the whole image; set_crop to the figure if \
@@ -125,10 +81,33 @@ const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its a
     y_unit, note, snap_x). 10. export: writes the Export and the Overlay into the Project folder \
     and returns the `literarthur digitise …` line, which you run yourself (digiplot never runs \
     literarthur). A human then compares the Overlay with the figure on the PDF page before \
-    LiterArthur's `verified` is set; never set it yourself.\n\
+    LiterArthur's `verified` is set; never set it yourself.\n";
+
+const HEADLESS: &str = "Headless mode: this server works on Project folders, with no window. \
+    Every change is saved to project.json at once; undo and redo work while this server runs. \
     If a change is refused because project.json changed on disk, the Project is probably open \
-    in the digiplot window: drive the window instead (Live mode: `digiplot --control 7994` and \
-    `digiplot-mcp --connect 7994`), or call open_project again to reload the folder.";
+    in the digiplot window: drive the window instead (Live mode: start the window with \
+    `digiplot --control 7994` and this server with `digiplot-mcp --connect 7994`), or call \
+    open_project again to reload the folder.";
+
+/// The server's instructions: the workflow, then how the running mode keeps the Project.
+fn instructions(mode: Mode) -> String {
+    let mode = match mode {
+        Mode::Headless => HEADLESS.to_string(),
+        Mode::Live { port } => format!(
+            "Live mode: this server drives the digiplot window listening on 127.0.0.1:{port}, \
+             where the user sees every change. Each change is one undo step in the window (the \
+             user can take it back with Ctrl+Z) and leaves the Project unsaved (`unsaved: true` \
+             in project_state, `*` in the window title) until the save tool or the user saves \
+             it. The user may edit at the same time: read project_state again before relying on \
+             indices, and know that undo takes back the last change in the window, whoever made \
+             it. open_project and new_project replace what the window shows, and are refused \
+             while it has unsaved changes. If a tool says no window listens, ask the user to \
+             start `digiplot --control {port}`."
+        ),
+    };
+    format!("{INSTRUCTIONS}{mode}")
+}
 
 // ---------------------------------------------------------------------------------------------
 // Argument types. Fields an agent may get wrong in shape (a dataset reference, a colour, a
@@ -482,6 +461,13 @@ fn to_text<T: Serialize>(value: &T) -> Result<String, String> {
 fn export_notes(info: &ProjectInfo) -> Vec<String> {
     let m = &info.state.metadata;
     let mut notes = Vec::new();
+    if info.unsaved {
+        notes.push(
+            "the window has unsaved changes: the Export and the Overlay show them, project.json \
+             does not yet; call save to keep them"
+                .to_string(),
+        );
+    }
     let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
     if blank(&m.paper) {
         notes.push(
@@ -529,6 +515,7 @@ fn export_notes(info: &ProjectInfo) -> Vec<String> {
 #[derive(Clone)]
 pub struct DigiplotMcp {
     executor: Arc<Mutex<Box<dyn Executor>>>,
+    mode: Mode,
     #[allow(dead_code, reason = "read by the code generated by #[tool_handler]")]
     tool_router: ToolRouter<Self>,
 }
@@ -538,6 +525,7 @@ impl DigiplotMcp {
     /// A server whose tools run on `executor`.
     pub fn new(executor: Box<dyn Executor>) -> Self {
         Self {
+            mode: executor.mode(),
             executor: Arc::new(Mutex::new(executor)),
             tool_router: Self::tool_router(),
         }
@@ -556,7 +544,8 @@ impl DigiplotMcp {
         description = "Open a Project folder (`<name>.digiplot`, holding project.json and the \
                        image) and make it the current Project; returns its state. Opening the \
                        current Project again reloads it from disk when project.json changed \
-                       there (the undo history is then dropped).",
+                       there (the undo history is then dropped). In Live mode the window shows \
+                       it, and opening is refused while the window has unsaved changes.",
         annotations(read_only_hint = false)
     )]
     fn open_project(&self, Parameters(a): Parameters<OpenProjectArgs>) -> Result<String, String> {
@@ -842,8 +831,10 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "Undo the last change of the current Project (saved at once). Fails when \
-                       there is nothing to undo.",
+        description = "Undo the last change of the current Project, as Ctrl+Z does. Headless \
+                       mode saves the result at once; in Live mode it is the window's last \
+                       change, whoever made it, and stays unsaved until save. Fails when there \
+                       is nothing to undo.",
         annotations(read_only_hint = false)
     )]
     fn undo(&self) -> Result<String, String> {
@@ -851,8 +842,9 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "Redo the last undone change of the current Project (saved at once). Fails \
-                       when there is nothing to redo.",
+        description = "Redo the last undone change of the current Project, as Ctrl+Y does. \
+                       Headless mode saves the result at once; in Live mode it stays unsaved \
+                       until save. Fails when there is nothing to redo.",
         annotations(read_only_hint = false)
     )]
     fn redo(&self) -> Result<String, String> {
@@ -860,8 +852,11 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "Write project.json. Every change is already saved at once; this confirms \
-                       the folder is in step, and fails when project.json changed on disk.",
+        description = "Write project.json; refused, writing nothing, when project.json changed \
+                       on disk since it was opened or last saved (another writer). In Headless \
+                       mode every change is already saved, so this only confirms the folder is \
+                       in step; in Live mode it saves the window's Project, as the user's Save \
+                       does.",
         annotations(read_only_hint = false)
     )]
     fn save(&self) -> Result<String, String> {
@@ -872,7 +867,8 @@ impl DigiplotMcp {
         description = "Write the Export (WebPlotDigitizer JSON that LiterArthur imports) and the \
                        Overlay (PNG of the Calibration and the points over the figure) into the \
                        Project folder, and return their paths and the `literarthur digitise …` \
-                       line, plus notes on missing metadata. Needs a complete Calibration. Run \
+                       line, plus notes on missing metadata. Needs a complete Calibration. In \
+                       Live mode it exports what the window shows, saved or not. Run \
                        the line yourself; digiplot never runs literarthur. A human must then \
                        compare the Overlay with the figure on the PDF page before LiterArthur's \
                        `verified` is set; never set it yourself.",
@@ -906,7 +902,7 @@ impl ServerHandler for DigiplotMcp {
                 "digiplot-mcp",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions(self.mode))
     }
 }
 
@@ -1009,6 +1005,45 @@ mod tests {
         assert!(
             err.contains("`page`") && err.contains("list of numbers"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn instructions_follow_the_mode() {
+        let headless = instructions(Mode::Headless);
+        let live = instructions(Mode::Live { port: 7995 });
+        for text in [&headless, &live] {
+            assert!(
+                text.contains("detect_axes") && text.contains("literarthur digitise"),
+                "{text}"
+            );
+        }
+        assert!(
+            headless.contains("saved to project.json at once"),
+            "{headless}"
+        );
+        assert!(headless.contains("--connect 7994"), "{headless}");
+        assert!(!live.contains("saved to project.json at once"), "{live}");
+        assert!(
+            live.contains("127.0.0.1:7995")
+                && live.contains("Ctrl+Z")
+                && live.contains("`digiplot --control 7995`"),
+            "{live}"
+        );
+        let server = DigiplotMcp::new(Box::new(crate::headless::Headless::new()));
+        assert_eq!(server.mode, Mode::Headless);
+    }
+
+    #[test]
+    fn export_notes_say_when_the_window_has_unsaved_changes() {
+        let history = digiplot_core::History::new(digiplot_core::Project::new("fig"));
+        let mut info = ProjectInfo::new(Path::new("fig.digiplot"), &history);
+        assert!(!export_notes(&info).iter().any(|n| n.contains("unsaved")));
+        info.unsaved = true;
+        let notes = export_notes(&info);
+        assert!(
+            notes[0].contains("unsaved") && notes[0].contains("call save"),
+            "{notes:?}"
         );
     }
 
