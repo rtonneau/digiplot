@@ -179,6 +179,7 @@ component ImageCanvas inherits Rectangle {
     callback escape();
     // Any other key: true if Rust used it (undo, redo, delete, save).
     callback key(text: string, ctrl: bool, shift: bool) -> bool;
+    callback nudge(dx: int, dy: int, shift: bool);
 
     // Space + left drag pans; Space only counts while the canvas has the keyboard focus.
     property <bool> space-held;
@@ -314,6 +315,24 @@ component ImageCanvas inherits Rectangle {
             if event.text == Key.Escape {
                 root.escape();
                 return accept;
+            }
+            if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                if event.text == Key.LeftArrow {
+                    root.nudge(-1, 0, event.modifiers.shift);
+                    return accept;
+                }
+                if event.text == Key.RightArrow {
+                    root.nudge(1, 0, event.modifiers.shift);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.nudge(0, -1, event.modifiers.shift);
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.nudge(0, 1, event.modifiers.shift);
+                    return accept;
+                }
             }
             if root.key(event.text, event.modifiers.control, event.modifiers.shift) {
                 return accept;
@@ -620,6 +639,7 @@ export component AppWindow inherits Window {
     callback canvas-wheel(x: float, y: float, delta-y: float);
     callback canvas-escape();
     callback canvas-key(text: string, ctrl: bool, shift: bool) -> bool;
+    callback canvas-nudge(dx: int, dy: int, shift: bool);
     callback loupe-set-factor(factor: int);
     callback loupe-set-always(on: bool);
 
@@ -756,6 +776,7 @@ export component AppWindow inherits Window {
                 wheel(x, y, d) => { root.canvas-wheel(x, y, d); }
                 escape => { root.canvas-escape(); }
                 key(text, ctrl, shift) => { return root.canvas-key(text, ctrl, shift); }
+                nudge(dx, dy, shift) => { root.canvas-nudge(dx, dy, shift); }
             }
 
             // Digitise panel: Calibration, Datasets, point list.

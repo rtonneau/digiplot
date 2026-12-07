@@ -402,6 +402,16 @@ pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
     }
 }
 
+/// Image-pixel displacement of an arrow-key nudge: 1 screen pixel (10 with Shift) at `zoom`, in
+/// the direction (`dx`, `dy`) of signs on the screen. `None` for a zero direction or no usable zoom.
+pub fn nudge_delta(dx: i32, dy: i32, shift: bool, zoom: f64) -> Option<(f64, f64)> {
+    if (dx == 0 && dy == 0) || !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let step = if shift { 10.0 } else { 1.0 } / zoom;
+    Some((f64::from(dx.signum()) * step, f64::from(dy.signum()) * step))
+}
+
 /// The active Dataset and the selected Point (always one of the active Dataset's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Selection {
@@ -1219,6 +1229,17 @@ mod tests {
         assert_eq!(shortcut("z", false, false), None);
         assert_eq!(shortcut("\u{7f}", true, false), None);
         assert_eq!(shortcut("a", true, false), None);
+    }
+
+    #[test]
+    fn nudge_steps_are_screen_pixels() {
+        assert_eq!(nudge_delta(1, 0, false, 1.0), Some((1.0, 0.0)));
+        assert_eq!(nudge_delta(-1, 0, false, 4.0), Some((-0.25, 0.0)));
+        assert_eq!(nudge_delta(0, 1, true, 2.0), Some((0.0, 5.0)));
+        assert_eq!(nudge_delta(0, -1, true, 0.5), Some((0.0, -20.0)));
+        assert_eq!(nudge_delta(0, 0, false, 1.0), None);
+        assert_eq!(nudge_delta(1, 0, false, 0.0), None);
+        assert_eq!(nudge_delta(1, 0, false, f64::NAN), None);
     }
 
     #[test]

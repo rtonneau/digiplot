@@ -10,6 +10,9 @@ pub struct History {
     current: Project,
     undo: Vec<Project>,
     redo: Vec<Project>,
+    /// Key of the run of merging edits in progress, if any (see [`History::edit_merged`]).
+    #[serde(skip)]
+    run: Option<String>,
 }
 
 impl History {
@@ -18,6 +21,7 @@ impl History {
             current: project,
             undo: Vec::new(),
             redo: Vec::new(),
+            run: None,
         }
     }
 
@@ -35,6 +39,38 @@ impl History {
     /// and the redo stack is cleared. On `Err`, or if nothing changed, the Project and both
     /// stacks are left exactly as they were.
     pub fn edit<R, E>(&mut self, f: impl FnOnce(&mut Project) -> Result<R, E>) -> Result<R, E> {
+        self.run = None;
+        self.apply(f)
+    }
+
+    /// Like [`History::edit`], but consecutive merging edits with the same `key` share one undo
+    /// step (a run of arrow-key nudges). The run ends at any other edit, an undo or redo, a
+    /// different key or [`History::end_run`]. A refused or no-op edit leaves the run as it was.
+    pub fn edit_merged<R, E>(
+        &mut self,
+        key: &str,
+        f: impl FnOnce(&mut Project) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let continuing = self.run.as_deref() == Some(key) && !self.undo.is_empty();
+        let before_len = self.undo.len();
+        let before = self.current.clone();
+        let result = self.apply(f);
+        if result.is_ok() && self.current != before {
+            if continuing {
+                // Keep the step that opened the run; drop the one `apply` just pushed.
+                self.undo.truncate(before_len);
+            }
+            self.run = Some(key.to_string());
+        }
+        result
+    }
+
+    /// End the run of merging edits: the next one starts a new undo step.
+    pub fn end_run(&mut self) {
+        self.run = None;
+    }
+
+    fn apply<R, E>(&mut self, f: impl FnOnce(&mut Project) -> Result<R, E>) -> Result<R, E> {
         let before = self.current.clone();
         match f(&mut self.current) {
             Ok(r) => {
@@ -61,6 +97,7 @@ impl History {
 
     /// Step back; false if there is nothing to undo.
     pub fn undo(&mut self) -> bool {
+        self.run = None;
         match self.undo.pop() {
             Some(previous) => {
                 self.redo
@@ -73,6 +110,7 @@ impl History {
 
     /// Step forward again; false if there is nothing to redo.
     pub fn redo(&mut self) -> bool {
+        self.run = None;
         match self.redo.pop() {
             Some(next) => {
                 self.undo.push(std::mem::replace(&mut self.current, next));
@@ -156,6 +194,80 @@ mod tests {
         h.edit(|_| Ok::<_, ProjectError>(())).unwrap();
         assert!(!h.can_undo());
         assert!(h.can_redo());
+    }
+
+    #[test]
+    fn merged_edits_with_the_same_key_are_one_step() {
+        let mut h = History::new(Project::new("fig"));
+        h.edit(|p| p.add_dataset("A")).unwrap();
+        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
+        h.edit_merged("k", |p| p.add_dataset("C")).unwrap();
+        h.edit_merged("k", |p| p.add_dataset("D")).unwrap();
+        assert_eq!(names(&h), ["A", "B", "C", "D"]);
+        assert!(h.undo());
+        assert_eq!(names(&h), ["A"]);
+        assert!(h.undo());
+        assert!(!h.undo());
+        assert!(h.redo() && h.redo());
+        assert_eq!(names(&h), ["A", "B", "C", "D"]);
+    }
+
+    #[test]
+    fn a_different_key_or_other_edit_ends_the_run() {
+        let mut h = History::new(Project::new("fig"));
+        h.edit_merged("a", |p| p.add_dataset("A")).unwrap();
+        h.edit_merged("b", |p| p.add_dataset("B")).unwrap();
+        h.edit_merged("b", |p| p.add_dataset("C")).unwrap();
+        h.edit(|p| p.add_dataset("D")).unwrap();
+        h.edit_merged("b", |p| p.add_dataset("E")).unwrap();
+        // Steps: A | B+C | D | E.
+        h.undo();
+        assert_eq!(names(&h), ["A", "B", "C", "D"]);
+        h.undo();
+        assert_eq!(names(&h), ["A", "B", "C"]);
+        h.undo();
+        assert_eq!(names(&h), ["A"]);
+        h.undo();
+        assert!(names(&h).is_empty());
+        assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn undo_redo_and_end_run_end_the_run() {
+        let mut h = History::new(Project::new("fig"));
+        h.edit_merged("k", |p| p.add_dataset("A")).unwrap();
+        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
+        h.undo();
+        h.redo();
+        h.edit_merged("k", |p| p.add_dataset("C")).unwrap();
+        h.undo();
+        assert_eq!(names(&h), ["A", "B"]);
+        h.edit_merged("k", |p| p.add_dataset("D")).unwrap();
+        h.end_run();
+        h.edit_merged("k", |p| p.add_dataset("E")).unwrap();
+        h.undo();
+        assert_eq!(names(&h), ["A", "B", "D"]);
+    }
+
+    #[test]
+    fn a_refused_or_no_op_merged_edit_keeps_the_run() {
+        let mut h = History::new(Project::new("fig"));
+        h.edit_merged("k", |p| p.add_dataset("A")).unwrap();
+        let r: Result<(), ProjectError> = h.edit_merged("k", |p| p.add_dataset("").map(|_| ()));
+        assert_eq!(r, Err(ProjectError::BlankName));
+        h.edit_merged("k", |_| Ok::<_, ProjectError>(())).unwrap();
+        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
+        h.undo();
+        assert!(names(&h).is_empty());
+    }
+
+    #[test]
+    fn a_merged_edit_clears_redo_when_it_starts_a_step() {
+        let mut h = History::new(Project::new("fig"));
+        h.edit(|p| p.add_dataset("A")).unwrap();
+        h.undo();
+        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
+        assert!(!h.can_redo());
     }
 
     #[test]

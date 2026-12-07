@@ -215,6 +215,7 @@ impl App {
 
     fn set_mode(&mut self, ui: &AppWindow, mode: state::Mode) {
         self.eyedropper = false;
+        self.end_nudge_run();
         if self.session.is_none() || mode == self.mode {
             return;
         }
@@ -295,10 +296,88 @@ impl App {
                 .is_some_and(|slot| p.calibration.point(slot).is_none())
     }
 
+    /// End the run of arrow-key nudges: the next one is a new undo step. Called whenever the
+    /// selection may change.
+    fn end_nudge_run(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.history.end_run();
+        }
+    }
+
+    /// Arrow key (`dx`, `dy` signs on the screen): move the selected Point, or in Calibrate mode
+    /// the current Calibration point, by 1 screen pixel (10 with `shift`). A run of nudges of
+    /// the same target is one undo step.
+    fn nudge(&mut self, dx: i32, dy: i32, shift: bool) {
+        if self.drag != Drag::None || self.eyedropper {
+            return;
+        }
+        let Some(s) = &self.session else {
+            return;
+        };
+        let Some(delta) = state::nudge_delta(dx, dy, shift, s.view.zoom()) else {
+            return;
+        };
+        if self.mode == state::Mode::Calibrate {
+            let Some(slot) = self.calibrate.slot else {
+                return;
+            };
+            let Some(old) = s.project().calibration.point(slot) else {
+                return;
+            };
+            if self.calibrate.pending.is_some() {
+                return;
+            }
+            let point = CalibrationPoint {
+                px: old.px + delta.0,
+                py: old.py + delta.1,
+                value: old.value,
+            };
+            let key = format!("nudge:cal:{}", slot_name(slot));
+            let Some(s) = &mut self.session else {
+                return;
+            };
+            match s
+                .history
+                .edit_merged(&key, |p| p.calibration.set_point(slot, point))
+            {
+                Ok(()) => self.info(format!(
+                    "{} moved to px {:.1}, py {:.1}.",
+                    slot_name(slot),
+                    point.px,
+                    point.py
+                )),
+                Err(e) => self.error(format!("Refused: {e}")),
+            }
+            return;
+        }
+        let Some((d, i)) = self.selection.point else {
+            return;
+        };
+        let Some(old) = s.project().datasets.get(d).and_then(|ds| ds.points.get(i)) else {
+            return;
+        };
+        let to = (old.px + delta.0, old.py + delta.1);
+        let key = format!("nudge:point:{d}:{i}");
+        let Some(s) = &mut self.session else {
+            return;
+        };
+        match s
+            .history
+            .edit_merged(&key, |p| p.move_point(d, i, to.0, to.1))
+        {
+            Ok(()) => {
+                let text = self.point_text(d, i);
+                self.info(format!("Moved {text}."));
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+    }
+
     fn drag_start(&mut self, ui: &AppWindow, pan: bool, button: i32, at: (f64, f64)) {
         if self.drag != Drag::None {
             return;
         }
+        self.end_nudge_run();
         if self.eyedropper && !pan && button == state::BUTTON_LEFT {
             self.sample_colour(at);
             return;
@@ -459,6 +538,7 @@ impl App {
     }
 
     fn select_slot(&mut self, ui: &AppWindow, slot: CalibrationSlot) {
+        self.end_nudge_run();
         self.set_mode(ui, state::Mode::Calibrate);
         self.calibrate.select(slot);
         let Some(p) = self.session.as_ref().map(Session::project) else {
@@ -586,6 +666,7 @@ impl App {
     }
 
     fn select_dataset(&mut self, index: usize) {
+        self.end_nudge_run();
         let Some(name) = self
             .project()
             .and_then(|p| p.datasets.get(index))
@@ -717,6 +798,7 @@ impl App {
     }
 
     fn select_point(&mut self, point: usize) {
+        self.end_nudge_run();
         if let Some(d) = self.selection.active
             && self
                 .project()
@@ -782,6 +864,7 @@ impl App {
             self.drag = Drag::None;
             return;
         }
+        self.end_nudge_run();
         match self.mode {
             state::Mode::Crop => self.set_mode(ui, state::Mode::Navigate),
             state::Mode::Calibrate if self.calibrate.pending.is_some() => {
@@ -1465,6 +1548,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_canvas_escape(move || c.update(|ui, app| app.escape(ui)));
+    let c = ctx.clone();
+    ui.on_canvas_nudge(move |dx, dy, shift| c.update(move |_, app| app.nudge(dx, dy, shift)));
     let c = ctx.clone();
     ui.on_canvas_key(move |text, ctrl, shift| {
         let Some(command) = state::shortcut(&text, ctrl, shift) else {
