@@ -151,6 +151,30 @@
         "ticket": "04-colour-editor",
         "commit": "7dffff3"
       }
+    },
+    {
+      "at": "2026-12-07T15:16:31.967Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-loupe.md",
+        "03-implement/05-loupe/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-loupe"
+      }
+    },
+    {
+      "at": "2026-12-07T15:20:33.436Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-loupe/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-loupe",
+        "commit": "0c67d10"
+      }
     }
   ],
   "current_phase": "ship",
