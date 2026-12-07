@@ -40,6 +40,12 @@ pub fn dataset_colour(index: usize) -> Rgba<u8> {
     Rgba([r, g, b, 255])
 }
 
+/// Colour of the Dataset at `index` as the Project stores it.
+fn stored_colour(project: &Project, index: usize) -> Rgba<u8> {
+    let [r, g, b] = project.colour_of(index);
+    Rgba([r, g, b, 255])
+}
+
 /// File name of the Overlay: `<export_name>.overlay.png`.
 pub fn overlay_file_name(project: &Project) -> String {
     format!("{}.overlay.png", export_name(project))
@@ -73,7 +79,7 @@ pub fn render_overlay(project: &Project, image: &RgbaImage) -> RgbaImage {
 
     // Datasets: polyline in x order (stable), then the markers on top of every line.
     for (i, d) in project.datasets.iter().enumerate() {
-        let colour = dataset_colour(i);
+        let colour = stored_colour(project, i);
         let mut pts: Vec<(f64, f64)> = d
             .points
             .iter()
@@ -88,7 +94,7 @@ pub fn render_overlay(project: &Project, image: &RgbaImage) -> RgbaImage {
         }
     }
     for (i, d) in project.datasets.iter().enumerate() {
-        let colour = dataset_colour(i);
+        let colour = stored_colour(project, i);
         for p in d
             .points
             .iter()
@@ -198,7 +204,14 @@ fn compose_with_band(project: &Project, area: &RgbaImage) -> RgbaImage {
     }
     y += gap;
     for (i, l) in legend.iter().enumerate() {
-        fill_rect(&mut out, BAND_PAD, y, swatch, swatch, dataset_colour(i));
+        fill_rect(
+            &mut out,
+            BAND_PAD,
+            y,
+            swatch,
+            swatch,
+            stored_colour(project, i),
+        );
         draw_text(&mut out, BAND_PAD + swatch + 6, y, l, BLACK, false);
         y += ROW_H;
     }
@@ -429,6 +442,21 @@ mod tests {
         assert_eq!(*out.get_pixel(110, 90), dataset_colour(0));
         // The polyline joins the first two points (x order: 100,150 then 150,120).
         assert_eq!(*out.get_pixel(85, 105), dataset_colour(0));
+    }
+
+    #[test]
+    fn markers_and_legend_use_the_stored_colour() {
+        let mut p = project();
+        p.set_dataset_colour(0, [10, 200, 30]).unwrap();
+        let img = grey(300, 220);
+        let out = render_overlay(&p, &img);
+        assert_eq!(*out.get_pixel(150, 120), Rgba([10, 200, 30, 255]));
+        assert_eq!(*out.get_pixel(120, 60), dataset_colour(1));
+        // The legend swatch of the first Dataset: first row after the 4 + 1 text rows.
+        let found = (220..out.height())
+            .flat_map(|y| (0..out.width()).map(move |x| (x, y)))
+            .any(|(x, y)| *out.get_pixel(x, y) == Rgba([10, 200, 30, 255]));
+        assert!(found);
     }
 
     #[test]

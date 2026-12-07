@@ -165,7 +165,7 @@ impl Project {
         Ok(())
     }
 
-    /// Read a Project folder. Fails on a missing or unknown-version `project.json`, or when the
+    /// Read a Project folder; a Dataset without a colour gets its palette colour. Fails on a missing or unknown-version `project.json`, or when the
     /// image copy is missing.
     pub fn open(folder: &Path) -> Result<Project, IoError> {
         let file = folder.join(PROJECT_FILE);
@@ -185,7 +185,7 @@ impl Project {
         if let Some(obj) = value.as_object_mut() {
             obj.remove("format_version");
         }
-        let project: Project =
+        let mut project: Project =
             serde_json::from_value(value).map_err(|e| IoError::BadProjectFile(e.to_string()))?;
         if !matches!(project.image_file.as_str(), "image.png" | "image.jpg") {
             return Err(IoError::BadImageName(project.image_file));
@@ -194,6 +194,7 @@ impl Project {
         if !image.is_file() {
             return Err(IoError::MissingImage(image));
         }
+        project.fill_missing_colours();
         Ok(project)
     }
 
@@ -319,6 +320,29 @@ mod tests {
         let e = Project::open(&folder).unwrap_err();
         assert!(matches!(e, IoError::MissingImage(_)));
         assert!(e.to_string().contains("image.png"));
+    }
+
+    #[test]
+    fn opening_an_older_project_fills_the_colours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut p, folder) = sample(tmp.path());
+        p.add_dataset("A").unwrap();
+        p.add_dataset("B").unwrap();
+        p.set_dataset_colour(1, [7, 8, 9]).unwrap();
+        p.save(&folder).unwrap();
+        // Colours persist.
+        assert_eq!(Project::open(&folder).unwrap(), p);
+        // A file from before colours: none stored.
+        let file = folder.join("project.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        for d in v["datasets"].as_array_mut().unwrap() {
+            d.as_object_mut().unwrap().remove("colour");
+        }
+        fs::write(&file, v.to_string()).unwrap();
+        let opened = Project::open(&folder).unwrap();
+        assert_eq!(opened.datasets[0].colour, Some(crate::PALETTE[0]));
+        assert_eq!(opened.datasets[1].colour, Some(crate::PALETTE[1]));
     }
 
     #[test]

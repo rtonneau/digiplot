@@ -33,6 +33,8 @@ The WPD JSON subset below; nothing else of the file is interpreted:
                                ... ] } ] }
 ```
 
+- Each dataset also carries WPD's `"colorRGB": [r, g, b, 255]` (its display colour in digiplot).
+  The importer ignores it; it is there so the file stays a faithful WPD export.
 - A file without a non-empty `axesColl` is refused (points would be pixels, not values).
 - A point whose `value` is not two finite numbers is refused; an empty dataset is skipped.
 - The CSV alternative (WPD's multi-dataset layout: names row, `X,Y,...` row, points) carries no

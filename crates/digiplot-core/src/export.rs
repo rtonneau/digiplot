@@ -160,9 +160,14 @@ pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
         _ => return Err(CalibrationError::Incomplete.into()),
     };
 
-    let mut datasets: Vec<(&str, Vec<Row>)> = Vec::new();
+    let mut datasets: Vec<(&str, [u8; 3], Vec<Row>)> = Vec::new();
     let mut names = HashSet::new();
-    for d in project.datasets.iter().filter(|d| !d.points.is_empty()) {
+    for (di, d) in project
+        .datasets
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !d.points.is_empty())
+    {
         if d.name.trim().is_empty() || !names.insert(d.name.as_str()) {
             return Err(ExportError::DatasetName(d.name.clone()));
         }
@@ -185,7 +190,7 @@ pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
         }
         let values: Vec<(f64, f64)> = rows.iter().map(|r| (r.x, r.y)).collect();
         let rows: Vec<Row> = export_order(&values).iter().map(|&i| rows[i]).collect();
-        datasets.push((d.name.as_str(), rows));
+        datasets.push((d.name.as_str(), project.colour_of(di), rows));
     }
 
     let n = format_value;
@@ -233,13 +238,15 @@ pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
         out.push_str("  \"datasetColl\": []\n");
     } else {
         out.push_str("  \"datasetColl\": [\n");
-        for (i, (name, rows)) in datasets.iter().enumerate() {
+        for (i, (name, [cr, cg, cb], rows)) in datasets.iter().enumerate() {
             out.push_str("    {\n");
             out.push_str(&format!("      \"name\": {},\n", json_string(name)));
             out.push_str(&format!(
                 "      \"axesName\": {},\n",
                 json_string(AXES_NAME)
             ));
+            // WPD serialises its colour as [r, g, b, a].
+            out.push_str(&format!("      \"colorRGB\": [{cr}, {cg}, {cb}, 255],\n"));
             out.push_str("      \"data\": [\n");
             for (j, r) in rows.iter().enumerate() {
                 out.push_str(&format!(
@@ -612,6 +619,18 @@ mod tests {
         ));
         let e = export_wpd(&Project::new("x")).unwrap_err();
         assert!(e.to_string().contains("incomplete"), "{e}");
+    }
+
+    #[test]
+    fn export_writes_the_wpd_colour_of_each_dataset() {
+        let mut p = project();
+        p.set_dataset_colour(0, [1, 2, 3]).unwrap();
+        let v: Value = serde_json::from_str(&export_wpd(&p).unwrap()).unwrap();
+        let ds = v["datasetColl"].as_array().unwrap();
+        assert_eq!(ds[0]["colorRGB"], serde_json::json!([1, 2, 3, 255]));
+        // The second exported Dataset is Dataset 2 of the Project (index 1 is empty).
+        let [r, g, b] = p.colour_of(2);
+        assert_eq!(ds[1]["colorRGB"], serde_json::json!([r, g, b, 255]));
     }
 
     #[test]

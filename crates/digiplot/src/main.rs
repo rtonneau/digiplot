@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use digiplot_core::{
     AxisScale, CalibrationError, CalibrationPoint, CalibrationSlot, CropRegion, History, Project,
-    ProjectError, dataset_colour, digitise_command, export_file_name, format_value,
-    overlay_file_name, save_export, save_overlay,
+    ProjectError, digitise_command, export_file_name, format_value, overlay_file_name, save_export,
+    save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::{
@@ -762,8 +762,8 @@ fn image_rect(r: Rect) -> ImageRect {
     }
 }
 
-fn colour(index: usize) -> Color {
-    let [r, g, b, _] = dataset_colour(index).0;
+fn colour(p: &Project, index: usize) -> Color {
+    let [r, g, b] = p.colour_of(index);
     Color::from_rgb_u8(r, g, b)
 }
 
@@ -777,7 +777,7 @@ fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
         .chain(sel.active.filter(|a| *a < n));
     let mut out = Vec::new();
     for d in order {
-        let color = colour(d);
+        let color = colour(p, d);
         for (i, pt) in p.datasets[d].points.iter().enumerate() {
             let (x, y) = match moving {
                 Some((hit, at)) if hit == (d, i) => at,
@@ -1002,7 +1002,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         .map(|(i, d)| DatasetItem {
             name: d.name.as_str().into(),
             count: d.points.len() as i32,
-            color: colour(i),
+            color: colour(p, i),
             active: app.selection.active == Some(i),
         })
         .collect();
