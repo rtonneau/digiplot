@@ -54,7 +54,32 @@
       "detail": {
         "tickets": 5
       }
+    },
+    {
+      "at": "2026-12-07T15:43:39.580Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-settings-recent-store.md",
+        "03-implement/01-settings-recent-store/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-settings-recent-store"
+      }
+    },
+    {
+      "at": "2026-12-07T15:45:52.974Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-settings-recent-store/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-settings-recent-store",
+        "commit": "c34b356"
+      }
     }
   ],
-  "current_phase": "ship"
+  "current_phase": "ship",
+  "ship_mode": "delegate"
 }
