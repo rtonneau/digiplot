@@ -102,6 +102,30 @@
         "ticket": "02-menu-bar",
         "commit": "11fe917"
       }
+    },
+    {
+      "at": "2026-12-07T15:49:09.129Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-settings-dialog.md",
+        "03-implement/03-settings-dialog/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-settings-dialog"
+      }
+    },
+    {
+      "at": "2026-12-07T15:51:48.403Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-settings-dialog/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-settings-dialog",
+        "commit": "c97a7c8"
+      }
     }
   ],
   "current_phase": "ship",
