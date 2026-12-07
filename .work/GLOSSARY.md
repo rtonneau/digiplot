@@ -1,0 +1,52 @@
+# digiplot glossary
+
+digiplot reads numbers off a plot image: the user calibrates its axes, picks the points of each curve, and exports them in the WebPlotDigitizer JSON subset that LiterArthur imports as records.
+
+<!-- Format adapted from mattpocock-skills' domain-modeling (GLOSSARY-FORMAT.md): https://github.com/mattpocock/skills.git -->
+
+<!--
+How to add a term (the moment it is resolved, not in a batch at the end):
+
+**Term**:
+One or two sentences: what it IS, not what it does.
+_Avoid_: the other words people use for it
+
+- Be opinionated: one word per concept; list the others under _Avoid_.
+- Only terms specific to this project. General programming concepts and
+  implementation details don't belong here: this is a glossary, not a spec.
+- Group terms under "### <area>" subheadings once natural clusters emerge.
+-->
+
+## Language
+
+**Project**:
+A folder `<name>.digiplot/` holding `project.json`, a copy of the source image, and the exports: the unit of work that is saved and reopened.
+_Avoid_: document, session, workspace
+
+**Crop region**:
+A rectangle on the source image that limits the view and the Overlay; every pixel coordinate stays in the full image's space.
+_Avoid_: cropped image
+
+**Calibration**:
+The mapping from image pixels to data values: two Calibration points on X and two on Y, each axis linear or log10, no rotation or skew.
+_Avoid_: axes (except in the WPD format's `axesColl`), scale
+
+**Calibration point**:
+One of the four points X1, X2, Y1, Y2: a pixel position and the data value the user typed for it.
+_Avoid_: anchor, reference point
+
+**Dataset**:
+The picked Points of one curve, under one name that becomes the record text in LiterArthur (species, reaction or particle).
+_Avoid_: series, curve (for the stored object)
+
+**Point**:
+A pixel position picked on a curve; its (x, y) value is always computed from the Calibration, never stored.
+_Avoid_: marker, sample
+
+**Export**:
+The WPD JSON file a Project writes for `literarthur digitise`, named after the figure.
+_Avoid_: output, result file
+
+**Overlay**:
+A PNG of the image (Crop region if set) with the Calibration points and the Points drawn on it: the verification evidence a human compares with the PDF figure.
+_Avoid_: preview, screenshot

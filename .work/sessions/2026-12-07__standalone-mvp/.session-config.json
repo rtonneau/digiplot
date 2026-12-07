@@ -1,0 +1,60 @@
+{
+  "session_id": "2026-12-07__standalone-mvp",
+  "feature_name": "standalone-mvp",
+  "scratch_dir": ".scratch/tests/2026-12-07__standalone-mvp",
+  "created_at": "2026-12-07T12:11:30.023Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-07T12:11:30.023Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T12:25:22.706Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-07T12:25:47.060Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T12:25:47.219Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T12:26:41.007Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-model.md",
+        "02-plan/tickets/02-core-project-io.md",
+        "02-plan/tickets/03-core-export-wpd.md",
+        "02-plan/tickets/04-core-overlay.md",
+        "02-plan/tickets/05-ui-shell.md",
+        "02-plan/tickets/06-ui-digitise.md"
+      ],
+      "detail": {
+        "tickets": 6
+      }
+    }
+  ],
+  "current_phase": "ship"
+}
