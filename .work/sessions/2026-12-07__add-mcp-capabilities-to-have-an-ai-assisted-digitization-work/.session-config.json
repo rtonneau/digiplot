@@ -161,6 +161,30 @@
         "ticket": "04-core-auto-trace",
         "commit": "cd8f653"
       }
+    },
+    {
+      "at": "2026-12-07T19:45:48.442Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-mcp-headless.md",
+        "03-implement/05-mcp-headless/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-mcp-headless"
+      }
+    },
+    {
+      "at": "2026-12-07T19:59:18.139Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-mcp-headless/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-mcp-headless",
+        "commit": "4213a73"
+      }
     }
   ],
   "current_phase": "ship",
