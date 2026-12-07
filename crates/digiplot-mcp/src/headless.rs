@@ -1,0 +1,467 @@
+//! Headless mode: the tools work on Project folders, with no window (ADR 0005).
+//!
+//! [`Headless`] keeps every Project it opened with a [`History`] (undo and redo last as long as
+//! the server) and the decoded image, and one of them is current. Every change is saved to
+//! `project.json` at once through the two-writer guard ([`ProjectFile::save_checked`]); when the
+//! file changed on disk (the Project is probably open in the digiplot window), the change is
+//! refused and rolled back, and the message names Live mode as the way to work on it.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use digiplot_core::{
+    CropRegion, DetectedAxes, History, IoError, OpOutcome, Operation, ProjectFile, ProjectState,
+    RgbaImage, apply_with_image, detect_axes, digitise_command, image_colours, render_agent_view,
+    save_export, save_overlay,
+};
+
+use crate::tools::{ExecResult, Executor, Exported, ProjectInfo, Saved, Step, View, ViewRequest};
+
+/// One open Project.
+struct Session {
+    file: ProjectFile,
+    history: History,
+    image: RgbaImage,
+}
+
+impl Session {
+    fn info(&self, note: Option<String>) -> ProjectInfo {
+        ProjectInfo {
+            folder: self.file.folder().to_path_buf(),
+            state: ProjectState::of(&self.history),
+            note,
+        }
+    }
+
+    /// Save after a change; on failure put `before` back, so memory and disk agree.
+    fn save_or_roll_back(&mut self, before: History) -> ExecResult<()> {
+        match self.file.save_checked(self.history.project()) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.history = before;
+                Err(refusal(e))
+            }
+        }
+    }
+}
+
+/// The message of a refused save: for a change on disk, what probably happened and the two ways
+/// on (Live mode, or reopening).
+fn refusal(e: IoError) -> String {
+    match e {
+        IoError::ChangedOnDisk(folder) => format!(
+            "refused: project.json in `{}` changed on disk since this server opened or last saved \
+             it, so the Project is probably open in the digiplot window (or another program \
+             wrote it). Nothing was changed or saved here. To work on a Project open in the \
+             window, use Live mode: start the window with `digiplot --control 7994` and this \
+             server with `digiplot-mcp --connect 7994`. Or call open_project on the folder again \
+             to reload it as it is on disk now (this server's undo history for it is dropped).",
+            folder.display()
+        ),
+        other => format!("could not save project.json, nothing was changed: {other}"),
+    }
+}
+
+/// The executor of Headless mode.
+#[derive(Default)]
+pub struct Headless {
+    /// Open Projects, by canonical folder.
+    sessions: BTreeMap<PathBuf, Session>,
+    current: Option<PathBuf>,
+}
+
+/// The key of a Project folder: its canonical path when it exists, else its absolute path.
+fn key(folder: &Path) -> PathBuf {
+    std::fs::canonicalize(folder)
+        .or_else(|_| std::path::absolute(folder))
+        .unwrap_or_else(|_| folder.to_path_buf())
+}
+
+/// A user-given path made absolute (not canonical: no `\\?\` prefix on Windows), so the paths
+/// returned and written into the `literarthur digitise` line work from any directory.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn load(file: ProjectFile, project: digiplot_core::Project) -> ExecResult<Session> {
+    let image = project
+        .load_image(file.folder())
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    Ok(Session {
+        file,
+        history: History::new(project),
+        image,
+    })
+}
+
+impl Headless {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn session(&mut self) -> ExecResult<&mut Session> {
+        self.current
+            .as_ref()
+            .and_then(|k| self.sessions.get_mut(k))
+            .ok_or_else(|| {
+                "no Project is open: call new_project with an image, or open_project with a \
+                 Project folder (`<name>.digiplot`)"
+                    .to_string()
+            })
+    }
+
+    fn make_current(
+        &mut self,
+        key: PathBuf,
+        session: Session,
+        note: Option<String>,
+    ) -> ProjectInfo {
+        let info = session.info(note);
+        self.sessions.insert(key.clone(), session);
+        self.current = Some(key);
+        info
+    }
+}
+
+impl Executor for Headless {
+    fn open_project(&mut self, folder: &Path) -> ExecResult<ProjectInfo> {
+        let folder = absolute(folder);
+        let key = key(&folder);
+        if let Some(open) = self.sessions.get(&key) {
+            let changed = open.file.changed_on_disk().map_err(|e| e.to_string())?;
+            if !changed {
+                let note = "this Project was already open here and project.json is unchanged on \
+                            disk: it is current again, with its undo history"
+                    .to_string();
+                let info = open.info(Some(note));
+                self.current = Some(key);
+                return Ok(info);
+            }
+        }
+        let reloaded = self.sessions.contains_key(&key);
+        let (file, project) = ProjectFile::open(&folder).map_err(|e| e.to_string())?;
+        let session = load(file, project)?;
+        let note = reloaded.then(|| {
+            "project.json had changed on disk: reloaded as it is now; the earlier undo history \
+             of this Project is dropped"
+                .to_string()
+        });
+        Ok(self.make_current(key, session, note))
+    }
+
+    fn new_project(&mut self, image: &Path, parent: &Path) -> ExecResult<ProjectInfo> {
+        let (file, project) =
+            ProjectFile::create(&absolute(image), &absolute(parent)).map_err(|e| match e {
+                IoError::FolderExists(folder) => format!(
+                    "`{}` already exists: open it with open_project, or create the new Project in \
+                     another parent folder",
+                    folder.display()
+                ),
+                other => other.to_string(),
+            })?;
+        let key = key(file.folder());
+        let session = load(file, project)?;
+        Ok(self.make_current(key, session, None))
+    }
+
+    fn state(&mut self) -> ExecResult<ProjectInfo> {
+        Ok(self.session()?.info(None))
+    }
+
+    fn apply(&mut self, op: Operation) -> ExecResult<OpOutcome> {
+        let s = self.session()?;
+        let before = s.history.clone();
+        let outcome =
+            apply_with_image(&mut s.history, op, Some(&s.image)).map_err(|e| e.to_string())?;
+        if outcome.changed {
+            s.save_or_roll_back(before)?;
+        }
+        Ok(outcome)
+    }
+
+    fn view(&mut self, request: ViewRequest) -> ExecResult<View> {
+        let s = self.session()?;
+        let (image, info) = render_agent_view(
+            s.history.project(),
+            &s.image,
+            request.region,
+            request.zoom,
+            request.max_size,
+        )
+        .map_err(|e| format!("no view: {e}"))?;
+        let mut png = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("cannot encode the view as PNG: {e}"))?;
+        Ok(View { png, info })
+    }
+
+    fn detect_axes(&mut self, region: Option<CropRegion>) -> ExecResult<DetectedAxes> {
+        let s = self.session()?;
+        Ok(detect_axes(&s.image, region.or(s.history.project().crop)))
+    }
+
+    fn image_colours(&mut self, region: Option<CropRegion>) -> ExecResult<Vec<[u8; 3]>> {
+        let s = self.session()?;
+        Ok(image_colours(&s.image, region.or(s.history.project().crop)))
+    }
+
+    fn undo(&mut self) -> ExecResult<Step> {
+        let s = self.session()?;
+        let before = s.history.clone();
+        if !s.history.undo() {
+            return Err("nothing to undo".into());
+        }
+        s.save_or_roll_back(before)?;
+        Ok(Step {
+            message: "undid the last change; saved".into(),
+            can_undo: s.history.can_undo(),
+            can_redo: s.history.can_redo(),
+        })
+    }
+
+    fn redo(&mut self) -> ExecResult<Step> {
+        let s = self.session()?;
+        let before = s.history.clone();
+        if !s.history.redo() {
+            return Err("nothing to redo".into());
+        }
+        s.save_or_roll_back(before)?;
+        Ok(Step {
+            message: "redid the last undone change; saved".into(),
+            can_undo: s.history.can_undo(),
+            can_redo: s.history.can_redo(),
+        })
+    }
+
+    fn save(&mut self) -> ExecResult<Saved> {
+        let s = self.session()?;
+        s.file.save_checked(s.history.project()).map_err(refusal)?;
+        Ok(Saved {
+            message: "project.json saved (in Headless mode every change is saved at once)".into(),
+            folder: s.file.folder().to_path_buf(),
+        })
+    }
+
+    fn export(&mut self) -> ExecResult<Exported> {
+        let s = self.session()?;
+        // An Export of what this server holds, while project.json says something else, would
+        // be evidence of a Project nobody sees: refuse like a save.
+        if s.file.changed_on_disk().map_err(|e| e.to_string())? {
+            return Err(refusal(IoError::ChangedOnDisk(
+                s.file.folder().to_path_buf(),
+            )));
+        }
+        let project = s.history.project();
+        let folder = s.file.folder();
+        let export = save_export(project, folder).map_err(|e| e.to_string())?;
+        let overlay =
+            save_overlay(project, folder).map_err(|e| format!("cannot write the Overlay: {e}"))?;
+        Ok(Exported {
+            digitise_command: digitise_command(project, &export),
+            export,
+            overlay,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use digiplot_core::{CalibrationPoint, Point};
+    use image::Rgba;
+
+    /// A white 200 x 100 PNG with a red block, in a temporary folder; returns (dir, image path).
+    fn image() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut img = RgbaImage::from_pixel(200, 100, Rgba([255, 255, 255, 255]));
+        for x in 20..40 {
+            for y in 20..40 {
+                img.put_pixel(x, y, Rgba([230, 25, 75, 255]));
+            }
+        }
+        let path = dir.path().join("fig.png");
+        img.save(&path).unwrap();
+        (dir, path)
+    }
+
+    fn add(h: &mut Headless, name: &str) -> ExecResult<OpOutcome> {
+        h.apply(Operation::AddDataset {
+            name: name.into(),
+            colour: None,
+        })
+    }
+
+    fn on_disk(folder: &Path) -> digiplot_core::Project {
+        digiplot_core::Project::open(folder).unwrap()
+    }
+
+    #[test]
+    fn nothing_open_is_a_readable_error() {
+        let mut h = Headless::new();
+        let err = h.state().unwrap_err();
+        assert!(
+            err.contains("new_project") && err.contains("open_project"),
+            "{err}"
+        );
+        assert!(
+            add(&mut h, "OH")
+                .unwrap_err()
+                .contains("no Project is open")
+        );
+        assert!(h.undo().is_err() && h.export().is_err());
+    }
+
+    #[test]
+    fn every_change_undo_and_redo_is_saved_at_once() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        let info = h.new_project(&img, dir.path()).unwrap();
+        assert!(info.folder.ends_with("fig.digiplot"));
+        assert_eq!(
+            (info.state.image_width, info.state.image_height),
+            (200, 100)
+        );
+
+        add(&mut h, "OH").unwrap();
+        assert_eq!(on_disk(&info.folder).datasets.len(), 1);
+        h.undo().unwrap();
+        assert!(on_disk(&info.folder).datasets.is_empty());
+        let step = h.redo().unwrap();
+        assert!(step.can_undo && !step.can_redo);
+        assert_eq!(on_disk(&info.folder).datasets.len(), 1);
+        assert_eq!(h.redo().unwrap_err(), "nothing to redo");
+        h.save().unwrap();
+    }
+
+    #[test]
+    fn a_change_on_disk_is_refused_rolled_back_and_names_live_mode() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        let folder = h.new_project(&img, dir.path()).unwrap().folder;
+        add(&mut h, "OH").unwrap();
+
+        // Someone else (the window) saves the Project.
+        let mut theirs = on_disk(&folder);
+        theirs.add_dataset("theirs").unwrap();
+        theirs.save(&folder).unwrap();
+        let bytes = std::fs::read(folder.join("project.json")).unwrap();
+
+        for err in [
+            add(&mut h, "H2O2").unwrap_err(),
+            h.undo().unwrap_err(),
+            h.save().unwrap_err(),
+            h.export().unwrap_err(),
+        ] {
+            assert!(err.contains("changed on disk"), "{err}");
+            assert!(err.contains("Live mode"), "{err}");
+            assert!(err.contains("--connect 7994"), "{err}");
+        }
+        assert_eq!(std::fs::read(folder.join("project.json")).unwrap(), bytes);
+        // Memory rolled back too: only `OH`, and the undo step of `OH` still there.
+        let state = h.state().unwrap().state;
+        assert_eq!(state.datasets.len(), 1);
+        assert!(state.can_undo);
+
+        // Reopening reloads what is on disk.
+        let info = h.open_project(&folder).unwrap();
+        assert!(info.note.unwrap().contains("reloaded"));
+        assert_eq!(info.state.datasets.len(), 2);
+        assert!(!info.state.can_undo);
+        add(&mut h, "H2O2").unwrap();
+    }
+
+    #[test]
+    fn reopening_an_unchanged_project_keeps_its_history() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        let folder = h.new_project(&img, dir.path()).unwrap().folder;
+        add(&mut h, "OH").unwrap();
+        let info = h.open_project(&folder).unwrap();
+        assert!(info.state.can_undo);
+        assert!(info.note.unwrap().contains("already open"));
+    }
+
+    #[test]
+    fn new_project_over_an_existing_folder_points_to_open_project() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        h.new_project(&img, dir.path()).unwrap();
+        let err = h.new_project(&img, dir.path()).unwrap_err();
+        assert!(err.contains("open_project"), "{err}");
+    }
+
+    #[test]
+    fn view_is_a_png_and_queries_read_the_image() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        h.new_project(&img, dir.path()).unwrap();
+        let view = h.view(ViewRequest::default()).unwrap();
+        assert_eq!(&view.png[1..4], b"PNG");
+        assert_eq!((view.info.width, view.info.height), (200, 100));
+        let colours = h.image_colours(None).unwrap();
+        assert_eq!(colours.first(), Some(&[230, 25, 75]));
+        let axes = h.detect_axes(None).unwrap();
+        assert!(axes.x_axis.is_none());
+        let err = h
+            .view(ViewRequest {
+                region: Some(CropRegion::new(500.0, 500.0, 10.0, 10.0).unwrap()),
+                ..ViewRequest::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+    }
+
+    #[test]
+    fn auto_trace_reads_the_loaded_image_and_export_writes_both_files() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        h.new_project(&img, dir.path()).unwrap();
+        h.apply(Operation::AddDataset {
+            name: "blob".into(),
+            colour: Some(digiplot_core::ColourSpec::Hex("#e6194b".into())),
+        })
+        .unwrap();
+        let o = h
+            .apply(Operation::AutoTrace {
+                dataset: 0.into(),
+                kind: digiplot_core::TraceKind::Markers,
+                n: None,
+                tolerance: None,
+                replace: false,
+            })
+            .unwrap();
+        assert_eq!(o.new_points, [0]);
+        // No Calibration yet: the export is refused with the reason.
+        assert!(h.export().unwrap_err().contains("cannot export"));
+        let p = |px, py, value| CalibrationPoint { px, py, value };
+        h.apply(Operation::SetCalibration {
+            x1: p(0.0, 100.0, 0.0),
+            x2: p(200.0, 100.0, 2.0),
+            y1: p(0.0, 100.0, 0.0),
+            y2: p(0.0, 0.0, 1.0),
+            x_scale: None,
+            y_scale: None,
+            rotation_correction: None,
+        })
+        .unwrap();
+        h.apply(Operation::AddPoints {
+            dataset: 0.into(),
+            points: vec![Point {
+                px: 100.0,
+                py: 50.0,
+            }],
+        })
+        .unwrap();
+        let e = h.export().unwrap();
+        assert!(e.export.is_file() && e.overlay.is_file());
+        assert!(
+            e.digitise_command
+                .starts_with("literarthur digitise '<paper>' "),
+            "{}",
+            e.digitise_command
+        );
+    }
+}
