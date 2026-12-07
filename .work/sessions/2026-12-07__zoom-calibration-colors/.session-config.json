@@ -103,6 +103,30 @@
         "ticket": "02-dataset-colour",
         "commit": "1d8a980"
       }
+    },
+    {
+      "at": "2026-12-07T15:10:19.597Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-image-colours.md",
+        "03-implement/03-image-colours/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-image-colours"
+      }
+    },
+    {
+      "at": "2026-12-07T15:13:31.626Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-image-colours/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-image-colours",
+        "commit": "26a9950"
+      }
     }
   ],
   "current_phase": "ship",
