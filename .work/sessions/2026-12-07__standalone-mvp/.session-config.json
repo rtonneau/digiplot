@@ -78,6 +78,30 @@
         "ticket": "01-core-model",
         "commit": "b6fd773"
       }
+    },
+    {
+      "at": "2026-12-07T12:30:02.854Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-core-project-io.md",
+        "03-implement/02-core-project-io/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-core-project-io"
+      }
+    },
+    {
+      "at": "2026-12-07T12:35:21.672Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-core-project-io/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-core-project-io",
+        "commit": "a39f333"
+      }
     }
   ],
   "current_phase": "ship",
