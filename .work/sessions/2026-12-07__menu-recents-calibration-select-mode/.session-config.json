@@ -150,8 +150,32 @@
         "ticket": "04-calibration-run",
         "commit": "a00839b"
       }
+    },
+    {
+      "at": "2026-12-07T16:09:59.236Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-navigate-select.md",
+        "03-implement/05-navigate-select/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-navigate-select"
+      }
+    },
+    {
+      "at": "2026-12-07T16:13:29.616Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/05-navigate-select/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-navigate-select",
+        "commit": "571298f"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "ship_mode": "delegate"
 }
