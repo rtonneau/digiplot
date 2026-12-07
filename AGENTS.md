@@ -1,0 +1,24 @@
+# digiplot
+
+Rust figure digitiser: calibrate a plot's axes on an image, pick curve points, export them.
+Standalone first; later the digitisation tool of LiterArthur
+(`${DEV_DIR}/AICODE/LiterArthur`).
+
+## Layout
+
+- Cargo workspace, edition 2024. `crates/digiplot-core` (library: model and export, no UI
+  dependency) and `crates/digiplot` (the application binary).
+- `docs/literarthur-interface.md`: what LiterArthur needs from digiplot. Read it before any
+  change to the export format, calibration or point model.
+- `.work/`: grill-plan-ship sessions (`/gps`).
+
+## Rules
+
+- Keep every LiterArthur-facing behaviour in `digiplot-core`, so the base can later link it or
+  call the binary without the UI.
+- The export must stay readable by LiterArthur's importer as it is today (the WebPlotDigitizer
+  JSON subset of the interface doc). A format change there is a change in both repositories.
+- Never write into a LiterArthur repository from here, except through its own `literarthur`
+  command. Its rules (`AGENTS.md` there) decide what may be written.
+- Before claiming work is done: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`.

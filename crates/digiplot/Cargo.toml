@@ -1,0 +1,9 @@
+[package]
+name = "digiplot"
+description = "Standalone figure digitiser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+digiplot-core.workspace = true

@@ -1,0 +1,13 @@
+# Rust build output
+/target/
+
+# Scratch and local agent state
+.scratch/
+.claude/settings.local.json
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+[package]
+name = "digiplot-core"
+description = "Figure digitisation: axis calibration, curve points, WebPlotDigitizer-compatible export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
