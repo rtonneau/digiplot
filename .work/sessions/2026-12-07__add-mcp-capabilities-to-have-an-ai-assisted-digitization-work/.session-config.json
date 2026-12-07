@@ -257,14 +257,47 @@
         "ticket": "08-docs",
         "commit": "658c252"
       }
+    },
+    {
+      "at": "2026-12-07T20:49:59.738Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-07T21:05:23.536Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/1"
+      }
+    },
+    {
+      "at": "2026-12-07T21:05:17.159Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
     }
   ],
-  "current_phase": "finish-pending",
+  "current_phase": "finished",
   "git": {
     "branch": "feat/mcp-ai-digitisation",
     "base_branch": "main",
     "branch_created_at": "2026-12-07T19:13:15.252Z",
-    "pr_url": null
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/1"
   },
-  "ship_mode": "delegate"
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-07__add-mcp-capabilities-to-have-an-ai-assisted-digitization-work.md",
+    "written_at": "2026-12-07T20:49:59.718Z"
+  },
+  "finished_at": "2026-12-07T21:05:17.159Z"
 }
