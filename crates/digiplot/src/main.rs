@@ -4,7 +4,7 @@
 //! digiplot: the standalone figure digitiser, a Slint UI over `digiplot-core`.
 //!
 //! The UI keeps only view state (mode, [`View`], the drag in progress, the active Dataset and
-//! selected Point, the Calibration slot being placed); every Project change goes through core's
+//! selected Point, the Calibration run in progress); every Project change goes through core's
 //! [`History`], so it can be undone, and a Project is saved back into its own folder. The
 //! interaction rules live in `state.rs` (pure, unit-tested); this file wires them to the window.
 //!
@@ -21,9 +21,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use digiplot_core::{
-    AxisScale, CalibrationError, CalibrationPoint, CalibrationSlot, CropRegion, History, Project,
-    ProjectError, digitise_command, export_file_name, format_value, overlay_file_name, save_export,
-    save_overlay,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, History, Project, ProjectError,
+    digitise_command, export_file_name, format_value, overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::{
@@ -123,9 +122,13 @@ struct App {
     status_error: bool,
     selection: Selection,
     calibrate: Calibrate,
+    /// Texts last pushed to the four Calibration value fields. A field is set only when its text
+    /// changes (or `force_cal_values`), so a refresh never overwrites what the user is typing.
+    shown_cal_values: Option<[String; 4]>,
+    force_cal_values: bool,
     /// One-shot requests to the window, applied by [`push`].
-    set_cal_value: Option<String>,
     focus_cal_value: bool,
+    focus_canvas: bool,
     clear_dataset_name: bool,
     /// Text last pushed to each metadata text field ([`MetaField::TEXT`] order). A field is set
     /// only when its text changes, so a refresh never overwrites what the user is typing in
@@ -164,8 +167,10 @@ impl App {
             status_error: false,
             selection: Selection::default(),
             calibrate: Calibrate::default(),
-            set_cal_value: None,
+            shown_cal_values: None,
+            force_cal_values: false,
             focus_cal_value: false,
+            focus_canvas: false,
             clear_dataset_name: false,
             shown_fields: None,
             refresh_field: None,
@@ -292,15 +297,14 @@ impl App {
         let reframe = (mode == state::Mode::Crop) != (self.mode == state::Mode::Crop);
         self.mode = mode;
         self.drag = Drag::None;
-        self.calibrate.pending = None;
+        // Leaving Calibrate mode drops a run; entering it starts one if there is no Calibration.
+        self.calibrate = match self.session.as_ref().map(Session::project) {
+            Some(p) if mode == state::Mode::Calibrate => Calibrate::start(&p.calibration),
+            _ => Calibrate::default(),
+        };
+        self.force_cal_values = true;
         if reframe {
             self.frame(ui);
-        }
-        if mode == state::Mode::Calibrate
-            && let Some(p) = self.session.as_ref().map(Session::project)
-        {
-            self.calibrate = Calibrate::start(&p.calibration);
-            self.set_cal_value = Some(state::slot_value_text(&p.calibration, self.calibrate.slot));
         }
         self.info(mode_hint(mode));
     }
@@ -338,13 +342,11 @@ impl App {
         // Indexes may now name other Points: drop the selected one.
         self.selection.point = None;
         self.selection.normalise(s.project());
-        self.calibrate.after_history(&s.project().calibration);
+        // A run's pending crosses are dropped (the value fields follow the Calibration again).
         if self.mode == state::Mode::Calibrate {
-            self.set_cal_value = Some(state::slot_value_text(
-                &s.project().calibration,
-                self.calibrate.slot,
-            ));
+            self.calibrate.after_history(&s.project().calibration);
         }
+        self.force_cal_values = true;
         if crop_changed {
             self.frame(ui);
         }
@@ -356,13 +358,9 @@ impl App {
         }
     }
 
-    /// Calibrate mode with an unset slot to place (see [`Scene::placing`]).
-    fn placing(&self, p: &Project) -> bool {
-        self.mode == state::Mode::Calibrate
-            && self
-                .calibrate
-                .slot
-                .is_some_and(|slot| p.calibration.point(slot).is_none())
+    /// Calibrate mode with a Calibration run active (see [`Scene::placing`]).
+    fn placing(&self) -> bool {
+        self.mode == state::Mode::Calibrate && self.calibrate.placing()
     }
 
     /// End the run of arrow-key nudges: the next one is a new undo step. Called whenever the
@@ -374,7 +372,7 @@ impl App {
     }
 
     /// Arrow key (`dx`, `dy` signs on the screen): move the selected Point, or in Calibrate mode
-    /// the current Calibration point, by 1 screen pixel (10 with `shift`). A run of nudges of
+    /// the selected Calibration cross, by 1 screen pixel (10 with `shift`). A run of nudges of
     /// the same target is one undo step.
     fn nudge(&mut self, dx: i32, dy: i32, shift: bool) {
         if self.drag != Drag::None || self.eyedropper {
@@ -387,15 +385,15 @@ impl App {
             return;
         };
         if self.mode == state::Mode::Calibrate {
+            if self.calibrate.run {
+                return;
+            }
             let Some(slot) = self.calibrate.slot else {
                 return;
             };
             let Some(old) = s.project().calibration.point(slot) else {
                 return;
             };
-            if self.calibrate.pending.is_some() {
-                return;
-            }
             let point = CalibrationPoint {
                 px: old.px + delta.0,
                 py: old.py + delta.1,
@@ -459,7 +457,7 @@ impl App {
             view: &s.view,
             project: s.project(),
             active: self.selection.active,
-            placing: self.placing(s.project()),
+            placing: self.placing(),
             marker_scale: self.settings.marker_size.scale(),
         };
         let (drag, action) = Drag::press(&scene, pan, button, at);
@@ -490,7 +488,7 @@ impl App {
             view: &s.view,
             project: s.project(),
             active: self.selection.active,
-            placing: self.placing(s.project()),
+            placing: self.placing(),
             marker_scale: self.settings.marker_size.scale(),
         };
         let (drag, action) = self.drag.release(&scene, button, at);
@@ -590,94 +588,93 @@ impl App {
         }
     }
 
+    /// A click in Calibrate mode: the next pending cross of the run. After the fourth, the X1
+    /// value field takes the keyboard focus. Without a run (the Calibration is set) it does
+    /// nothing but say what to do.
     fn place_calibration(&mut self, at: (f64, f64)) {
         match self.calibrate.place(at) {
             Ok(slot) => {
-                if let Some(p) = self.session.as_ref().map(Session::project) {
-                    self.set_cal_value = Some(state::slot_value_text(&p.calibration, Some(slot)));
-                }
-                self.focus_cal_value = true;
-                self.info(format!(
-                    "{} placed at px {:.1}, py {:.1}: type its value and press Enter.",
-                    slot_name(slot),
-                    at.0,
-                    at.1
-                ));
+                let message = match self.calibrate.next_slot() {
+                    Some(next) => format!(
+                        "{} placed at px {:.1}, py {:.1}. Next: click {}. Esc takes the last one back.",
+                        slot_name(slot),
+                        at.0,
+                        at.1,
+                        slot_name(next)
+                    ),
+                    None => {
+                        self.focus_cal_value = true;
+                        format!(
+                            "{} placed at px {:.1}, py {:.1}. Type the four values (Enter moves on), then Apply.",
+                            slot_name(slot),
+                            at.0,
+                            at.1
+                        )
+                    }
+                };
+                self.info(message);
             }
-            Err(message) => self.error(message),
+            Err(message) => self.info(message),
         }
     }
 
+    /// A press on a Calibration cross outside a run: select it for the arrow keys.
     fn select_slot(&mut self, ui: &AppWindow, slot: CalibrationSlot) {
         self.end_nudge_run();
         self.set_mode(ui, state::Mode::Calibrate);
-        self.calibrate.select(slot);
-        let Some(p) = self.session.as_ref().map(Session::project) else {
-            return;
-        };
-        self.set_cal_value = Some(state::slot_value_text(&p.calibration, Some(slot)));
-        let message = match p.calibration.point(slot) {
-            Some(_) => format!(
-                "{0} selected: click the image to move it, drag its cross, or type a new value.",
-                slot_name(slot)
-            ),
-            None => format!("{} selected: click the image to place it.", slot_name(slot)),
-        };
-        self.info(message);
-    }
-
-    /// The typed value of the current slot: sets the Calibration point (at the pending click,
-    /// or where it already is), then moves on to the next unset slot.
-    fn commit_calibration(&mut self, text: &str) {
-        let Some(p) = self.project() else {
-            return;
-        };
-        let result = state::parse_value(text)
-            .and_then(|value| self.calibrate.point_for(&p.calibration, value));
-        let (slot, point) = match result {
-            Ok(r) => r,
-            Err(message) => {
-                self.error(message);
-                return;
-            }
-        };
-        if self
-            .edit(|p| p.calibration.set_point(slot, point))
-            .is_none()
-        {
+        if self.calibrate.run {
             return;
         }
+        self.calibrate.slot = Some(slot);
+        self.info(format!(
+            "{} selected: drag its cross, or use the arrow keys (Shift for 10 pixels).",
+            slot_name(slot)
+        ));
+    }
+
+    /// The Recalibrate button: a Calibration run over the existing Calibration, whose crosses
+    /// stay until Apply and whose values fill the fields.
+    fn recalibrate(&mut self, ui: &AppWindow) {
+        self.set_mode(ui, state::Mode::Calibrate);
         let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
             return;
         };
-        self.calibrate.committed(&cal);
-        self.set_cal_value = Some(state::slot_value_text(&cal, self.calibrate.slot));
-        let set = format!("{} = {} set.", slot_name(slot), format_value(point.value));
-        match self.calibrate.slot {
-            Some(next) => self.info(format!(
-                "{set} Next: click the image to place {}.",
-                slot_name(next)
-            )),
-            None if cal.is_complete() => self.info(format!("{set} The Calibration is complete.")),
-            None => self.error(format!("{set} {}", state::calibration_status(&cal))),
-        }
+        self.calibrate.recalibrate(&cal);
+        self.force_cal_values = true;
+        self.info("Recalibrate: click X1, X2, Y1 and Y2 in turn. Esc takes the last one back.");
     }
 
-    fn clear_slot(&mut self) {
-        let Some(slot) = self.calibrate.slot else {
+    /// Apply the four typed values: with a run, all four points (the pending positions) in one
+    /// edit; without, the values at the current positions. A refusal shows the error and keeps
+    /// the run and the Project.
+    fn apply_calibration(&mut self, texts: [String; 4]) {
+        let Some(p) = self.project() else {
             return;
         };
-        self.calibrate.pending = None;
-        if self
-            .edit(|p| {
-                p.calibration.clear_point(slot);
-                Ok::<_, CalibrationError>(())
-            })
-            .is_some()
-        {
-            self.set_cal_value = Some(String::new());
-            self.info(format!("{} cleared.", slot_name(slot)));
+        let was_run = self.calibrate.run;
+        let built = self.calibrate.apply(&p.calibration, &texts);
+        let cal = match built {
+            Ok(cal) => cal,
+            Err(message) => {
+                self.error(format!("Refused: {message}"));
+                return;
+            }
+        };
+        let edited = self.edit(|p| {
+            p.calibration = cal.clone();
+            Ok::<_, std::convert::Infallible>(())
+        });
+        if edited.is_none() {
+            return;
         }
+        self.calibrate.applied(&cal);
+        self.force_cal_values = true;
+        self.focus_canvas = true;
+        self.info(if was_run {
+            "Calibration applied."
+        } else {
+            "Calibration values applied."
+        });
     }
 
     fn move_cross(&mut self, slot: CalibrationSlot, to: (f64, f64)) {
@@ -693,7 +690,6 @@ impl App {
             .edit(|p| p.calibration.set_point(slot, point))
             .is_some()
         {
-            self.calibrate.pending = None;
             self.info(format!(
                 "{} moved to px {:.1}, py {:.1}.",
                 slot_name(slot),
@@ -938,12 +934,29 @@ impl App {
         self.end_nudge_run();
         match self.mode {
             state::Mode::Crop => self.set_mode(ui, state::Mode::Navigate),
-            state::Mode::Calibrate if self.calibrate.pending.is_some() => {
-                self.calibrate.pending = None;
-                self.info("Placement cancelled.");
-            }
+            state::Mode::Calibrate if self.calibrate.run => self.escape_run(),
             _ if self.selection.point.is_some() => self.selection.point = None,
             _ => {}
+        }
+    }
+
+    /// Esc during a Calibration run: take back the last pending cross; with none left, end a
+    /// run over an existing Calibration (the first one has nothing to go back to).
+    fn escape_run(&mut self) {
+        if let Some(slot) = self.calibrate.step_back() {
+            self.info(format!(
+                "{} taken back: click the image to place it again.",
+                slot_name(slot)
+            ));
+            return;
+        }
+        let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
+            return;
+        };
+        if state::point_count(&cal) > 0 {
+            self.calibrate.cancel_run(&cal);
+            self.force_cal_values = true;
+            self.info("Recalibrate cancelled: the Calibration is as it was.");
         }
     }
 
@@ -1013,7 +1026,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => {
-            "Calibrate: click the image to place X1, X2, Y1 and Y2 in turn, typing each value then Enter. Drag a cross to move it."
+            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
         }
         state::Mode::Pick => {
             "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
@@ -1104,8 +1117,9 @@ fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
     out
 }
 
-/// The Calibration crosses to draw: each set point tagged with its value, the one being dragged
-/// where it is dragged, and a placed point still waiting for its value.
+/// The Calibration crosses to draw: each set point tagged with its value (the old ones stay
+/// during a run, until Apply), the one being dragged where it is dragged, and the run's pending
+/// crosses, still waiting for their values.
 fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -> Vec<CalCross> {
     let cal = &p.calibration;
     let moving = drag.moving_cross();
@@ -1125,37 +1139,40 @@ fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -
             });
         }
     }
-    if let (state::Mode::Calibrate, Some(slot), Some((x, y))) =
-        (mode, calibrate.slot, calibrate.pending)
-    {
-        out.push(CalCross {
-            x: x as f32,
-            y: y as f32,
-            tag: format!("{} ?", slot_name(slot)).into(),
-            pending: true,
-            x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
-        });
+    if mode == state::Mode::Calibrate && calibrate.run {
+        for (slot, (x, y)) in SLOTS.into_iter().zip(calibrate.pending.iter().copied()) {
+            out.push(CalCross {
+                x: x as f32,
+                y: y as f32,
+                tag: format!("{} ?", slot_name(slot)).into(),
+                pending: true,
+                x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
+            });
+        }
     }
     out
 }
 
 fn calibration_prompt(app: &App, p: &Project) -> String {
-    if app.mode != state::Mode::Calibrate {
-        return "Choose Calibrate, or a slot above, to place X1, X2, Y1 and Y2.".into();
+    let cal = &app.calibrate;
+    if app.mode == state::Mode::Calibrate && cal.run {
+        return match cal.next_slot() {
+            Some(slot) => format!(
+                "Click the image to place {} ({} of 4 placed). Esc takes the last one back.",
+                slot_name(slot),
+                cal.pending.len()
+            ),
+            None => "All four placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
+                .into(),
+        };
     }
-    match (app.calibrate.slot, app.calibrate.pending) {
-        (None, _) => {
-            "Calibration complete. Choose a slot to place it again, or drag a cross.".into()
+    match state::point_count(&p.calibration) {
+        0 => "Choose Calibrate, then click X1, X2, Y1 and Y2 on the image.".into(),
+        4 => {
+            "Drag a cross to move it, or edit a value and Apply. Recalibrate places all four again."
+                .into()
         }
-        (Some(slot), Some((x, y))) => format!(
-            "Value of {} at px {x:.1}, py {y:.1}: type it, then Enter.",
-            slot_name(slot)
-        ),
-        (Some(slot), None) if p.calibration.point(slot).is_some() => format!(
-            "{}: click the image to move it, or type a new value.",
-            slot_name(slot)
-        ),
-        (Some(slot), None) => format!("Click the image to place {}.", slot_name(slot)),
+        _ => "Calibration incomplete: click Recalibrate to place all four points.".into(),
     }
 }
 
@@ -1225,9 +1242,6 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_recent_titles(ModelRc::new(VecModel::from(titles)));
         app.shown_recent = Some(app.settings.recent.clone());
     }
-    if let Some(text) = app.set_cal_value.take() {
-        ui.set_cal_value(text.into());
-    }
     if std::mem::take(&mut app.clear_dataset_name) {
         ui.set_dataset_name("".into());
     }
@@ -1244,7 +1258,9 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_loupe_visible(false);
         ui.set_has_dataset(false);
         ui.set_has_selection(false);
-        ui.set_cal_can_set(false);
+        ui.set_cal_can_apply(false);
+        ui.set_cal_can_recalibrate(false);
+        ui.set_cal_run(false);
         ui.set_points_title("Points".into());
         ui.set_digitise_command("".into());
         ui.set_export_names("".into());
@@ -1328,19 +1344,44 @@ fn push(ui: &AppWindow, app: &mut App) {
         crosses(p, &app.calibrate, app.mode, &app.drag),
     );
 
-    // Calibration panel.
+    // Calibration panel: during a run the pending positions, else the Calibration's.
     let calibrating = app.mode == state::Mode::Calibrate;
+    let run = calibrating && app.calibrate.run;
     let slots = SLOTS
         .iter()
-        .map(|slot| SlotItem {
+        .enumerate()
+        .map(|(i, slot)| SlotItem {
             name: slot_name(*slot).into(),
-            text: state::slot_text(&p.calibration, *slot).into(),
-            current: calibrating && app.calibrate.slot == Some(*slot),
+            text: match (run, app.calibrate.pending.get(i)) {
+                (true, Some((x, y))) => format!("px {x:.1}, py {y:.1} (pending)"),
+                (true, None) => "click to place".into(),
+                (false, _) => state::slot_text(&p.calibration, *slot),
+            }
+            .into(),
+            current: if run {
+                app.calibrate.next_slot() == Some(*slot)
+            } else {
+                calibrating && app.calibrate.slot == Some(*slot)
+            },
         })
         .collect();
     sync(&app.models.slots, slots);
+    let values = if run {
+        app.calibrate.values.clone()
+    } else {
+        state::value_texts(&p.calibration)
+    };
+    if app.shown_cal_values.as_ref() != Some(&values) || std::mem::take(&mut app.force_cal_values) {
+        ui.set_cal_value_0(values[0].as_str().into());
+        ui.set_cal_value_1(values[1].as_str().into());
+        ui.set_cal_value_2(values[2].as_str().into());
+        ui.set_cal_value_3(values[3].as_str().into());
+        app.shown_cal_values = Some(values);
+    }
     ui.set_cal_prompt(calibration_prompt(app, p).into());
-    ui.set_cal_can_set(calibrating && app.calibrate.slot.is_some());
+    ui.set_cal_run(run);
+    ui.set_cal_can_apply(app.calibrate.can_apply(&p.calibration));
+    ui.set_cal_can_recalibrate(!run);
     ui.set_x_log(p.calibration.x_scale == AxisScale::Log10);
     ui.set_y_log(p.calibration.y_scale == AxisScale::Log10);
     ui.set_rotation_correction(p.calibration.rotation_correction);
@@ -1411,6 +1452,9 @@ fn push(ui: &AppWindow, app: &mut App) {
 
     if std::mem::take(&mut app.focus_cal_value) {
         ui.invoke_focus_cal_value();
+    }
+    if std::mem::take(&mut app.focus_canvas) {
+        ui.invoke_focus_canvas();
     }
 }
 
@@ -1604,7 +1648,7 @@ impl Ctx {
             app.pointer = None;
             app.selection = selection;
             app.calibrate = Calibrate::default();
-            app.set_cal_value = Some(String::new());
+            app.force_cal_values = true;
             app.clear_dataset_name = true;
             app.shown_fields = None;
             app.frame(ui);
@@ -1756,15 +1800,12 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
 
     let c = ctx.clone();
-    ui.on_cal_select_slot(move |i| {
-        if let Some(slot) = usize::try_from(i).ok().and_then(|i| SLOTS.get(i)).copied() {
-            c.update(move |ui, app| app.select_slot(ui, slot));
-        }
+    ui.on_cal_apply(move |x1, x2, y1, y2| {
+        let texts = [x1, x2, y1, y2].map(String::from);
+        c.update(move |_, app| app.apply_calibration(texts));
     });
     let c = ctx.clone();
-    ui.on_cal_commit(move |text| c.update(move |_, app| app.commit_calibration(&text)));
-    let c = ctx.clone();
-    ui.on_cal_clear(move || c.update(|_, app| app.clear_slot()));
+    ui.on_cal_recalibrate(move || c.update(|ui, app| app.recalibrate(ui)));
     let c = ctx.clone();
     ui.on_cal_scale(move |x_axis, log| c.update(move |_, app| app.set_scale(x_axis, log)));
     let c = ctx.clone();

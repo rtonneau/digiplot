@@ -27,7 +27,7 @@ export struct PointMarker {
     active: bool,
 }
 
-// A Calibration cross at image pixel (x, y); `pending`: placed, waiting for its value.
+// A Calibration cross at image pixel (x, y); `pending`: placed in the current run, waiting for Apply.
 // `x-axis`: an X point, tagged below the cross (Y points above), so X1 and Y1 at the same
 // origin both stay readable.
 export struct CalCross {
@@ -38,7 +38,8 @@ export struct CalCross {
     x-axis: bool,
 }
 
-// One Calibration slot in the side panel.
+// One Calibration slot in the side panel: its position text, and `current` for the slot the next
+// click places (during a run) or the selected cross.
 export struct SlotItem {
     name: string,
     text: string,
@@ -93,8 +94,8 @@ component PointMark inherits Rectangle {
     }
 }
 
-// One Calibration cross with its tag, as drawn on the canvas and in the Loupe; a placed one
-// waiting for its value is orange. Place it with x and y.
+// One Calibration cross with its tag, as drawn on the canvas and in the Loupe; a pending one
+// of the current run is orange. Place it with x and y.
 component CrossMark inherits Rectangle {
     in property <CalCross> c;
     // Marker size factor (Settings); 1 is the base size.
@@ -482,6 +483,59 @@ component InfoRow inherits HorizontalLayout {
     }
 }
 
+// One Calibration point in the side panel: its name, its value field and its position.
+component CalRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> position;
+    in property <bool> current;
+    in property <bool> editable;
+    in-out property <string> value;
+    callback accepted(text: string);
+    callback escape();
+    public function focus-edit() {
+        edit.focus();
+        edit.select-all();
+    }
+    spacing: 4px;
+    Text {
+        text: root.label;
+        width: 24px;
+        vertical-alignment: center;
+        font-weight: root.current ? 700 : 400;
+    }
+    // Esc in the field acts as on the canvas (takes back the last pending cross), so it works
+    // while the values are being typed.
+    FocusScope {
+        width: 84px;
+        min-height: edit.min-height;
+        preferred-height: edit.preferred-height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escape();
+                return accept;
+            }
+            return reject;
+        }
+        edit := LineEdit {
+            text <=> root.value;
+            placeholder-text: "value";
+            enabled: root.editable;
+            width: 84px;
+            accepted(t) => { root.accepted(t); }
+        }
+    }
+    Text {
+        text: root.position;
+        wrap: char-wrap;
+        font-size: 11px;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        color: Palette.foreground.transparentize(35%);
+    }
+}
+
 // A metadata text field: committed on Enter and when it loses the keyboard focus.
 component FieldRow inherits HorizontalLayout {
     in property <string> label;
@@ -595,8 +649,15 @@ export component AppWindow inherits Window {
     // Calibration panel.
     in property <[SlotItem]> cal-slots;
     in property <string> cal-prompt;
-    in-out property <string> cal-value;
-    in property <bool> cal-can-set;
+    // The four value fields, X1, X2, Y1, Y2. Typed text is read at Apply.
+    in-out property <string> cal-value-0;
+    in-out property <string> cal-value-1;
+    in-out property <string> cal-value-2;
+    in-out property <string> cal-value-3;
+    // A Calibration run is active; the values can be applied; Recalibrate can start a run.
+    in property <bool> cal-run;
+    in property <bool> cal-can-apply;
+    in property <bool> cal-can-recalibrate;
     in-out property <bool> x-log;
     in-out property <bool> y-log;
     in-out property <bool> rotation-correction;
@@ -670,9 +731,8 @@ export component AppWindow inherits Window {
     callback loupe-set-factor(factor: int);
     callback loupe-set-always(on: bool);
 
-    callback cal-select-slot(index: int);
-    callback cal-commit(text: string);
-    callback cal-clear();
+    callback cal-apply(x1: string, x2: string, y1: string, y2: string);
+    callback cal-recalibrate();
     callback cal-scale(x-axis: bool, log: bool);
     callback cal-rotation(on: bool);
     callback dataset-select(index: int);
@@ -690,11 +750,15 @@ export component AppWindow inherits Window {
     callback export-overlay();
     callback command-copied();
 
-    // Put the keyboard focus in the Calibration value field, its text selected (after a click
-    // placed a Calibration point).
+    // Put the keyboard focus in the X1 value field, its text selected (after the fourth click of
+    // a Calibration run).
     public function focus-cal-value() {
-        cal-value-edit.focus();
-        cal-value-edit.select-all();
+        cal-row-0.focus-edit();
+    }
+
+    // Give the keyboard back to the canvas (after Apply), so Esc and the arrow keys work.
+    public function focus-canvas() {
+        canvas.take-focus();
     }
 
     MenuBar {
@@ -862,40 +926,57 @@ export component AppWindow inherits Window {
                     enabled: root.has-project;
                     VerticalLayout {
                         spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 4px;
-                            for s[i] in root.cal-slots: Button {
-                                text: s.name;
-                                primary: s.current;
-                                enabled: root.has-project;
-                                clicked => { root.cal-select-slot(i); }
-                            }
-                        }
-                        for s in root.cal-slots: InfoRow {
-                            label: s.name;
-                            label-width: 24px;
-                            value: s.text;
-                        }
                         Hint {
                             text: root.cal-prompt;
                         }
+                        cal-row-0 := CalRow {
+                            label: root.cal-slots[0].name;
+                            position: root.cal-slots[0].text;
+                            current: root.cal-slots[0].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-0;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { cal-row-1.focus-edit(); }
+                        }
+                        cal-row-1 := CalRow {
+                            label: root.cal-slots[1].name;
+                            position: root.cal-slots[1].text;
+                            current: root.cal-slots[1].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-1;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { cal-row-2.focus-edit(); }
+                        }
+                        cal-row-2 := CalRow {
+                            label: root.cal-slots[2].name;
+                            position: root.cal-slots[2].text;
+                            current: root.cal-slots[2].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-2;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { cal-row-3.focus-edit(); }
+                        }
+                        cal-row-3 := CalRow {
+                            label: root.cal-slots[3].name;
+                            position: root.cal-slots[3].text;
+                            current: root.cal-slots[3].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-3;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                        }
                         HorizontalLayout {
                             spacing: 4px;
-                            cal-value-edit := LineEdit {
-                                text <=> root.cal-value;
-                                placeholder-text: "value";
-                                enabled: root.cal-can-set;
-                                accepted(t) => { root.cal-commit(t); canvas.take-focus(); }
+                            Button {
+                                text: "Apply";
+                                primary: true;
+                                enabled: root.cal-can-apply;
+                                clicked => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
                             }
                             Button {
-                                text: "Set";
-                                enabled: root.cal-can-set;
-                                clicked => { root.cal-commit(root.cal-value); canvas.take-focus(); }
-                            }
-                            Button {
-                                text: "Clear";
-                                enabled: root.cal-can-set;
-                                clicked => { root.cal-clear(); canvas.take-focus(); }
+                                text: "Recalibrate";
+                                enabled: root.cal-can-recalibrate && root.has-project;
+                                clicked => { root.cal-recalibrate(); canvas.take-focus(); }
                             }
                         }
                         HorizontalLayout {
