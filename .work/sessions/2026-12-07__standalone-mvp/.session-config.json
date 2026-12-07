@@ -54,7 +54,32 @@
       "detail": {
         "tickets": 6
       }
+    },
+    {
+      "at": "2026-12-07T12:26:50.249Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-model.md",
+        "03-implement/01-core-model/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-model"
+      }
+    },
+    {
+      "at": "2026-12-07T12:29:59.255Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-model/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-model",
+        "commit": "b6fd773"
+      }
     }
   ],
-  "current_phase": "ship"
+  "current_phase": "ship",
+  "ship_mode": "delegate"
 }
