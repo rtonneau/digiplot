@@ -79,6 +79,30 @@
         "ticket": "01-rotation-correction",
         "commit": "1bb7b75"
       }
+    },
+    {
+      "at": "2026-12-07T15:05:20.475Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-dataset-colour.md",
+        "03-implement/02-dataset-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-dataset-colour"
+      }
+    },
+    {
+      "at": "2026-12-07T15:10:19.009Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-dataset-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-dataset-colour",
+        "commit": "1d8a980"
+      }
     }
   ],
   "current_phase": "ship",
