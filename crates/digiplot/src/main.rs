@@ -10,6 +10,7 @@
 //!
 //! `digiplot [<name>.digiplot]` opens the given Project folder at start.
 
+mod settings;
 mod state;
 mod view;
 
@@ -30,6 +31,7 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
+use settings::Settings;
 use state::{Action, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name};
 use view::{
     DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, View, loupe_visible, wheel_factor,
@@ -114,6 +116,9 @@ struct App {
     /// Loupe magnification of the view (0 is off) and "Always show". Not part of the Project.
     loupe_factor: u8,
     loupe_always: bool,
+    /// Per-user settings and the directory they are saved in (none if it cannot be resolved).
+    settings: Settings,
+    config_dir: Option<PathBuf>,
     status: String,
     status_error: bool,
     selection: Selection,
@@ -139,15 +144,20 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(settings: Settings, config_dir: Option<PathBuf>) -> Self {
+        let loupe_factor = Some(settings.loupe_factor)
+            .filter(|f| LOUPE_FACTORS.contains(f))
+            .unwrap_or(DEFAULT_LOUPE_FACTOR);
         Self {
             session: None,
             mode: state::Mode::Navigate,
             drag: Drag::None,
             cursor: None,
             pointer: None,
-            loupe_factor: DEFAULT_LOUPE_FACTOR,
-            loupe_always: false,
+            loupe_factor,
+            loupe_always: settings.loupe_always,
+            settings,
+            config_dir,
             status: String::new(),
             status_error: false,
             selection: Selection::default(),
@@ -161,6 +171,18 @@ impl App {
             shown_hex: None,
             refresh_hex: false,
             models: Models::new(),
+        }
+    }
+
+    /// Remember a Project folder in the Recent Projects and save the settings. A failed save is
+    /// reported in the status line but never stops the work.
+    fn remember_folder(&mut self, folder: &std::path::Path) {
+        self.settings.push_recent(folder);
+        if let Some(dir) = &self.config_dir
+            && let Err(e) = self.settings.save(dir)
+        {
+            let message = format!("Could not save the settings in {}: {e}", dir.display());
+            self.error(message);
         }
     }
 
@@ -1440,6 +1462,7 @@ impl Ctx {
                 return;
             }
         };
+        let remembered = folder.clone();
         let (w, h) = decoded.dimensions();
         let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(decoded.as_raw(), w, h);
         self.update(move |ui, app| {
@@ -1469,6 +1492,7 @@ impl Ctx {
             app.shown_fields = None;
             app.frame(ui);
             app.info(message);
+            app.remember_folder(&remembered);
         });
     }
 }
@@ -1662,7 +1686,12 @@ fn main() -> Result<(), slint::PlatformError> {
         .map(rgb_color)
         .collect();
     ui.set_colour_presets(ModelRc::new(VecModel::from(presets)));
-    let app = App::new();
+    let config_dir = settings::config_dir();
+    let settings = config_dir
+        .as_deref()
+        .map(Settings::load)
+        .unwrap_or_default();
+    let app = App::new(settings, config_dir);
     app.models.attach(&ui);
     let ctx = Ctx {
         ui: ui.as_weak(),

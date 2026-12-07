@@ -10,6 +10,11 @@ digiplot-core.workspace = true
 # raw-window-handle-06: parents the rfd dialogs to the window, so they are modal.
 slint = { workspace = true, features = ["raw-window-handle-06"] }
 rfd.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [build-dependencies]
 slint-build.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
