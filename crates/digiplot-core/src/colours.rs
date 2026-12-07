@@ -157,11 +157,53 @@ pub fn starting_colour(project: &Project, image_colours: &[[u8; 3]]) -> [u8; 3] 
         .unwrap_or_else(|| project.next_colour())
 }
 
+/// A colour typed as `#rrggbb` (the `#` is optional, case is free).
+pub fn parse_hex(text: &str) -> Result<[u8; 3], String> {
+    let t = text.trim();
+    let digits = t.strip_prefix('#').unwrap_or(t);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("`{t}` is not a colour: type it as #rrggbb."));
+    }
+    let channel = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).expect("hex digits");
+    Ok([channel(0), channel(2), channel(4)])
+}
+
+/// A colour as the field shows it: `#e6194b`.
+pub fn format_hex(colour: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", colour[0], colour[1], colour[2])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::overlay::PALETTE;
     use image::Rgba;
+
+    #[test]
+    fn hex_parses_with_or_without_hash_and_any_case() {
+        assert_eq!(parse_hex("#e6194b"), Ok([230, 25, 75]));
+        assert_eq!(parse_hex("  E6194B "), Ok([230, 25, 75]));
+        assert_eq!(parse_hex("#000000"), Ok([0, 0, 0]));
+        assert_eq!(parse_hex("#ffffff"), Ok([255, 255, 255]));
+    }
+
+    #[test]
+    fn hex_refuses_malformed_text() {
+        for bad in [
+            "", "#", "#fff", "#12345", "#1234567", "#gg0000", "red", "##112233", "#é12345",
+        ] {
+            assert!(parse_hex(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn hex_formats_lowercase_and_round_trips() {
+        assert_eq!(format_hex([230, 25, 75]), "#e6194b");
+        assert_eq!(format_hex([0, 0, 0]), "#000000");
+        for c in PALETTE {
+            assert_eq!(parse_hex(&format_hex(c)), Ok(c));
+        }
+    }
 
     const RED: [u8; 3] = [230, 25, 75];
     const BLUE: [u8; 3] = [0, 114, 255];

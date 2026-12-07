@@ -117,6 +117,163 @@ pub struct Metadata {
     pub snap_x: Vec<f64>,
 }
 
+/// A number typed by the user: finite, `.` as decimal separator, exponent allowed (`1e-3`).
+pub fn parse_value(text: &str) -> Result<f64, String> {
+    let t = text.trim().replace('\u{2212}', "-");
+    if t.is_empty() {
+        return Err("Type a number.".into());
+    }
+    match t.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("`{}` is not a finite number.", text.trim())),
+    }
+}
+
+/// Snap-x values typed as a comma-separated list: `1, 10, 1e2`. Empty items are ignored, so
+/// blank text is no values.
+pub fn parse_snap_x(text: &str) -> Result<Vec<f64>, String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_value(s).map_err(|_| format!("snap-x: `{s}` is not a finite number")))
+        .collect()
+}
+
+/// Snap-x values as the field shows them: `1, 10, 0.5`.
+pub fn format_snap_x(values: &[f64]) -> String {
+    values
+        .iter()
+        .map(f64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A field of the metadata panel. Serialised as the `Metadata` field name (`record_type`,
+/// `x_unit`, `snap_x`...), which is what an agent's `set_metadata` Operation uses; [`MetaField::key`]
+/// is the different, shorter key the GUI's panel sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetaField {
+    Paper,
+    Page,
+    Source,
+    Figure,
+    RecordType,
+    XCondition,
+    XUnit,
+    YUnit,
+    Note,
+    SnapX,
+}
+
+/// The choice of an enum field that leaves it unset.
+pub const UNSET: &str = "(unset)";
+
+impl MetaField {
+    pub const ALL: [MetaField; 10] = [
+        MetaField::Paper,
+        MetaField::Page,
+        MetaField::Source,
+        MetaField::Figure,
+        MetaField::RecordType,
+        MetaField::XCondition,
+        MetaField::XUnit,
+        MetaField::YUnit,
+        MetaField::Note,
+        MetaField::SnapX,
+    ];
+
+    /// The fields edited as text (the others are combo boxes).
+    pub const TEXT: [MetaField; 7] = [
+        MetaField::Paper,
+        MetaField::Page,
+        MetaField::Figure,
+        MetaField::XUnit,
+        MetaField::YUnit,
+        MetaField::Note,
+        MetaField::SnapX,
+    ];
+
+    /// The key the UI sends with an edit.
+    pub fn key(self) -> &'static str {
+        match self {
+            MetaField::Paper => "paper",
+            MetaField::Page => "page",
+            MetaField::Source => "source",
+            MetaField::Figure => "figure",
+            MetaField::RecordType => "type",
+            MetaField::XCondition => "x",
+            MetaField::XUnit => "x-unit",
+            MetaField::YUnit => "y-unit",
+            MetaField::Note => "note",
+            MetaField::SnapX => "snap-x",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.key() == key)
+    }
+
+    /// The choices of an enum field, [`UNSET`] first; empty for a text field.
+    pub fn choices(self) -> Vec<&'static str> {
+        let values: Vec<&'static str> = match self {
+            MetaField::Source => Source::ALL.iter().map(|v| v.as_str()).collect(),
+            MetaField::RecordType => RecordType::ALL.iter().map(|v| v.as_str()).collect(),
+            MetaField::XCondition => XCondition::ALL.iter().map(|v| v.as_str()).collect(),
+            _ => return Vec::new(),
+        };
+        std::iter::once(UNSET).chain(values).collect()
+    }
+}
+
+/// The text a field shows for the metadata (an enum field: its value, or [`UNSET`]).
+pub fn field_text(m: &Metadata, field: MetaField) -> String {
+    let text = |v: &Option<String>| v.clone().unwrap_or_default();
+    match field {
+        MetaField::Paper => text(&m.paper),
+        MetaField::Page => m.page.map(|p| p.to_string()).unwrap_or_default(),
+        MetaField::Source => m.source.map_or(UNSET, |v| v.as_str()).into(),
+        MetaField::Figure => text(&m.figure),
+        MetaField::RecordType => m.record_type.map_or(UNSET, |v| v.as_str()).into(),
+        MetaField::XCondition => m.x_condition.map_or(UNSET, |v| v.as_str()).into(),
+        MetaField::XUnit => text(&m.x_unit),
+        MetaField::YUnit => text(&m.y_unit),
+        MetaField::Note => text(&m.note),
+        MetaField::SnapX => format_snap_x(&m.snap_x),
+    }
+}
+
+/// Set a field from the text the user typed or chose. Text is trimmed; blank (or [`UNSET`])
+/// unsets the field. Refused, leaving the metadata unchanged, for a page that is not a whole
+/// number, a snap-x list with a non-number, or a value an enum field does not take.
+pub fn set_field(m: &mut Metadata, field: MetaField, text: &str) -> Result<(), String> {
+    let t = text.trim();
+    let opt = || (!t.is_empty()).then(|| t.to_string());
+    let unset = t.is_empty() || t == UNSET;
+    match field {
+        MetaField::Paper => m.paper = opt(),
+        MetaField::Page => {
+            m.page = if t.is_empty() {
+                None
+            } else {
+                Some(
+                    t.parse::<u32>()
+                        .map_err(|_| format!("page: `{t}` is not a whole number (0 or more)"))?,
+                )
+            }
+        }
+        MetaField::Source => m.source = if unset { None } else { Some(t.parse()?) },
+        MetaField::Figure => m.figure = opt(),
+        MetaField::RecordType => m.record_type = if unset { None } else { Some(t.parse()?) },
+        MetaField::XCondition => m.x_condition = if unset { None } else { Some(t.parse()?) },
+        MetaField::XUnit => m.x_unit = opt(),
+        MetaField::YUnit => m.y_unit = opt(),
+        MetaField::Note => m.note = opt(),
+        MetaField::SnapX => m.snap_x = parse_snap_x(t)?,
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +345,83 @@ mod tests {
         };
         let back: Metadata = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn numbers_and_snap_x() {
+        assert_eq!(parse_value(" 1.5e-3 "), Ok(0.0015));
+        assert_eq!(parse_value("\u{2212}2"), Ok(-2.0));
+        assert!(parse_value("").is_err());
+        assert!(parse_value("1,5").is_err());
+        assert!(parse_value("inf").is_err());
+        assert!(parse_value("NaN").is_err());
+        assert_eq!(parse_snap_x("1, 10,100 ,"), Ok(vec![1.0, 10.0, 100.0]));
+        assert_eq!(parse_snap_x("  "), Ok(vec![]));
+        let err = parse_snap_x("1, ten").unwrap_err();
+        assert!(err.contains("`ten`"), "{err}");
+        assert_eq!(format_snap_x(&[1.0, 0.5, 1e-7]), "1, 0.5, 0.0000001");
+        assert_eq!(
+            parse_snap_x(&format_snap_x(&[1.0, 0.5, 1e-7])),
+            Ok(vec![1.0, 0.5, 1e-7])
+        );
+    }
+
+    #[test]
+    fn metadata_fields_round_trip_and_validate() {
+        let mut m = Metadata::default();
+        for f in MetaField::ALL {
+            assert_eq!(MetaField::from_key(f.key()), Some(f));
+        }
+        assert_eq!(MetaField::from_key("pages"), None);
+        set_field(&mut m, MetaField::Paper, " Doe_2020 ").unwrap();
+        set_field(&mut m, MetaField::Page, "3").unwrap();
+        set_field(&mut m, MetaField::Source, "si").unwrap();
+        set_field(&mut m, MetaField::Figure, "Fig. 1").unwrap();
+        set_field(&mut m, MetaField::RecordType, "gvalue").unwrap();
+        set_field(&mut m, MetaField::XCondition, "dose_rate").unwrap();
+        set_field(&mut m, MetaField::XUnit, "Gy/s").unwrap();
+        set_field(&mut m, MetaField::YUnit, "molecules/100 eV").unwrap();
+        set_field(&mut m, MetaField::Note, "±5 %").unwrap();
+        set_field(&mut m, MetaField::SnapX, "1, 10").unwrap();
+        assert_eq!(m.paper.as_deref(), Some("Doe_2020"));
+        assert_eq!(m.page, Some(3));
+        assert_eq!(m.source, Some(Source::Si));
+        assert_eq!(m.record_type, Some(RecordType::Gvalue));
+        assert_eq!(m.x_condition, Some(XCondition::DoseRate));
+        assert_eq!(m.snap_x, [1.0, 10.0]);
+        for f in MetaField::ALL {
+            // The shown text sets the same value back.
+            let mut again = m.clone();
+            set_field(&mut again, f, &field_text(&m, f)).unwrap();
+            assert_eq!(again, m, "{f:?}");
+        }
+
+        // Refusals leave the metadata unchanged.
+        let before = m.clone();
+        assert!(set_field(&mut m, MetaField::Page, "3.5").is_err());
+        assert!(set_field(&mut m, MetaField::Page, "-1").is_err());
+        assert!(set_field(&mut m, MetaField::SnapX, "1, x").is_err());
+        assert!(set_field(&mut m, MetaField::Source, "supplementary").is_err());
+        assert_eq!(m, before);
+
+        // Blank text and the unset choice clear a field.
+        set_field(&mut m, MetaField::Paper, "  ").unwrap();
+        set_field(&mut m, MetaField::Page, "").unwrap();
+        set_field(&mut m, MetaField::Source, UNSET).unwrap();
+        set_field(&mut m, MetaField::SnapX, "").unwrap();
+        assert_eq!((m.paper.clone(), m.page, m.source), (None, None, None));
+        assert!(m.snap_x.is_empty());
+        assert_eq!(field_text(&m, MetaField::Source), UNSET);
+    }
+
+    #[test]
+    fn enum_choices_start_with_unset() {
+        assert_eq!(MetaField::Source.choices(), [UNSET, "main", "si"]);
+        assert_eq!(MetaField::RecordType.choices().len(), 5);
+        assert_eq!(MetaField::XCondition.choices().len(), 10);
+        assert!(MetaField::Note.choices().is_empty());
+        for f in MetaField::TEXT {
+            assert!(f.choices().is_empty(), "{f:?}");
+        }
     }
 }

@@ -66,13 +66,25 @@ impl fmt::Display for CalibrationError {
 
 impl std::error::Error for CalibrationError {}
 
-/// Identifies a Calibration point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Identifies a Calibration point. Serialised as `x1`, `x2`, `y1`, `y2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CalibrationSlot {
     X1,
     X2,
     Y1,
     Y2,
+}
+
+impl fmt::Display for CalibrationSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::X1 => "x1",
+            Self::X2 => "x2",
+            Self::Y1 => "y1",
+            Self::Y2 => "y2",
+        })
+    }
 }
 
 /// The Calibration of a Project; points are filled in one by one, so it may be incomplete.

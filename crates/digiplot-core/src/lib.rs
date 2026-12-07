@@ -6,6 +6,10 @@
 //! writes the Export, the WebPlotDigitizer JSON subset that LiterArthur imports (see
 //! `docs/literarthur-interface.md`), and [`digitise_command`] the `literarthur digitise` line.
 //!
+//! [`Operation`] is the vocabulary an agent changes a Project with, applied to a [`History`] by
+//! [`apply`] (one undo step each); [`ProjectState`] summarises a Project for it, and
+//! [`ProjectFile`] guards `project.json` against a second writer.
+//!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
 pub mod calibration;
@@ -14,21 +18,29 @@ pub mod export;
 pub mod history;
 pub mod io;
 pub mod metadata;
+pub mod ops;
 pub mod overlay;
 pub mod project;
 
 pub use calibration::{
     AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
 };
-pub use colours::{image_colours, starting_colour};
+pub use colours::{format_hex, image_colours, parse_hex, starting_colour};
 pub use export::{
     ExportError, digitise_args, digitise_command, export_file_name, export_name, export_order,
     export_wpd, format_value, round_significant, save_export,
 };
 pub use history::History;
 pub use image::RgbaImage;
-pub use io::{FORMAT_VERSION, IoError};
-pub use metadata::{Metadata, RecordType, Source, XCondition};
+pub use io::{FORMAT_VERSION, IoError, ProjectFile, ProjectStamp};
+pub use metadata::{
+    MetaField, Metadata, RecordType, Source, UNSET, XCondition, field_text, format_snap_x,
+    parse_snap_x, parse_value, set_field,
+};
+pub use ops::{
+    CalibrationState, ColourSpec, DatasetRef, DatasetState, MetaValue, OpError, OpOutcome,
+    Operation, PointState, ProjectState, apply,
+};
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
 pub use project::{CropRegion, Dataset, Point, Project, ProjectError};
 
