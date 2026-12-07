@@ -35,6 +35,14 @@ _Avoid_: axes (except in the WPD format's `axesColl`), scale
 One of the four points X1, X2, Y1, Y2: a pixel position and the data value the user typed for it.
 _Avoid_: anchor, reference point
 
+**Calibration run**:
+The four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of their four typed values; until Apply the placed positions are pending and not in the Project.
+_Avoid_: calibration wizard, calibration sequence
+
+**Recent Projects**:
+The ten Project folders opened or created most recently, newest first, kept per user with the Settings, outside every Project.
+_Avoid_: history (that is undo/redo), MRU
+
 **Dataset**:
 The picked Points of one curve, under one name that becomes the record text in LiterArthur (species, reaction or particle).
 _Avoid_: series, curve (for the stored object)
