@@ -8,9 +8,8 @@ It works on its own. It is also meant to become the digitisation tool of
 command imports digitised curves as records. What LiterArthur expects is in
 [docs/literarthur-interface.md](docs/literarthur-interface.md).
 
-Status: in development. The core (calibration, datasets, Project folders, Export, Overlay) is
-done; the desktop app opens an image or a Project, zooms, pans and crops. Calibrating and picking
-points in the app come next.
+Status: in development. The desktop app digitises a figure end to end: crop, calibrate, pick
+points in named Datasets, fill in the LiterArthur metadata, export the JSON and the Overlay.
 
 ## Build
 
@@ -30,6 +29,19 @@ cargo run -p digiplot -- path/to/figure.digiplot   # open a Project at start
   image again.
 - **Crop**: drag a rectangle over the part of the figure to keep; the view then shows only that
   region. **Clear crop** removes it.
+- **Calibrate**: click the image to place X1, X2, Y1 and Y2 in turn, typing each value in the
+  Calibration panel then Enter. Tick **x log10** / **y log10** for log axes. Choose a slot button
+  to place a point again, or drag its cross.
+- **Pick**: a click adds a Point to the active Dataset (the first click creates `dataset 1` if
+  there is none); drag a Point to move it; right-click it, or select it and press Delete, to
+  remove it. The Datasets panel adds, renames, deletes and selects Datasets; the point list shows
+  the active Dataset's calibrated (x, y), sorted as exported.
+- **Ctrl+Z** / **Ctrl+Y** (or Ctrl+Shift+Z), or **Undo** / **Redo**: undo and redo any change.
+  Ctrl+S saves.
+- **Metadata**: the fields `literarthur digitise` asks for. The panel shows the ready-to-paste
+  command; **Copy command** puts it in the clipboard.
+- **Export JSON** / **Export Overlay** write `<figure>.json` and `<figure>.overlay.png` into the
+  Project folder (named after the figure name, else the Project name).
 
 ## Licence
 

@@ -20,8 +20,8 @@ pub use calibration::{
     AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
 };
 pub use export::{
-    ExportError, digitise_args, digitise_command, export_file_name, export_name, export_wpd,
-    format_value, round_significant, save_export,
+    ExportError, digitise_args, digitise_command, export_file_name, export_name, export_order,
+    export_wpd, format_value, round_significant, save_export,
 };
 pub use history::History;
 pub use io::{FORMAT_VERSION, IoError};

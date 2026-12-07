@@ -125,7 +125,21 @@ pub fn format_value(x: f64) -> String {
     }
 }
 
+/// The order in which the Export lists a Dataset's Points, as pick indexes: by x value rounded
+/// with [`round_significant`], equal rounded x in pick order. `values` are the Dataset's data
+/// values in pick order (see [`crate::Project::dataset_values`]); the point list of a UI shows
+/// them in this order so it matches the Export.
+pub fn export_order(values: &[(f64, f64)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    // Stable: equal x keep their pick order.
+    order.sort_by(|&a, &b| {
+        round_significant(values[a].0).total_cmp(&round_significant(values[b].0))
+    });
+    order
+}
+
 /// One exported Point: pixel, then rounded value.
+#[derive(Clone, Copy)]
 struct Row {
     px: f64,
     py: f64,
@@ -169,8 +183,8 @@ pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
                 y: round_significant(y),
             });
         }
-        // Stable: equal x keep their pick order.
-        rows.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let values: Vec<(f64, f64)> = rows.iter().map(|r| (r.x, r.y)).collect();
+        let rows: Vec<Row> = export_order(&values).iter().map(|&i| rows[i]).collect();
         datasets.push((d.name.as_str(), rows));
     }
 
@@ -535,6 +549,30 @@ mod tests {
         let path = save_export(&reopened, &folder).unwrap();
         assert_eq!(path, folder.join("fig.json"));
         assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn export_order_sorts_by_rounded_x_ties_in_pick_order() {
+        // 1.0000001 and 1.0 round to the same x: a tie, kept in pick order.
+        let values = [(3.0, 0.0), (1.0000001, 1.0), (-2.0, 2.0), (1.0, 3.0)];
+        assert_eq!(export_order(&values), [2, 1, 3, 0]);
+        assert!(export_order(&[]).is_empty());
+        // The Export lists every Dataset in this order.
+        let p = project();
+        let text = export_wpd(&p).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let exported: Vec<f64> = v["datasetColl"][0]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["x"].as_f64().unwrap())
+            .collect();
+        let values = p.dataset_values(0).unwrap();
+        let ordered: Vec<f64> = export_order(&values)
+            .iter()
+            .map(|&i| round_significant(p.datasets[0].points[i].px))
+            .collect();
+        assert_eq!(exported, ordered);
     }
 
     #[test]
