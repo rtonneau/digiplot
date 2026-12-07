@@ -150,6 +150,30 @@
         "ticket": "04-core-overlay",
         "commit": "18a4034"
       }
+    },
+    {
+      "at": "2026-12-07T12:51:37.062Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-ui-shell.md",
+        "03-implement/05-ui-shell/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-ui-shell"
+      }
+    },
+    {
+      "at": "2026-12-07T13:08:27.839Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-ui-shell/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-ui-shell",
+        "commit": "35de148"
+      }
     }
   ],
   "current_phase": "ship",
