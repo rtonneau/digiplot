@@ -102,6 +102,30 @@
         "ticket": "02-core-project-io",
         "commit": "a39f333"
       }
+    },
+    {
+      "at": "2026-12-07T12:35:22.288Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-core-export-wpd.md",
+        "03-implement/03-core-export-wpd/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-export-wpd"
+      }
+    },
+    {
+      "at": "2026-12-07T12:47:12.868Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-core-export-wpd/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-export-wpd",
+        "commit": "2bbb080"
+      }
     }
   ],
   "current_phase": "ship",
