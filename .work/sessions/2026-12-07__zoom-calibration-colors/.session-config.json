@@ -127,6 +127,30 @@
         "ticket": "03-image-colours",
         "commit": "26a9950"
       }
+    },
+    {
+      "at": "2026-12-07T15:13:32.092Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-colour-editor.md",
+        "03-implement/04-colour-editor/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-colour-editor"
+      }
+    },
+    {
+      "at": "2026-12-07T15:16:31.422Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-colour-editor/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-colour-editor",
+        "commit": "7dffff3"
+      }
     }
   ],
   "current_phase": "ship",
