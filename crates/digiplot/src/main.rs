@@ -31,7 +31,9 @@ use slint::{
 };
 
 use state::{Action, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name};
-use view::{Rect, View, wheel_factor};
+use view::{
+    DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, View, loupe_visible, wheel_factor,
+};
 
 slint::include_modules!();
 
@@ -107,6 +109,11 @@ struct App {
     drag: Drag,
     /// Image pixel under the pointer, if it is over the shown region.
     cursor: Option<(f64, f64)>,
+    /// Screen position of the pointer over the canvas, for the Loupe.
+    pointer: Option<(f64, f64)>,
+    /// Loupe magnification of the view (0 is off) and "Always show". Not part of the Project.
+    loupe_factor: u8,
+    loupe_always: bool,
     status: String,
     status_error: bool,
     selection: Selection,
@@ -138,6 +145,9 @@ impl App {
             mode: state::Mode::Navigate,
             drag: Drag::None,
             cursor: None,
+            pointer: None,
+            loupe_factor: DEFAULT_LOUPE_FACTOR,
+            loupe_always: false,
             status: String::new(),
             status_error: false,
             selection: Selection::default(),
@@ -315,6 +325,7 @@ impl App {
         if self.drag.moved(&mut s.view, at) {
             s.auto_fit = false;
         }
+        self.pointer = Some(at);
         self.cursor = s
             .view
             .shows(at.0, at.1)
@@ -1035,6 +1046,8 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_mode(ui_mode(app.mode));
     ui.set_mode_hint(hint(app).into());
     ui.set_eyedropper_armed(app.eyedropper);
+    ui.set_loupe_factor(i32::from(app.loupe_factor));
+    ui.set_loupe_always(app.loupe_always);
     ui.set_panning(app.drag.is_panning());
     if let Some(text) = app.set_cal_value.take() {
         ui.set_cal_value(text.into());
@@ -1052,6 +1065,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_can_undo(false);
         ui.set_can_redo(false);
         ui.set_cursor_info("".into());
+        ui.set_loupe_visible(false);
         ui.set_has_dataset(false);
         ui.set_has_selection(false);
         ui.set_cal_can_set(false);
@@ -1118,6 +1132,19 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_rubber_visible(rubber.is_some());
     if let Some(r) = rubber {
         ui.set_rubber(image_rect(r));
+    }
+    let aiming = matches!(app.mode, state::Mode::Calibrate | state::Mode::Pick);
+    let loupe_pointer = app
+        .pointer
+        .filter(|_| loupe_visible(app.loupe_factor, app.loupe_always, aiming, true));
+    ui.set_loupe_visible(loupe_pointer.is_some());
+    if let Some(at) = loupe_pointer {
+        let l = v.loupe(at, app.loupe_factor);
+        ui.set_loupe_x(l.x as f32);
+        ui.set_loupe_y(l.y as f32);
+        ui.set_loupe_zoom(l.zoom as f32);
+        ui.set_loupe_ix(l.image_x as f32);
+        ui.set_loupe_iy(l.image_y as f32);
     }
     sync(&app.models.markers, markers(p, &app.selection, &app.drag));
     sync(
@@ -1351,6 +1378,7 @@ impl Ctx {
             app.eyedropper = false;
             app.drag = Drag::None;
             app.cursor = None;
+            app.pointer = None;
             app.selection = selection;
             app.calibrate = Calibrate::default();
             app.set_cal_value = Some(String::new());
@@ -1419,7 +1447,12 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_canvas_drag_cancel(move || c.update(|_, app| app.drag = Drag::None));
     let c = ctx.clone();
-    ui.on_canvas_left(move || c.update(|_, app| app.cursor = None));
+    ui.on_canvas_left(move || {
+        c.update(|_, app| {
+            app.cursor = None;
+            app.pointer = None;
+        })
+    });
     let c = ctx.clone();
     ui.on_canvas_wheel(move |x, y, delta| {
         c.update(move |_, app| {
@@ -1445,6 +1478,18 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         });
         true
     });
+
+    let c = ctx.clone();
+    ui.on_loupe_set_factor(move |factor| {
+        if let Some(factor) = u8::try_from(factor)
+            .ok()
+            .filter(|f| LOUPE_FACTORS.contains(f))
+        {
+            c.update(move |_, app| app.loupe_factor = factor);
+        }
+    });
+    let c = ctx.clone();
+    ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
 
     let c = ctx.clone();
     ui.on_cal_select_slot(move |i| {
@@ -1522,6 +1567,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_loupe_size(LOUPE_SIZE as f32);
     ui.set_source_choices(choices(MetaField::Source));
     ui.set_type_choices(choices(MetaField::RecordType));
     ui.set_x_choices(choices(MetaField::XCondition));

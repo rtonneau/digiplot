@@ -61,6 +61,81 @@ export struct PointItem {
     selected: bool,
 }
 
+// One Point as drawn on the canvas and in the Loupe, in its Dataset's colour, the selected one
+// ringed. Place it with x and y; its children are centred.
+component PointMark inherits Rectangle {
+    in property <PointMarker> m;
+    width: 24px;
+    height: 24px;
+    if root.m.selected: Rectangle {
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        border-width: 1px;
+        border-color: black;
+    }
+    if root.m.selected: Rectangle {
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        border-width: 3px;
+        border-color: #ffd400;
+    }
+    Rectangle {
+        width: root.m.active ? 9px : 7px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.m.color;
+        border-width: 1px;
+        border-color: white;
+    }
+}
+
+// One Calibration cross with its tag, as drawn on the canvas and in the Loupe; a placed one
+// waiting for its value is orange. Place it with x and y.
+component CrossMark inherits Rectangle {
+    in property <CalCross> c;
+    property <color> ink: root.c.pending ? #ff8c00 : #d0006f;
+    width: 28px;
+    height: 28px;
+    Rectangle {
+        width: 4px;
+        height: 28px;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: 28px;
+        height: 4px;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: 2px;
+        height: 26px;
+        background: root.ink;
+    }
+    Rectangle {
+        width: 26px;
+        height: 2px;
+        background: root.ink;
+    }
+    Rectangle {
+        x: 16px;
+        y: root.c.x-axis ? 16px : -self.height - 2px;
+        width: tag.preferred-width + 8px;
+        height: tag.preferred-height + 2px;
+        border-radius: 3px;
+        background: #ffffffd8;
+        border-width: 1px;
+        border-color: root.ink;
+        tag := Text {
+            text: root.c.tag;
+            color: root.ink;
+            font-size: 12px;
+            font-weight: 700;
+        }
+    }
+}
+
 // The image canvas: shows the region of the image (the Crop region, else the whole image), the
 // Points and the Calibration crosses, and reports pointer, wheel and key events.
 component ImageCanvas inherits Rectangle {
@@ -83,6 +158,15 @@ component ImageCanvas inherits Rectangle {
     in property <bool> panning;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // The Loupe: a square of loupe-size at (loupe-x, loupe-y) on the canvas, showing the image at
+    // loupe-zoom screen pixels per image pixel, centred on image pixel (loupe-ix, loupe-iy).
+    in property <bool> loupe-visible;
+    in property <length> loupe-size;
+    in property <length> loupe-x;
+    in property <length> loupe-y;
+    in property <float> loupe-zoom: 1;
+    in property <float> loupe-ix;
+    in property <float> loupe-iy;
 
     callback resized();
     // `pan`: the drag pans whatever the mode. `button`: 0 left, 1 middle, 2 right.
@@ -108,6 +192,16 @@ component ImageCanvas inherits Rectangle {
     }
     pure function len(n: float) -> length {
         return n * root.zoom * 1px;
+    }
+    // The same mapping inside the Loupe.
+    pure function lx(ix: float) -> length {
+        return root.loupe-size / 2 + (ix - root.loupe-ix) * root.loupe-zoom * 1px;
+    }
+    pure function ly(iy: float) -> length {
+        return root.loupe-size / 2 + (iy - root.loupe-iy) * root.loupe-zoom * 1px;
+    }
+    pure function llen(n: float) -> length {
+        return n * root.loupe-zoom * 1px;
     }
 
     public function take-focus() {
@@ -186,79 +280,18 @@ component ImageCanvas inherits Rectangle {
         border-color: #ffc400;
     }
 
-    // Points, each in its Dataset's colour; the selected one ringed. Children are centred.
-    for m in root.markers: Rectangle {
+    // Points, each in its Dataset's colour; the selected one ringed.
+    for m in root.markers: PointMark {
+        m: m;
         x: root.sx(m.x) - 12px;
         y: root.sy(m.y) - 12px;
-        width: 24px;
-        height: 24px;
-        if m.selected: Rectangle {
-            width: 22px;
-            height: 22px;
-            border-radius: 11px;
-            border-width: 1px;
-            border-color: black;
-        }
-        if m.selected: Rectangle {
-            width: 20px;
-            height: 20px;
-            border-radius: 10px;
-            border-width: 3px;
-            border-color: #ffd400;
-        }
-        Rectangle {
-            width: m.active ? 9px : 7px;
-            height: self.width;
-            border-radius: self.width / 2;
-            background: m.color;
-            border-width: 1px;
-            border-color: white;
-        }
     }
 
-    // Calibration crosses with their tags; a placed one waiting for its value is orange.
-    for c in root.crosses: Rectangle {
-        property <color> ink: c.pending ? #ff8c00 : #d0006f;
+    // Calibration crosses with their tags.
+    for c in root.crosses: CrossMark {
+        c: c;
         x: root.sx(c.x) - 14px;
         y: root.sy(c.y) - 14px;
-        width: 28px;
-        height: 28px;
-        Rectangle {
-            width: 4px;
-            height: 28px;
-            background: #ffffffb0;
-        }
-        Rectangle {
-            width: 28px;
-            height: 4px;
-            background: #ffffffb0;
-        }
-        Rectangle {
-            width: 2px;
-            height: 26px;
-            background: parent.ink;
-        }
-        Rectangle {
-            width: 26px;
-            height: 2px;
-            background: parent.ink;
-        }
-        Rectangle {
-            x: 16px;
-            y: c.x-axis ? 16px : -self.height - 2px;
-            width: tag.preferred-width + 8px;
-            height: tag.preferred-height + 2px;
-            border-radius: 3px;
-            background: #ffffffd8;
-            border-width: 1px;
-            border-color: parent.ink;
-            tag := Text {
-                text: c.tag;
-                color: c.pending ? #ff8c00 : #d0006f;
-                font-size: 12px;
-                font-weight: 700;
-            }
-        }
     }
 
     // The Crop region being dragged.
@@ -335,6 +368,69 @@ component ImageCanvas inherits Rectangle {
                 root.wheel(self.mouse-x / 1px, self.mouse-y / 1px, e.delta-y / 1px);
                 accept
             }
+        }
+    }
+
+    // The Loupe, above everything; it takes no pointer events, so the canvas below still gets
+    // them.
+    if root.has-image && root.loupe-visible: Rectangle {
+        x: root.loupe-x;
+        y: root.loupe-y;
+        width: root.loupe-size;
+        height: root.loupe-size;
+        clip: true;
+        background: #3a3d41;
+        Rectangle {
+            x: root.lx(root.region.x);
+            y: root.ly(root.region.y);
+            width: root.llen(root.region.width);
+            height: root.llen(root.region.height);
+            clip: true;
+            background: white;
+            Image {
+                x: -root.llen(root.region.x);
+                y: -root.llen(root.region.y);
+                width: root.llen(root.image-width);
+                height: root.llen(root.image-height);
+                source: root.source;
+                image-fit: fill;
+                image-rendering: root.loupe-zoom >= 3 ? pixelated : smooth;
+            }
+        }
+        for m in root.markers: PointMark {
+            m: m;
+            x: root.lx(m.x) - 12px;
+            y: root.ly(m.y) - 12px;
+        }
+        for c in root.crosses: CrossMark {
+            c: c;
+            x: root.lx(c.x) - 14px;
+            y: root.ly(c.y) - 14px;
+        }
+        // Centre crosshair, dark on a light halo so it reads on any image.
+        Rectangle {
+            width: 24px;
+            height: 3px;
+            background: #ffffffc0;
+        }
+        Rectangle {
+            width: 3px;
+            height: 24px;
+            background: #ffffffc0;
+        }
+        Rectangle {
+            width: 22px;
+            height: 1px;
+            background: black;
+        }
+        Rectangle {
+            width: 1px;
+            height: 22px;
+            background: black;
+        }
+        Rectangle {
+            border-width: 2px;
+            border-color: #202020;
         }
     }
 }
@@ -447,6 +543,16 @@ export component AppWindow inherits Window {
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
     in property <string> mode-hint;
+    // The Loupe (see ImageCanvas), and its settings in the side panel: magnification (0 is off).
+    in property <bool> loupe-visible;
+    in property <length> loupe-size;
+    in property <length> loupe-x;
+    in property <length> loupe-y;
+    in property <float> loupe-zoom: 1;
+    in property <float> loupe-ix;
+    in property <float> loupe-iy;
+    in property <int> loupe-factor;
+    in-out property <bool> loupe-always;
 
     // Calibration panel.
     in property <[SlotItem]> cal-slots;
@@ -514,6 +620,8 @@ export component AppWindow inherits Window {
     callback canvas-wheel(x: float, y: float, delta-y: float);
     callback canvas-escape();
     callback canvas-key(text: string, ctrl: bool, shift: bool) -> bool;
+    callback loupe-set-factor(factor: int);
+    callback loupe-set-always(on: bool);
 
     callback cal-select-slot(index: int);
     callback cal-commit(text: string);
@@ -632,6 +740,13 @@ export component AppWindow inherits Window {
                 panning: root.panning;
                 markers: root.markers;
                 crosses: root.crosses;
+                loupe-visible: root.loupe-visible;
+                loupe-size: root.loupe-size;
+                loupe-x: root.loupe-x;
+                loupe-y: root.loupe-y;
+                loupe-zoom: root.loupe-zoom;
+                loupe-ix: root.loupe-ix;
+                loupe-iy: root.loupe-iy;
                 resized => { root.canvas-resized(); }
                 drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
                 drag-end(button, x, y) => { root.canvas-drag-end(button, x, y); }
@@ -1020,6 +1135,28 @@ export component AppWindow inherits Window {
                                 command-edit.clear-selection();
                                 root.command-copied();
                             }
+                        }
+                    }
+                }
+                GroupBox {
+                    title: "Loupe";
+                    VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 4px;
+                            for f in [0, 2, 4, 8]: Button {
+                                text: f == 0 ? "off" : f + "×";
+                                primary: root.loupe-factor == f;
+                                clicked => { root.loupe-set-factor(f); canvas.take-focus(); }
+                            }
+                        }
+                        CheckBox {
+                            text: "Always show";
+                            checked <=> root.loupe-always;
+                            toggled => { root.loupe-set-always(self.checked); canvas.take-focus(); }
+                        }
+                        Hint {
+                            text: "Follows the cursor in Calibrate and Pick modes; every mode with Always show. Magnifies the current zoom.";
                         }
                     }
                 }

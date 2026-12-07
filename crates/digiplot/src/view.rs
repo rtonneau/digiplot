@@ -18,6 +18,18 @@ pub const FIT_MARGIN: f64 = 12.0;
 /// A drag shorter than this on either side (in image pixels) sets no Crop region.
 pub const MIN_CROP_SIZE: f64 = 2.0;
 
+/// Side of the Loupe's square, in screen pixels.
+pub const LOUPE_SIZE: f64 = 160.0;
+
+/// Free space between the pointer and the Loupe, in screen pixels.
+pub const LOUPE_GAP: f64 = 20.0;
+
+/// The Loupe magnifications the side panel offers; 0 is off.
+pub const LOUPE_FACTORS: [u8; 4] = [0, 2, 4, 8];
+
+/// The Loupe magnification at start (not saved in the Project).
+pub const DEFAULT_LOUPE_FACTOR: u8 = 4;
+
 /// A rectangle, in image or screen pixels depending on where it comes from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -70,6 +82,48 @@ pub fn wheel_factor(delta_y: f64) -> f64 {
         return 1.0;
     }
     1.2_f64.powf(delta_y / 60.0).clamp(0.25, 4.0)
+}
+
+/// Where one side of the Loupe starts along an axis of length `extent`: just after the pointer
+/// (`gap` away), flipped to just before it when that would stick out, then kept inside
+/// `0..extent` (at 0 if the Loupe is larger than the canvas).
+fn loupe_axis(pointer: f64, extent: f64, size: f64, gap: f64) -> f64 {
+    let after = pointer + gap;
+    let start = if after + size <= extent {
+        after
+    } else {
+        pointer - gap - size
+    };
+    start.min(extent - size).max(0.0)
+}
+
+/// Top-left corner of the Loupe's `size` square for a pointer at `pointer`, on a canvas of
+/// `canvas` (width, height): below and right of the pointer, flipped to the other side of it near
+/// the right and bottom edges, and always inside the canvas.
+pub fn loupe_origin(pointer: (f64, f64), canvas: (f64, f64), size: f64, gap: f64) -> (f64, f64) {
+    (
+        loupe_axis(pointer.0, canvas.0, size, gap),
+        loupe_axis(pointer.1, canvas.1, size, gap),
+    )
+}
+
+/// Whether the Loupe is shown: it needs a magnification (`factor` above 0) and a pointer over the
+/// canvas, and in a mode where the user aims (`aiming`: Calibrate and Pick) unless `always`.
+pub fn loupe_visible(factor: u8, always: bool, aiming: bool, over_canvas: bool) -> bool {
+    factor > 0 && over_canvas && (aiming || always)
+}
+
+/// What the window needs to draw the Loupe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loupe {
+    /// Top-left corner on the canvas, in screen pixels (see [`loupe_origin`]).
+    pub x: f64,
+    pub y: f64,
+    /// Screen pixels per image pixel inside the Loupe: the view's zoom times the magnification.
+    pub zoom: f64,
+    /// The image pixel at the Loupe's centre: the one under the pointer.
+    pub image_x: f64,
+    pub image_y: f64,
 }
 
 /// The canvas view of one image: zoom, offset, viewport size and the region shown.
@@ -176,6 +230,19 @@ impl View {
             ix * self.zoom + self.offset.0,
             iy * self.zoom + self.offset.1,
         )
+    }
+
+    /// The Loupe for a pointer at the screen point `pointer`, magnifying the view by `factor`.
+    pub fn loupe(&self, pointer: (f64, f64), factor: u8) -> Loupe {
+        let (x, y) = loupe_origin(pointer, self.viewport, LOUPE_SIZE, LOUPE_GAP);
+        let (image_x, image_y) = self.screen_to_image(pointer.0, pointer.1);
+        Loupe {
+            x,
+            y,
+            zoom: self.zoom * f64::from(factor),
+            image_x,
+            image_y,
+        }
     }
 
     /// True if the screen point lies on the shown region (edges included).
@@ -401,6 +468,108 @@ mod tests {
             Rect::from_corners((3.0, 9.0), (1.0, 2.0)),
             Rect::new(1.0, 2.0, 2.0, 7.0)
         );
+    }
+
+    const CANVAS: (f64, f64) = (800.0, 600.0);
+
+    fn origin(pointer: (f64, f64)) -> (f64, f64) {
+        loupe_origin(pointer, CANVAS, LOUPE_SIZE, LOUPE_GAP)
+    }
+
+    #[test]
+    fn loupe_sits_below_right_of_the_pointer() {
+        assert_eq!(origin((100.0, 50.0)), (100.0 + LOUPE_GAP, 50.0 + LOUPE_GAP));
+        assert_eq!(origin((0.0, 0.0)), (LOUPE_GAP, LOUPE_GAP));
+    }
+
+    #[test]
+    fn loupe_flips_at_the_right_and_bottom_edges() {
+        // Fits exactly: no flip. One pixel more: flips to the left of the pointer.
+        let fits = CANVAS.0 - LOUPE_SIZE - LOUPE_GAP;
+        assert_eq!(origin((fits, 50.0)).0, fits + LOUPE_GAP);
+        assert_eq!(
+            origin((fits + 1.0, 50.0)).0,
+            fits + 1.0 - LOUPE_GAP - LOUPE_SIZE
+        );
+        // Bottom edge flips upwards.
+        let fits = CANVAS.1 - LOUPE_SIZE - LOUPE_GAP;
+        assert_eq!(origin((100.0, fits)).1, fits + LOUPE_GAP);
+        assert_eq!(
+            origin((100.0, fits + 1.0)).1,
+            fits + 1.0 - LOUPE_GAP - LOUPE_SIZE
+        );
+        // The far corner flips both ways, and then clears the pointer.
+        let (x, y) = origin((790.0, 590.0));
+        assert_eq!(
+            (x, y),
+            (
+                790.0 - LOUPE_GAP - LOUPE_SIZE,
+                590.0 - LOUPE_GAP - LOUPE_SIZE
+            )
+        );
+        assert!(x + LOUPE_SIZE < 790.0 && y + LOUPE_SIZE < 590.0);
+    }
+
+    #[test]
+    fn loupe_stays_inside_the_canvas() {
+        // Every pointer position, including ones past the edges, keeps the square inside.
+        for px in (-50..=850).step_by(25) {
+            for py in (-50..=650).step_by(25) {
+                let (x, y) = origin((f64::from(px), f64::from(py)));
+                assert!(x >= 0.0 && x + LOUPE_SIZE <= CANVAS.0, "x at {px}");
+                assert!(y >= 0.0 && y + LOUPE_SIZE <= CANVAS.1, "y at {py}");
+            }
+        }
+        // A canvas smaller than the Loupe pins it to the top-left corner.
+        assert_eq!(
+            loupe_origin((50.0, 50.0), (100.0, 100.0), LOUPE_SIZE, LOUPE_GAP),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn loupe_does_not_cover_the_pointer_when_there_is_room() {
+        for px in (0..=800).step_by(20) {
+            for py in (0..=600).step_by(20) {
+                let p = (f64::from(px), f64::from(py));
+                let (x, y) = origin(p);
+                let covers = p.0 >= x && p.0 <= x + LOUPE_SIZE && p.1 >= y && p.1 <= y + LOUPE_SIZE;
+                assert!(!covers, "pointer {p:?} under the Loupe at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn loupe_visibility_rules() {
+        // Aiming modes show it; other modes only with "Always show".
+        assert!(loupe_visible(4, false, true, true));
+        assert!(!loupe_visible(4, false, false, true));
+        assert!(loupe_visible(4, true, false, true));
+        // Off, or the pointer away from the canvas: hidden whatever the rest says.
+        assert!(!loupe_visible(0, true, true, true));
+        assert!(!loupe_visible(4, true, true, false));
+    }
+
+    #[test]
+    fn loupe_factors() {
+        assert_eq!(LOUPE_FACTORS, [0, 2, 4, 8]);
+        assert!(LOUPE_FACTORS.contains(&DEFAULT_LOUPE_FACTOR));
+        assert_eq!(DEFAULT_LOUPE_FACTOR, 4);
+    }
+
+    #[test]
+    fn loupe_magnifies_the_view_around_the_pointer() {
+        let mut v = view(400.0, 300.0, 800.0, 600.0);
+        v.zoom_at(0.0, 0.0, 2.5);
+        v.pan(-37.0, 12.5);
+        let pointer = (321.0, 123.0);
+        let l = v.loupe(pointer, 8);
+        assert!(close(l.zoom, v.zoom() * 8.0));
+        assert!(close2(
+            (l.image_x, l.image_y),
+            v.screen_to_image(pointer.0, pointer.1)
+        ));
+        assert_eq!((l.x, l.y), origin(pointer));
     }
 
     #[test]
