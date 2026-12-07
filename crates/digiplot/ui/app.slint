@@ -1,0 +1,464 @@
+// digiplot window: toolbar, image canvas, side panel, status bar.
+//
+// The Rust side (src/main.rs) owns the Project and the view (src/view.rs) and pushes plain
+// values here. The canvas draws in image coordinates: a pixel (ix, iy) of the full image sits at
+// screen (offset-x + ix * zoom, offset-y + iy * zoom), in logical pixels from the canvas's
+// top-left corner.
+
+import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette } from "std-widgets.slint";
+
+// What a primary (left-button) drag on the canvas does. Ticket 06 adds calibrate and pick.
+export enum Mode { navigate, crop }
+
+// A rectangle in image pixels.
+export struct ImageRect {
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+}
+
+// The image canvas: shows the region of the image (the Crop region, else the whole image) and
+// reports pointer and wheel events in canvas coordinates.
+component ImageCanvas inherits Rectangle {
+    in property <image> source;
+    in property <bool> has-image;
+    in property <float> image-width;
+    in property <float> image-height;
+    in property <float> zoom: 1;
+    in property <float> offset-x;
+    in property <float> offset-y;
+    // The region shown, in image pixels.
+    in property <ImageRect> region;
+    in property <Mode> mode;
+    // Crop mode: outline the current Crop region and dim the rest.
+    in property <bool> show-crop;
+    in property <ImageRect> crop;
+    // The rectangle being dragged in Crop mode, in image pixels.
+    in property <bool> rubber-visible;
+    in property <ImageRect> rubber;
+    in property <bool> panning;
+
+    callback resized();
+    // `pan`: the drag pans whatever the mode. `button`: 0 left, 1 middle, 2 right.
+    callback drag-start(pan: bool, button: int, x: float, y: float);
+    callback drag-end(button: int, x: float, y: float);
+    callback drag-cancel();
+    callback moved(x: float, y: float);
+    callback left();
+    callback wheel(x: float, y: float, delta-y: float);
+    callback escape();
+
+    // Space + left drag pans; Space only counts while the canvas has the keyboard focus.
+    property <bool> space-held;
+    property <bool> space-pan: space-held && keys.has-focus;
+
+    pure function sx(ix: float) -> length {
+        return (root.offset-x + ix * root.zoom) * 1px;
+    }
+    pure function sy(iy: float) -> length {
+        return (root.offset-y + iy * root.zoom) * 1px;
+    }
+    pure function len(n: float) -> length {
+        return n * root.zoom * 1px;
+    }
+
+    public function take-focus() {
+        keys.focus();
+    }
+
+    background: #3a3d41;
+    clip: true;
+
+    changed width => { root.resized(); }
+    changed height => { root.resized(); }
+
+    if !root.has-image: Text {
+        text: "Open an image (PNG or JPEG) to start a Project, or open an existing Project.";
+        color: #c8c8c8;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+
+    // The shown region, clipped; the image inside is placed so its pixels land where the
+    // mapping puts them.
+    if root.has-image: Rectangle {
+        x: root.sx(root.region.x);
+        y: root.sy(root.region.y);
+        width: root.len(root.region.width);
+        height: root.len(root.region.height);
+        clip: true;
+        background: white;
+        Image {
+            x: -root.len(root.region.x);
+            y: -root.len(root.region.y);
+            width: root.len(root.image-width);
+            height: root.len(root.image-height);
+            source: root.source;
+            image-fit: fill;
+            image-rendering: root.zoom >= 3 ? pixelated : smooth;
+        }
+    }
+
+    // Crop mode: dim the image outside the Crop region (top, bottom, left, right) and outline it.
+    if root.has-image && root.show-crop: Rectangle {
+        x: root.sx(root.region.x);
+        y: root.sy(root.region.y);
+        width: root.len(root.region.width);
+        height: root.len(root.crop.y - root.region.y);
+        background: #00000090;
+    }
+    if root.has-image && root.show-crop: Rectangle {
+        x: root.sx(root.region.x);
+        y: root.sy(root.crop.y + root.crop.height);
+        width: root.len(root.region.width);
+        height: root.len(root.region.y + root.region.height - root.crop.y - root.crop.height);
+        background: #00000090;
+    }
+    if root.has-image && root.show-crop: Rectangle {
+        x: root.sx(root.region.x);
+        y: root.sy(root.crop.y);
+        width: root.len(root.crop.x - root.region.x);
+        height: root.len(root.crop.height);
+        background: #00000090;
+    }
+    if root.has-image && root.show-crop: Rectangle {
+        x: root.sx(root.crop.x + root.crop.width);
+        y: root.sy(root.crop.y);
+        width: root.len(root.region.x + root.region.width - root.crop.x - root.crop.width);
+        height: root.len(root.crop.height);
+        background: #00000090;
+    }
+    if root.has-image && root.show-crop: Rectangle {
+        x: root.sx(root.crop.x) - 1px;
+        y: root.sy(root.crop.y) - 1px;
+        width: root.len(root.crop.width) + 2px;
+        height: root.len(root.crop.height) + 2px;
+        border-width: 2px;
+        border-color: #ffc400;
+    }
+
+    // The Crop region being dragged.
+    if root.rubber-visible: Rectangle {
+        x: root.sx(root.rubber.x);
+        y: root.sy(root.rubber.y);
+        width: root.len(root.rubber.width);
+        height: root.len(root.rubber.height);
+        border-width: 1px;
+        border-color: #00a2ff;
+        background: #00a2ff30;
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " {
+                root.space-held = true;
+                return accept;
+            }
+            if event.text == Key.Escape {
+                root.escape();
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if event.text == " " {
+                root.space-held = false;
+                return accept;
+            }
+            reject
+        }
+
+        area := TouchArea {
+            enabled: root.has-image;
+            mouse-cursor: root.panning ? MouseCursor.grabbing : root.space-pan ? MouseCursor.grab : root.mode == Mode.crop ? MouseCursor.crosshair : MouseCursor.default;
+
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down {
+                    keys.focus();
+                    if e.button == PointerEventButton.left {
+                        root.drag-start(root.space-pan, 0, self.mouse-x / 1px, self.mouse-y / 1px);
+                    } else if e.button == PointerEventButton.middle {
+                        root.drag-start(true, 1, self.mouse-x / 1px, self.mouse-y / 1px);
+                    } else if e.button == PointerEventButton.right {
+                        root.drag-start(true, 2, self.mouse-x / 1px, self.mouse-y / 1px);
+                    }
+                } else if e.kind == PointerEventKind.up {
+                    if e.button == PointerEventButton.left {
+                        root.drag-end(0, self.mouse-x / 1px, self.mouse-y / 1px);
+                    } else if e.button == PointerEventButton.middle {
+                        root.drag-end(1, self.mouse-x / 1px, self.mouse-y / 1px);
+                    } else if e.button == PointerEventButton.right {
+                        root.drag-end(2, self.mouse-x / 1px, self.mouse-y / 1px);
+                    }
+                } else if e.kind == PointerEventKind.move {
+                    root.moved(self.mouse-x / 1px, self.mouse-y / 1px);
+                } else if e.kind == PointerEventKind.cancel {
+                    root.drag-cancel();
+                }
+            }
+            changed has-hover => {
+                if !self.has-hover {
+                    root.left();
+                }
+            }
+            scroll-event(e) => {
+                if e.delta-y == 0 {
+                    return reject;
+                }
+                root.wheel(self.mouse-x / 1px, self.mouse-y / 1px, e.delta-y / 1px);
+                accept
+            }
+        }
+    }
+}
+
+// One line of the side panel: a label and a value.
+component InfoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 8px;
+    Text {
+        text: root.label;
+        width: 64px;
+        color: Palette.foreground.transparentize(35%);
+    }
+    Text {
+        text: root.value;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+export component AppWindow inherits Window {
+    in property <string> window-title: "digiplot";
+    title: root.window-title;
+    preferred-width: 1200px;
+    preferred-height: 800px;
+    min-width: 640px;
+    min-height: 420px;
+    init => { canvas.take-focus(); }
+
+    in property <string> version;
+
+    // Project state, as display text.
+    in property <bool> has-project;
+    in property <string> project-name;
+    in property <string> project-folder;
+    in property <string> image-info;
+    in property <string> crop-info;
+    in property <bool> has-crop;
+
+    // View state (see ImageCanvas).
+    in property <image> source;
+    in property <float> image-width;
+    in property <float> image-height;
+    in property <float> zoom: 1;
+    in property <float> offset-x;
+    in property <float> offset-y;
+    in property <ImageRect> region;
+    in property <Mode> mode: Mode.navigate;
+    in property <bool> show-crop;
+    in property <ImageRect> crop;
+    in property <bool> rubber-visible;
+    in property <ImageRect> rubber;
+    in property <bool> panning;
+    in property <string> cursor-info;
+
+    // Status line; errors are shown in red.
+    in property <string> status;
+    in property <bool> status-error;
+
+    // Canvas size in logical pixels, read by the view.
+    out property <float> canvas-width: canvas.width / 1px;
+    out property <float> canvas-height: canvas.height / 1px;
+
+    callback open-image();
+    callback open-project();
+    callback save-project();
+    callback set-mode(Mode);
+    callback clear-crop();
+    callback fit-view();
+    callback canvas-resized();
+    callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
+    callback canvas-drag-end(button: int, x: float, y: float);
+    callback canvas-drag-cancel();
+    callback canvas-moved(x: float, y: float);
+    callback canvas-left();
+    callback canvas-wheel(x: float, y: float, delta-y: float);
+    callback canvas-escape();
+
+    VerticalLayout {
+        HorizontalBox {
+            alignment: start;
+            Button {
+                text: "Open image…";
+                clicked => { root.open-image(); canvas.take-focus(); }
+            }
+            Button {
+                text: "Open Project…";
+                clicked => { root.open-project(); canvas.take-focus(); }
+            }
+            Button {
+                text: "Save";
+                enabled: root.has-project;
+                clicked => { root.save-project(); canvas.take-focus(); }
+            }
+            Rectangle { width: 12px; }
+            Button {
+                text: "Navigate";
+                primary: root.mode == Mode.navigate;
+                enabled: root.has-project;
+                clicked => { root.set-mode(Mode.navigate); canvas.take-focus(); }
+            }
+            Button {
+                text: "Crop";
+                primary: root.mode == Mode.crop;
+                enabled: root.has-project;
+                clicked => { root.set-mode(Mode.crop); canvas.take-focus(); }
+            }
+            Button {
+                text: "Clear crop";
+                enabled: root.has-project && root.has-crop;
+                clicked => { root.clear-crop(); canvas.take-focus(); }
+            }
+            Rectangle { width: 12px; }
+            Button {
+                text: "Fit";
+                enabled: root.has-project;
+                clicked => { root.fit-view(); canvas.take-focus(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "About";
+                clicked => { about.show(); }
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            canvas := ImageCanvas {
+                horizontal-stretch: 1;
+                source: root.source;
+                has-image: root.has-project;
+                image-width: root.image-width;
+                image-height: root.image-height;
+                zoom: root.zoom;
+                offset-x: root.offset-x;
+                offset-y: root.offset-y;
+                region: root.region;
+                mode: root.mode;
+                show-crop: root.show-crop;
+                crop: root.crop;
+                rubber-visible: root.rubber-visible;
+                rubber: root.rubber;
+                panning: root.panning;
+                resized => { root.canvas-resized(); }
+                drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
+                drag-end(button, x, y) => { root.canvas-drag-end(button, x, y); }
+                drag-cancel => { root.canvas-drag-cancel(); }
+                moved(x, y) => { root.canvas-moved(x, y); }
+                left => { root.canvas-left(); }
+                wheel(x, y, d) => { root.canvas-wheel(x, y, d); }
+                escape => { root.canvas-escape(); }
+            }
+
+            // Side panel. Ticket 06 adds the Calibration, Datasets and metadata panels here.
+            VerticalBox {
+                width: 280px;
+                alignment: start;
+                GroupBox {
+                    title: "Project";
+                    VerticalLayout {
+                        spacing: 4px;
+                        InfoRow {
+                            label: "Name";
+                            value: root.has-project ? root.project-name : "(none)";
+                        }
+                        InfoRow {
+                            label: "Folder";
+                            value: root.project-folder;
+                        }
+                        InfoRow {
+                            label: "Image";
+                            value: root.image-info;
+                        }
+                        InfoRow {
+                            label: "Crop";
+                            value: root.crop-info;
+                        }
+                    }
+                }
+                GroupBox {
+                    title: "View";
+                    VerticalLayout {
+                        spacing: 4px;
+                        InfoRow {
+                            label: "Zoom";
+                            value: root.has-project ? round(root.zoom * 1000) / 10 + " %" : "";
+                        }
+                        InfoRow {
+                            label: "Cursor";
+                            value: root.cursor-info;
+                        }
+                        Text {
+                            text: "Wheel: zoom at the cursor. Middle or right drag, or Space + drag: pan. Navigate mode: left drag pans too. Crop mode: drag a rectangle; Esc leaves.";
+                            wrap: word-wrap;
+                            font-size: 11px;
+                            color: Palette.foreground.transparentize(35%);
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 26px;
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: root.status;
+                    color: root.status-error ? #e0443e : Palette.foreground;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+
+    about := PopupWindow {
+        x: (root.width - 440px) / 2;
+        y: 60px;
+        width: 440px;
+        Rectangle {
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            VerticalBox {
+                Text {
+                    text: "digiplot " + root.version;
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "A figure digitiser: calibrate a plot's axes, pick curve points, export them. Licensed MIT OR Apache-2.0.";
+                    wrap: word-wrap;
+                }
+                AboutSlint { }
+                Text {
+                    text: "digiplot's user interface is made with Slint, used under the Slint Royalty-free Desktop, Mobile, and Web Applications License.";
+                    wrap: word-wrap;
+                }
+                Button {
+                    text: "Close";
+                    clicked => { about.close(); }
+                }
+            }
+        }
+    }
+}

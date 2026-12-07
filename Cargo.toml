@@ -9,3 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 digiplot-core = { path = "crates/digiplot-core" }
+# The UI only (ADR 0001): Slint under its Royalty-free licence; digiplot-core never depends on it.
+slint = "1.19"
+slint-build = "1.19"
+rfd = "0.18"

@@ -7,3 +7,9 @@ license.workspace = true
 
 [dependencies]
 digiplot-core.workspace = true
+# raw-window-handle-06: parents the rfd dialogs to the window, so they are modal.
+slint = { workspace = true, features = ["raw-window-handle-06"] }
+rfd.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
