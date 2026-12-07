@@ -89,6 +89,30 @@
         "ticket": "01-core-operations",
         "commit": "d081c21"
       }
+    },
+    {
+      "at": "2026-12-07T19:24:25.875Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-core-agent-view.md",
+        "03-implement/02-core-agent-view/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-core-agent-view"
+      }
+    },
+    {
+      "at": "2026-12-07T19:28:09.430Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-core-agent-view/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-core-agent-view",
+        "commit": "1e683e5"
+      }
     }
   ],
   "current_phase": "ship",
