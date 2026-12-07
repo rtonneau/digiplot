@@ -198,8 +198,33 @@
         "ticket": "06-ui-digitise",
         "commit": "d23f1d5"
       }
+    },
+    {
+      "at": "2026-12-07T13:44:23.644Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-07T13:44:24.057Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
     }
   ],
-  "current_phase": "finish-pending",
-  "ship_mode": "delegate"
+  "current_phase": "finished",
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 7,
+    "path": ".work/changelog/2026-12-07__standalone-mvp.md",
+    "written_at": "2026-12-07T13:44:23.636Z"
+  },
+  "finished_at": "2026-12-07T13:44:24.057Z"
 }
