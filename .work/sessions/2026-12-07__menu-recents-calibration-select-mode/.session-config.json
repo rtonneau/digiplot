@@ -174,8 +174,33 @@
         "ticket": "05-navigate-select",
         "commit": "571298f"
       }
+    },
+    {
+      "at": "2026-12-07T16:13:55.788Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-07T16:13:58.179Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
     }
   ],
-  "current_phase": "finish-pending",
-  "ship_mode": "delegate"
+  "current_phase": "finished",
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-07__menu-recents-calibration-select-mode.md",
+    "written_at": "2026-12-07T16:13:55.776Z"
+  },
+  "finished_at": "2026-12-07T16:13:58.179Z"
 }
