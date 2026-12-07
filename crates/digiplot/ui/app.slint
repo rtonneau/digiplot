@@ -462,6 +462,12 @@ export component AppWindow inherits Window {
     in property <[DatasetItem]> datasets;
     in-out property <string> dataset-name;
     in property <bool> has-dataset;
+    // Colour editor of the active Dataset.
+    in property <color> dataset-colour;
+    in-out property <string> colour-hex;
+    in property <[color]> colour-presets;
+    in property <[color]> image-colours;
+    in property <bool> eyedropper-armed;
     in property <string> points-title;
     in property <[PointItem]> points;
     in property <bool> has-selection;
@@ -518,6 +524,10 @@ export component AppWindow inherits Window {
     callback dataset-add(name: string);
     callback dataset-rename(name: string);
     callback dataset-delete();
+    callback colour-preset(index: int);
+    callback colour-image(index: int);
+    callback colour-hex-commit(text: string);
+    callback eyedropper();
     callback point-select(pick: int);
     callback point-delete();
     callback meta-commit(field: string, text: string);
@@ -768,6 +778,67 @@ export component AppWindow inherits Window {
                                 text: "Delete";
                                 enabled: root.has-dataset;
                                 clicked => { root.dataset-delete(); canvas.take-focus(); }
+                            }
+                        }
+                        Hint { text: "Colour of the active Dataset"; }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                background: root.has-dataset ? root.dataset-colour : transparent;
+                                border-width: 1px;
+                                border-color: Palette.foreground.transparentize(50%);
+                            }
+                            LineEdit {
+                                text <=> root.colour-hex;
+                                placeholder-text: "#rrggbb";
+                                enabled: root.has-dataset;
+                                accepted(t) => { root.colour-hex-commit(t); }
+                                changed has-focus => {
+                                    if !self.has-focus {
+                                        root.colour-hex-commit(self.text);
+                                    }
+                                }
+                            }
+                            Button {
+                                text: root.eyedropper-armed ? "Cancel pick" : "Eyedropper";
+                                primary: root.eyedropper-armed;
+                                enabled: root.has-dataset;
+                                clicked => { root.eyedropper(); canvas.take-focus(); }
+                            }
+                        }
+                        // Preset swatches, 8 per row.
+                        Rectangle {
+                            height: 48px;
+                            for c[i] in root.colour-presets: Rectangle {
+                                x: Math.mod(i, 8) * 24px;
+                                y: Math.floor(i / 8) * 24px;
+                                width: 20px;
+                                height: 20px;
+                                background: c;
+                                border-width: 1px;
+                                border-color: Palette.foreground.transparentize(50%);
+                                TouchArea {
+                                    enabled: root.has-dataset;
+                                    clicked => { root.colour-preset(i); canvas.take-focus(); }
+                                }
+                            }
+                        }
+                        Hint { text: root.image-colours.length > 0 ? "Colours of the image" : "Colours of the image (none yet)"; }
+                        Rectangle {
+                            height: 24px;
+                            for c[i] in root.image-colours: Rectangle {
+                                x: i * 24px;
+                                width: 20px;
+                                height: 20px;
+                                background: c;
+                                border-width: 1px;
+                                border-color: Palette.foreground.transparentize(50%);
+                                TouchArea {
+                                    enabled: root.has-dataset;
+                                    clicked => { root.colour-image(i); canvas.take-focus(); }
+                                }
                             }
                         }
                     }

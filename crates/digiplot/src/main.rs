@@ -69,6 +69,7 @@ struct Models {
     slots: Rc<VecModel<SlotItem>>,
     datasets: Rc<VecModel<DatasetItem>>,
     points: Rc<VecModel<PointItem>>,
+    image_colours: Rc<VecModel<Color>>,
 }
 
 impl Models {
@@ -79,6 +80,7 @@ impl Models {
             slots: Rc::new(VecModel::default()),
             datasets: Rc::new(VecModel::default()),
             points: Rc::new(VecModel::default()),
+            image_colours: Rc::new(VecModel::default()),
         }
     }
 
@@ -88,6 +90,7 @@ impl Models {
         ui.set_cal_slots(ModelRc::from(self.slots.clone()));
         ui.set_datasets(ModelRc::from(self.datasets.clone()));
         ui.set_points(ModelRc::from(self.points.clone()));
+        ui.set_image_colours(ModelRc::from(self.image_colours.clone()));
     }
 }
 
@@ -118,6 +121,13 @@ struct App {
     shown_fields: Option<Vec<String>>,
     /// A field to set again even if its text did not change (after the user edited it).
     refresh_field: Option<MetaField>,
+    /// The eyedropper is armed: the next click on the canvas reads a colour from the image. The
+    /// mode is unchanged, so it is the one the click returns to.
+    eyedropper: bool,
+    /// Hex text last pushed to the colour field; set again only when it changes (or after a
+    /// refused entry), so a refresh never overwrites what the user is typing.
+    shown_hex: Option<String>,
+    refresh_hex: bool,
     models: Models,
 }
 
@@ -137,6 +147,9 @@ impl App {
             clear_dataset_name: false,
             shown_fields: None,
             refresh_field: None,
+            eyedropper: false,
+            shown_hex: None,
+            refresh_hex: false,
             models: Models::new(),
         }
     }
@@ -191,6 +204,7 @@ impl App {
     }
 
     fn set_mode(&mut self, ui: &AppWindow, mode: state::Mode) {
+        self.eyedropper = false;
         if self.session.is_none() || mode == self.mode {
             return;
         }
@@ -273,6 +287,10 @@ impl App {
 
     fn drag_start(&mut self, ui: &AppWindow, pan: bool, button: i32, at: (f64, f64)) {
         if self.drag != Drag::None {
+            return;
+        }
+        if self.eyedropper && !pan && button == state::BUTTON_LEFT {
+            self.sample_colour(at);
             return;
         }
         let Some(s) = &self.session else {
@@ -581,6 +599,82 @@ impl App {
         }
     }
 
+    /// Set the colour of the active Dataset through the History (one undo step).
+    fn set_colour(&mut self, colour: [u8; 3]) {
+        let Some(d) = self.selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let name = self
+            .project()
+            .and_then(|p| p.datasets.get(d))
+            .map(|d| d.name.clone());
+        if self.edit(|p| p.set_dataset_colour(d, colour)).is_some() {
+            self.info(format!(
+                "Colour of `{}` set to {}.",
+                name.unwrap_or_default(),
+                state::format_hex(colour)
+            ));
+        }
+    }
+
+    fn colour_preset(&mut self, index: usize) {
+        if let Some(c) = state::PRESET_COLOURS.get(index) {
+            self.set_colour(*c);
+        }
+    }
+
+    fn colour_image(&mut self, index: usize) {
+        if let Some(c) = self.image_colours().get(index) {
+            self.set_colour(*c);
+        }
+    }
+
+    /// The typed `#rrggbb`: refused text leaves the colour as it is and the field shows it again.
+    fn commit_colour_hex(&mut self, text: &str) {
+        let Some(d) = self.selection.active else {
+            return;
+        };
+        self.refresh_hex = true;
+        match state::parse_hex(text) {
+            Ok(c) if self.project().is_some_and(|p| p.colour_of(d) == c) => {}
+            Ok(c) => self.set_colour(c),
+            Err(message) => self.error(message),
+        }
+    }
+
+    /// Arm the one-shot eyedropper (a second press disarms it).
+    fn arm_eyedropper(&mut self) {
+        if self.eyedropper {
+            self.eyedropper = false;
+            self.info("Eyedropper cancelled.");
+        } else if self.session.is_some() && self.selection.active.is_none() {
+            self.error("No active Dataset: add or select one first.");
+        } else if self.session.is_some() {
+            self.eyedropper = true;
+            self.info(EYEDROPPER_HINT);
+        }
+    }
+
+    /// The armed eyedropper's click, at screen position `at`: read that pixel of the source image.
+    fn sample_colour(&mut self, at: (f64, f64)) {
+        let Some(s) = &self.session else {
+            return;
+        };
+        let pixel = s
+            .view
+            .shows(at.0, at.1)
+            .then(|| state::pixel_at(&s.image, s.view.screen_to_image(at.0, at.1)))
+            .flatten();
+        match pixel {
+            Some(colour) => {
+                self.eyedropper = false;
+                self.set_colour(colour);
+            }
+            None => self.error("Click on the image to read a colour. Esc cancels the eyedropper."),
+        }
+    }
+
     fn rename_dataset(&mut self, name: &str) {
         let Some(d) = self.selection.active else {
             return;
@@ -667,6 +761,12 @@ impl App {
     }
 
     fn escape(&mut self, ui: &AppWindow) {
+        if self.eyedropper {
+            self.eyedropper = false;
+            self.drag = Drag::None;
+            self.info("Eyedropper cancelled.");
+            return;
+        }
         if self.drag != Drag::None {
             self.drag = Drag::None;
             return;
@@ -726,6 +826,18 @@ impl App {
             }
             Err(e) => self.error(format!("Could not save {folder}: {e}")),
         }
+    }
+}
+
+const EYEDROPPER_HINT: &str =
+    "Eyedropper: click a pixel of the image to use its colour for the active Dataset. Esc cancels.";
+
+/// The hint under the canvas: the eyedropper's while it is armed, else the mode's.
+fn hint(app: &App) -> &'static str {
+    if app.eyedropper {
+        EYEDROPPER_HINT
+    } else {
+        mode_hint(app.mode)
     }
 }
 
@@ -791,9 +903,12 @@ fn image_rect(r: Rect) -> ImageRect {
     }
 }
 
-fn colour(p: &Project, index: usize) -> Color {
-    let [r, g, b] = p.colour_of(index);
+fn rgb_color([r, g, b]: [u8; 3]) -> Color {
     Color::from_rgb_u8(r, g, b)
+}
+
+fn colour(p: &Project, index: usize) -> Color {
+    rgb_color(p.colour_of(index))
 }
 
 /// The Points to draw: every Dataset in its colour, the active one last (on top), the Point
@@ -918,7 +1033,8 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_status(app.status.as_str().into());
     ui.set_status_error(app.status_error);
     ui.set_mode(ui_mode(app.mode));
-    ui.set_mode_hint(mode_hint(app.mode).into());
+    ui.set_mode_hint(hint(app).into());
+    ui.set_eyedropper_armed(app.eyedropper);
     ui.set_panning(app.drag.is_panning());
     if let Some(text) = app.set_cal_value.take() {
         ui.set_cal_value(text.into());
@@ -949,6 +1065,10 @@ fn push(ui: &AppWindow, app: &mut App) {
         sync(&app.models.slots, Vec::new());
         sync(&app.models.datasets, Vec::new());
         sync(&app.models.points, Vec::new());
+        sync(&app.models.image_colours, Vec::new());
+        ui.set_dataset_colour(Color::from_rgb_u8(0, 0, 0));
+        ui.set_colour_hex("".into());
+        app.shown_hex = None;
         push_metadata(ui, app, None);
         return;
     };
@@ -1036,6 +1156,17 @@ fn push(ui: &AppWindow, app: &mut App) {
         })
         .collect();
     sync(&app.models.datasets, datasets);
+    sync(
+        &app.models.image_colours,
+        s.image_colours.iter().copied().map(rgb_color).collect(),
+    );
+    let active_colour = app.selection.active.map(|d| p.colour_of(d));
+    ui.set_dataset_colour(active_colour.map_or(Color::from_rgb_u8(0, 0, 0), rgb_color));
+    let hex = active_colour.map(state::format_hex).unwrap_or_default();
+    if app.shown_hex.as_ref() != Some(&hex) || std::mem::take(&mut app.refresh_hex) {
+        ui.set_colour_hex(hex.as_str().into());
+    }
+    app.shown_hex = Some(hex);
     ui.set_has_dataset(app.selection.active.is_some());
     ui.set_has_selection(app.selection.point.is_some());
     let (title, rows) = match app.selection.active {
@@ -1217,6 +1348,7 @@ impl Ctx {
                 colours_for: None,
             });
             app.mode = state::Mode::Navigate;
+            app.eyedropper = false;
             app.drag = Drag::None;
             app.cursor = None;
             app.selection = selection;
@@ -1341,6 +1473,22 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_dataset_delete(move || c.update(|_, app| app.delete_dataset()));
     let c = ctx.clone();
+    ui.on_colour_preset(move |i| {
+        if let Ok(i) = usize::try_from(i) {
+            c.update(move |_, app| app.colour_preset(i));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_colour_image(move |i| {
+        if let Ok(i) = usize::try_from(i) {
+            c.update(move |_, app| app.colour_image(i));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_colour_hex_commit(move |text| c.update(move |_, app| app.commit_colour_hex(&text)));
+    let c = ctx.clone();
+    ui.on_eyedropper(move || c.update(|_, app| app.arm_eyedropper()));
+    let c = ctx.clone();
     ui.on_point_select(move |i| {
         if let Ok(i) = usize::try_from(i) {
             c.update(move |_, app| app.select_point(i));
@@ -1377,6 +1525,12 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_source_choices(choices(MetaField::Source));
     ui.set_type_choices(choices(MetaField::RecordType));
     ui.set_x_choices(choices(MetaField::XCondition));
+    let presets: Vec<Color> = state::PRESET_COLOURS
+        .iter()
+        .copied()
+        .map(rgb_color)
+        .collect();
+    ui.set_colour_presets(ModelRc::new(VecModel::from(presets)));
     let app = App::new();
     app.models.attach(&ui);
     let ctx = Ctx {

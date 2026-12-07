@@ -185,6 +185,52 @@ pub fn parse_value(text: &str) -> Result<f64, String> {
     }
 }
 
+/// The preset swatches of the colour editor: core's palette, then eight more.
+pub const PRESET_COLOURS: [[u8; 3]; 16] = [
+    [230, 25, 75],
+    [0, 114, 255],
+    [60, 180, 75],
+    [245, 130, 48],
+    [145, 30, 180],
+    [0, 170, 190],
+    [160, 110, 20],
+    [240, 50, 230],
+    [0, 0, 0],
+    [128, 128, 128],
+    [128, 0, 0],
+    [0, 0, 128],
+    [128, 128, 0],
+    [150, 220, 50],
+    [255, 200, 0],
+    [250, 190, 212],
+];
+
+/// A colour typed as `#rrggbb` (the `#` is optional, case is free).
+pub fn parse_hex(text: &str) -> Result<[u8; 3], String> {
+    let t = text.trim();
+    let digits = t.strip_prefix('#').unwrap_or(t);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("`{t}` is not a colour: type it as #rrggbb."));
+    }
+    let channel = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).expect("hex digits");
+    Ok([channel(0), channel(2), channel(4)])
+}
+
+/// A colour as the field shows it: `#e6194b`.
+pub fn format_hex(colour: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", colour[0], colour[1], colour[2])
+}
+
+/// The colour of the source-image pixel under image position `at`, or `None` outside the image.
+pub fn pixel_at(image: &digiplot_core::RgbaImage, at: (f64, f64)) -> Option<[u8; 3]> {
+    let (x, y) = (at.0.floor(), at.1.floor());
+    if !(x >= 0.0 && y >= 0.0 && x < f64::from(image.width()) && y < f64::from(image.height())) {
+        return None;
+    }
+    let [r, g, b, _] = image.get_pixel(x as u32, y as u32).0;
+    Some([r, g, b])
+}
+
 /// Snap-x values typed as a comma-separated list: `1, 10, 1e2`. Empty items are ignored, so
 /// blank text is no values.
 pub fn parse_snap_x(text: &str) -> Result<Vec<f64>, String> {
@@ -789,6 +835,54 @@ mod tests {
     use super::*;
     use CalibrationSlot::*;
     use digiplot_core::AxisScale;
+
+    #[test]
+    fn hex_parses_with_or_without_hash_and_any_case() {
+        assert_eq!(parse_hex("#e6194b"), Ok([230, 25, 75]));
+        assert_eq!(parse_hex("  E6194B "), Ok([230, 25, 75]));
+        assert_eq!(parse_hex("#000000"), Ok([0, 0, 0]));
+        assert_eq!(parse_hex("#ffffff"), Ok([255, 255, 255]));
+    }
+
+    #[test]
+    fn hex_refuses_malformed_text() {
+        for bad in [
+            "", "#", "#fff", "#12345", "#1234567", "#gg0000", "red", "##112233", "#é12345",
+        ] {
+            assert!(parse_hex(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn hex_formats_lowercase_and_round_trips() {
+        assert_eq!(format_hex([230, 25, 75]), "#e6194b");
+        assert_eq!(format_hex([0, 0, 0]), "#000000");
+        for c in PRESET_COLOURS {
+            assert_eq!(parse_hex(&format_hex(c)), Ok(c));
+        }
+    }
+
+    #[test]
+    fn presets_are_sixteen_distinct_colours() {
+        let mut all = PRESET_COLOURS.to_vec();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 16);
+    }
+
+    #[test]
+    fn pixel_lookup_uses_the_pixel_containing_the_position() {
+        let mut image = digiplot_core::RgbaImage::new(4, 3);
+        image.get_pixel_mut(0, 0).0 = [1, 2, 3, 255];
+        image.get_pixel_mut(3, 2).0 = [9, 8, 7, 255];
+        assert_eq!(pixel_at(&image, (0.0, 0.0)), Some([1, 2, 3]));
+        assert_eq!(pixel_at(&image, (0.99, 0.5)), Some([1, 2, 3]));
+        assert_eq!(pixel_at(&image, (3.5, 2.5)), Some([9, 8, 7]));
+        assert_eq!(pixel_at(&image, (4.0, 1.0)), None);
+        assert_eq!(pixel_at(&image, (1.0, 3.0)), None);
+        assert_eq!(pixel_at(&image, (-0.1, 1.0)), None);
+        assert_eq!(pixel_at(&image, (f64::NAN, 1.0)), None);
+    }
 
     fn cp(px: f64, py: f64, value: f64) -> CalibrationPoint {
         CalibrationPoint { px, py, value }
