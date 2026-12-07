@@ -146,10 +146,17 @@ mod tests {
 
     #[test]
     fn with_no_window_a_tool_says_how_to_start_one() {
-        let port = bind(0).unwrap().local_addr().unwrap().port();
-        let mut remote = Remote::new(port);
-        let err = Executor::state(&mut remote).unwrap_err();
-        assert!(err.contains(&format!("digiplot --control {port}")), "{err}");
+        // A freed ephemeral port can be taken by a test running in parallel before we connect,
+        // so try a few fresh ones: with no window on it, the error says how to start one.
+        let (port, remote) = (0..5)
+            .find_map(|_| {
+                let port = bind(0).unwrap().local_addr().unwrap().port();
+                let mut remote = Remote::new(port);
+                let err = Executor::state(&mut remote).unwrap_err();
+                err.contains(&format!("digiplot --control {port}"))
+                    .then_some((port, Remote::new(port)))
+            })
+            .expect("no free port gave the 'start digiplot --control' error");
         // The server still starts (the window may come later) and says it is in Live mode.
         let instructions = DigiplotMcp::new(Box::new(remote))
             .get_info()

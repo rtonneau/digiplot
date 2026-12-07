@@ -8,7 +8,8 @@
 //! image positions are pixels of the full source image (see [`View`]).
 
 use digiplot_core::{
-    Calibration, CalibrationPoint, CalibrationSlot, Metadata, Project, export_order, format_value,
+    Calibration, CalibrationPoint, CalibrationSlot, DetectedAxes, Metadata, Project, TraceKind,
+    export_order, format_value,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use digiplot_core::{
@@ -19,6 +20,8 @@ use crate::view::View;
 
 /// A press on a Point or a Calibration cross hits it within this distance, in screen pixels.
 pub const HIT_RADIUS: f64 = 8.0;
+/// A Calibration click snaps to a detected tick within this distance, in screen pixels.
+pub const SNAP_RADIUS: f64 = 8.0;
 /// A pointer that moves less than this (screen pixels) between press and release is a click.
 pub const CLICK_SLOP: f64 = 4.0;
 
@@ -223,6 +226,54 @@ impl Calibrate {
         self.pending.clear();
         self.slot = None;
         self.values = value_texts(cal);
+    }
+}
+
+/// Where a Calibration click at image pixel `at` places `slot`: on the nearest detected tick
+/// within [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image pixel), unless `alt` is
+/// held or nothing is detected. Only the coordinate the slot reads moves (X1 and X2 read pixel x,
+/// Y1 and Y2 read pixel y); the other keeps where the user clicked.
+pub fn snap_calibration(
+    slot: CalibrationSlot,
+    at: (f64, f64),
+    zoom: f64,
+    alt: bool,
+    axes: Option<&DetectedAxes>,
+) -> (f64, f64) {
+    let Some(axes) = axes.filter(|_| !alt && zoom > 0.0) else {
+        return at;
+    };
+    let radius = SNAP_RADIUS / zoom;
+    match slot {
+        CalibrationSlot::X1 | CalibrationSlot::X2 => {
+            (axes.nearest_x_tick(at.0, radius).unwrap_or(at.0), at.1)
+        }
+        CalibrationSlot::Y1 | CalibrationSlot::Y2 => {
+            (at.0, axes.nearest_y_tick(at.1, radius).unwrap_or(at.1))
+        }
+    }
+}
+
+/// The Trace control's kind choices, in the order of the window's list.
+pub fn trace_kind(index: i32) -> TraceKind {
+    if index == 1 {
+        TraceKind::Markers
+    } else {
+        TraceKind::Line
+    }
+}
+
+/// The number of points the Trace control asks for: empty text is the default.
+pub fn parse_trace_n(text: &str) -> Result<usize, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(digiplot_core::trace::DEFAULT_POINTS);
+    }
+    match text.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "N must be a whole number of 1 or more, not `{text}`."
+        )),
     }
 }
 
@@ -795,6 +846,88 @@ mod tests {
     use super::*;
     use CalibrationSlot::*;
     use digiplot_core::{AxisScale, History};
+
+    fn ticks() -> DetectedAxes {
+        let region = digiplot_core::CropRegion::new(0.0, 0.0, 400.0, 300.0).unwrap();
+        DetectedAxes {
+            region,
+            x_axis: None,
+            y_axis: None,
+            top_frame: None,
+            right_frame: None,
+            x_ticks: vec![100.5, 200.5],
+            y_ticks: vec![50.5, 250.5],
+        }
+    }
+
+    #[test]
+    fn snap_moves_only_the_coordinate_the_slot_reads() {
+        let axes = ticks();
+        let at = (203.0, 252.0);
+        assert_eq!(
+            snap_calibration(X1, at, 1.0, false, Some(&axes)),
+            (200.5, 252.0)
+        );
+        assert_eq!(
+            snap_calibration(X2, at, 1.0, false, Some(&axes)),
+            (200.5, 252.0)
+        );
+        assert_eq!(
+            snap_calibration(Y1, at, 1.0, false, Some(&axes)),
+            (203.0, 250.5)
+        );
+        assert_eq!(
+            snap_calibration(Y2, at, 1.0, false, Some(&axes)),
+            (203.0, 250.5)
+        );
+    }
+
+    #[test]
+    fn snap_radius_is_in_screen_pixels() {
+        let axes = ticks();
+        // 8 screen px: 8 image px at zoom 1 (inclusive), 4 at zoom 2, 16 at zoom 0.5.
+        assert_eq!(
+            snap_calibration(X1, (208.5, 9.0), 1.0, false, Some(&axes)).0,
+            200.5
+        );
+        assert_eq!(
+            snap_calibration(X1, (209.0, 9.0), 1.0, false, Some(&axes)).0,
+            209.0
+        );
+        assert_eq!(
+            snap_calibration(X1, (204.5, 9.0), 2.0, false, Some(&axes)).0,
+            200.5
+        );
+        assert_eq!(
+            snap_calibration(X1, (205.0, 9.0), 2.0, false, Some(&axes)).0,
+            205.0
+        );
+        assert_eq!(
+            snap_calibration(X1, (216.5, 9.0), 0.5, false, Some(&axes)).0,
+            200.5
+        );
+    }
+
+    #[test]
+    fn alt_or_no_detection_places_the_click_as_it_is() {
+        let axes = ticks();
+        let at = (203.0, 252.0);
+        assert_eq!(snap_calibration(X1, at, 1.0, true, Some(&axes)), at);
+        assert_eq!(snap_calibration(Y1, at, 1.0, true, Some(&axes)), at);
+        assert_eq!(snap_calibration(X1, at, 1.0, false, None), at);
+        assert_eq!(snap_calibration(X1, at, 0.0, false, Some(&axes)), at);
+    }
+
+    #[test]
+    fn trace_inputs_read_as_the_agent_tool_does() {
+        assert_eq!(trace_kind(0), TraceKind::Line);
+        assert_eq!(trace_kind(1), TraceKind::Markers);
+        assert_eq!(parse_trace_n(""), Ok(digiplot_core::trace::DEFAULT_POINTS));
+        assert_eq!(parse_trace_n(" 35 "), Ok(35));
+        assert!(parse_trace_n("0").is_err());
+        assert!(parse_trace_n("-3").is_err());
+        assert!(parse_trace_n("2.5").is_err());
+    }
 
     #[test]
     fn hex_formats_lowercase_and_round_trips() {

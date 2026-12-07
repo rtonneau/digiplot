@@ -178,7 +178,7 @@ component ImageCanvas inherits Rectangle {
     callback resized();
     // `pan`: the drag pans whatever the mode. `button`: 0 left, 1 middle, 2 right.
     callback drag-start(pan: bool, button: int, x: float, y: float);
-    callback drag-end(button: int, x: float, y: float);
+    callback drag-end(button: int, x: float, y: float, alt: bool);
     callback drag-cancel();
     callback moved(x: float, y: float);
     callback left();
@@ -372,11 +372,11 @@ component ImageCanvas inherits Rectangle {
                     }
                 } else if e.kind == PointerEventKind.up {
                     if e.button == PointerEventButton.left {
-                        root.drag-end(0, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-end(0, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     } else if e.button == PointerEventButton.middle {
-                        root.drag-end(1, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-end(1, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     } else if e.button == PointerEventButton.right {
-                        root.drag-end(2, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-end(2, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     }
                 } else if e.kind == PointerEventKind.move {
                     root.moved(self.mouse-x / 1px, self.mouse-y / 1px);
@@ -673,6 +673,10 @@ export component AppWindow inherits Window {
     in property <[color]> colour-presets;
     in property <[color]> image-colours;
     in property <bool> eyedropper-armed;
+    // Trace control: kind (0 Line, 1 Markers) and N (empty: the default).
+    in-out property <int> trace-kind;
+    in-out property <string> trace-n: "20";
+    in property <[string]> trace-kinds: ["Line", "Markers"];
     in property <string> points-title;
     in property <[PointItem]> points;
     in property <bool> has-selection;
@@ -720,7 +724,7 @@ export component AppWindow inherits Window {
     callback fit-view();
     callback canvas-resized();
     callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
-    callback canvas-drag-end(button: int, x: float, y: float);
+    callback canvas-drag-end(button: int, x: float, y: float, alt: bool);
     callback canvas-drag-cancel();
     callback canvas-moved(x: float, y: float);
     callback canvas-left();
@@ -743,6 +747,7 @@ export component AppWindow inherits Window {
     callback colour-image(index: int);
     callback colour-hex-commit(text: string);
     callback eyedropper();
+    callback trace(kind: int, n: string);
     callback point-select(pick: int);
     callback point-delete();
     callback meta-commit(field: string, text: string);
@@ -907,7 +912,7 @@ export component AppWindow inherits Window {
                 loupe-iy: root.loupe-iy;
                 resized => { root.canvas-resized(); }
                 drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
-                drag-end(button, x, y) => { root.canvas-drag-end(button, x, y); }
+                drag-end(button, x, y, alt) => { root.canvas-drag-end(button, x, y, alt); }
                 drag-cancel => { root.canvas-drag-cancel(); }
                 moved(x, y) => { root.canvas-moved(x, y); }
                 left => { root.canvas-left(); }
@@ -1069,6 +1074,28 @@ export component AppWindow inherits Window {
                                 text: "Delete";
                                 enabled: root.has-dataset;
                                 clicked => { root.dataset-delete(); canvas.take-focus(); }
+                            }
+                        }
+                        Hint { text: "Auto-trace the active Dataset in its colour"; }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.trace-kinds;
+                                current-index <=> root.trace-kind;
+                                enabled: root.has-dataset;
+                            }
+                            LineEdit {
+                                width: 56px;
+                                text <=> root.trace-n;
+                                placeholder-text: "N";
+                                enabled: root.has-dataset;
+                                accepted(t) => { root.trace(root.trace-kind, t); canvas.take-focus(); }
+                            }
+                            Button {
+                                text: "Trace";
+                                enabled: root.has-dataset;
+                                clicked => { root.trace(root.trace-kind, root.trace-n); canvas.take-focus(); }
                             }
                         }
                         Hint { text: "Colour of the active Dataset"; }

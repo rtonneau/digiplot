@@ -27,9 +27,9 @@ use std::time::Duration;
 
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, History, IoError, Project,
-    ProjectError, ProjectFile, digitise_command, export_file_name, format_value, overlay_file_name,
-    save_export, save_overlay,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, History,
+    IoError, Operation, Project, ProjectError, ProjectFile, apply_with_image, detect_axes,
+    digitise_command, export_file_name, format_value, overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::{
@@ -37,6 +37,7 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
+use digiplot_core::TraceKind;
 use settings::{MarkerSize, Settings};
 use state::{Action, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name};
 use view::{
@@ -61,6 +62,9 @@ struct Session {
     image_colours: Vec<[u8; 3]>,
     /// The Crop region `image_colours` was computed for; `None` until first computed.
     colours_for: Option<Option<CropRegion>>,
+    /// Axis detection of the image within the Crop region it was run for: computed at the first
+    /// Calibration click, and again only when the Crop region changed (see [`App::axes`]).
+    axes: Option<(Option<CropRegion>, DetectedAxes)>,
 }
 
 impl Session {
@@ -77,6 +81,7 @@ impl Session {
             image,
             image_colours: Vec::new(),
             colours_for: None,
+            axes: None,
         })
     }
 
@@ -136,6 +141,8 @@ struct App {
     session: Option<Session>,
     mode: state::Mode,
     drag: Drag,
+    /// Alt was held at the last button release: a Calibration click then does not snap.
+    alt: bool,
     /// Image pixel under the pointer, if it is over the shown region.
     cursor: Option<(f64, f64)>,
     /// Screen position of the pointer over the canvas, for the Loupe.
@@ -187,6 +194,7 @@ impl App {
             session: None,
             mode: state::Mode::Navigate,
             drag: Drag::None,
+            alt: false,
             cursor: None,
             pointer: None,
             loupe_factor,
@@ -281,6 +289,20 @@ impl App {
 
     fn project(&self) -> Option<&Project> {
         self.session.as_ref().map(Session::project)
+    }
+
+    /// The detected axes of the image within the Project's Crop region, cached until either
+    /// the image (a new Session) or the Crop region changes.
+    fn axes(&mut self) -> Option<&DetectedAxes> {
+        let s = self.session.as_mut()?;
+        let crop = s.history.project().crop;
+        if s.axes
+            .as_ref()
+            .is_none_or(|(for_crop, _)| *for_crop != crop)
+        {
+            s.axes = Some((crop, detect_axes(&s.image, crop)));
+        }
+        s.axes.as_ref().map(|(_, a)| a)
     }
 
     /// Recompute the cached Image colours if the Crop region changed since they were computed
@@ -511,7 +533,8 @@ impl App {
             .then(|| s.view.screen_to_image(at.0, at.1));
     }
 
-    fn drag_end(&mut self, ui: &AppWindow, button: i32, at: (f64, f64)) {
+    fn drag_end(&mut self, ui: &AppWindow, button: i32, at: (f64, f64), alt: bool) {
+        self.alt = alt;
         let Some(s) = &self.session else {
             return;
         };
@@ -634,6 +657,15 @@ impl App {
     /// value field takes the keyboard focus. Without a run (the Calibration is set) it does
     /// nothing but say what to do.
     fn place_calibration(&mut self, at: (f64, f64)) {
+        // Snap to a detected tick (unless Alt): only for a click that will be taken.
+        let at = match self.calibrate.next_slot() {
+            Some(slot) => {
+                let zoom = self.session.as_ref().map_or(1.0, |s| s.view.zoom());
+                let alt = self.alt;
+                state::snap_calibration(slot, at, zoom, alt, self.axes())
+            }
+            None => at,
+        };
         match self.calibrate.place(at) {
             Ok(slot) => {
                 let message = match self.calibrate.next_slot() {
@@ -791,6 +823,34 @@ impl App {
         };
         self.selection.select_dataset(index);
         self.info(format!("Active Dataset: {name}."));
+    }
+
+    /// The Trace control: Auto-trace the active Dataset in its colour, through the same
+    /// Operation as the agent tool, so the result is one undo step. A refusal goes to the status
+    /// line. A non-empty Dataset is replaced only with `replace` (the user confirmed).
+    fn auto_trace(&mut self, kind: TraceKind, n: usize, replace: bool) {
+        let Some(d) = self.selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let op = Operation::AutoTrace {
+            dataset: DatasetRef::Index(d),
+            kind,
+            n: Some(n),
+            tolerance: None,
+            replace,
+        };
+        match apply_with_image(&mut s.history, op, Some(&s.image)) {
+            Ok(outcome) => {
+                self.selection.point = None;
+                self.selection.normalise(s.project());
+                self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
     }
 
     fn add_dataset(&mut self, name: &str) {
@@ -1793,6 +1853,44 @@ impl Ctx {
         }
     }
 
+    /// The Trace button: confirm before replacing the Points of a non-empty Dataset, then trace.
+    fn trace(&self, kind: TraceKind, n_text: &str) {
+        let n = match state::parse_trace_n(n_text) {
+            Ok(n) => n,
+            Err(message) => {
+                self.update(move |_, app| app.error(message));
+                return;
+            }
+        };
+        let existing = {
+            let app = self.app.borrow();
+            app.selection
+                .active
+                .and_then(|d| app.project()?.datasets.get(d))
+                .map(|d| (d.name.clone(), d.points.len()))
+        };
+        let replace = match existing {
+            Some((name, points)) if points > 0 => {
+                let mut dialog = MessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Replace the Points?")
+                    .set_description(format!(
+                        "`{name}` has {points} Points. Tracing replaces them (Ctrl+Z brings them back). Replace?"
+                    ))
+                    .set_buttons(MessageButtons::YesNo);
+                if let Some(ui) = self.ui.upgrade() {
+                    dialog = dialog.set_parent(&ui.window().window_handle());
+                }
+                if dialog.show() != MessageDialogResult::Yes {
+                    return;
+                }
+                true
+            }
+            _ => false,
+        };
+        self.update(move |_, app| app.auto_trace(kind, n, replace));
+    }
+
     /// Ask whether to write over a `project.json` another program changed.
     fn confirm_overwrite(&self, folder: &str) -> bool {
         let mut dialog = MessageDialog::new()
@@ -1967,8 +2065,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         c.update(move |_, app| app.pointer_moved((f64::from(x), f64::from(y))))
     });
     let c = ctx.clone();
-    ui.on_canvas_drag_end(move |button, x, y| {
-        c.update(move |ui, app| app.drag_end(ui, button, (f64::from(x), f64::from(y))))
+    ui.on_canvas_drag_end(move |button, x, y, alt| {
+        c.update(move |ui, app| app.drag_end(ui, button, (f64::from(x), f64::from(y)), alt))
     });
     let c = ctx.clone();
     ui.on_canvas_drag_cancel(move || c.update(|_, app| app.drag = Drag::None));
@@ -2041,6 +2139,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_dataset_add(move |name| c.update(move |_, app| app.add_dataset(&name)));
     let c = ctx.clone();
     ui.on_dataset_rename(move |name| c.update(move |_, app| app.rename_dataset(&name)));
+    let c = ctx.clone();
+    ui.on_trace(move |kind, n| c.trace(state::trace_kind(kind), &n));
     let c = ctx.clone();
     ui.on_dataset_delete(move || c.update(|_, app| app.delete_dataset()));
     let c = ctx.clone();
