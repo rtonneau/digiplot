@@ -78,6 +78,30 @@
         "ticket": "01-settings-recent-store",
         "commit": "c34b356"
       }
+    },
+    {
+      "at": "2026-12-07T15:45:57.119Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-menu-bar.md",
+        "03-implement/02-menu-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-menu-bar"
+      }
+    },
+    {
+      "at": "2026-12-07T15:49:08.562Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-menu-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-menu-bar",
+        "commit": "11fe917"
+      }
     }
   ],
   "current_phase": "ship",
