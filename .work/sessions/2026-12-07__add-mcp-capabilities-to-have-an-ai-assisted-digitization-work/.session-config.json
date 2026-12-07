@@ -209,6 +209,30 @@
         "ticket": "06-live-control-port",
         "commit": "5250e36"
       }
+    },
+    {
+      "at": "2026-12-07T20:38:39.277Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-gui-trace-and-tick-snap.md",
+        "03-implement/07-gui-trace-and-tick-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-gui-trace-and-tick-snap"
+      }
+    },
+    {
+      "at": "2026-12-07T20:46:27.512Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-gui-trace-and-tick-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-gui-trace-and-tick-snap",
+        "commit": "2f8d882"
+      }
     }
   ],
   "current_phase": "ship",
