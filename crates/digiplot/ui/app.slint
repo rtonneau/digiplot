@@ -543,6 +543,8 @@ export component AppWindow inherits Window {
     in property <bool> has-crop;
     in property <bool> can-undo;
     in property <bool> can-redo;
+    // Recent Projects, newest first, one display line each.
+    in property <[string]> recent-titles;
 
     // View state (see ImageCanvas).
     in property <image> source;
@@ -624,7 +626,11 @@ export component AppWindow inherits Window {
 
     callback open-image();
     callback open-project();
+    callback open-recent(index: int);
+    callback clear-recent();
     callback save-project();
+    callback open-settings();
+    callback quit();
     callback undo();
     callback redo();
     callback set-mode(Mode);
@@ -670,23 +676,74 @@ export component AppWindow inherits Window {
         cal-value-edit.select-all();
     }
 
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "Open image…";
+                activated => { root.open-image(); canvas.take-focus(); }
+            }
+            MenuItem {
+                title: "Open Project…";
+                activated => { root.open-project(); canvas.take-focus(); }
+            }
+            Menu {
+                title: "Open Recent";
+                if root.recent-titles.length == 0 : MenuItem {
+                    title: "(empty)";
+                    enabled: false;
+                }
+                for recent[index] in root.recent-titles : MenuItem {
+                    title: recent;
+                    activated => { root.open-recent(index); canvas.take-focus(); }
+                }
+                if root.recent-titles.length > 0 : MenuSeparator { }
+                if root.recent-titles.length > 0 : MenuItem {
+                    title: "Clear list";
+                    activated => { root.clear-recent(); canvas.take-focus(); }
+                }
+            }
+            MenuItem {
+                title: "Save";
+                enabled: root.has-project;
+                activated => { root.save-project(); canvas.take-focus(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Settings…";
+                activated => { root.open-settings(); canvas.take-focus(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Quit";
+                activated => { root.quit(); }
+            }
+        }
+        Menu {
+            title: "Edit";
+            MenuItem {
+                title: "Undo";
+                enabled: root.can-undo;
+                activated => { root.undo(); canvas.take-focus(); }
+            }
+            MenuItem {
+                title: "Redo";
+                enabled: root.can-redo;
+                activated => { root.redo(); canvas.take-focus(); }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "About";
+                activated => { about.show(); }
+            }
+        }
+    }
+
     VerticalLayout {
         HorizontalBox {
             alignment: start;
-            Button {
-                text: "Open image…";
-                clicked => { root.open-image(); canvas.take-focus(); }
-            }
-            Button {
-                text: "Open Project…";
-                clicked => { root.open-project(); canvas.take-focus(); }
-            }
-            Button {
-                text: "Save";
-                enabled: root.has-project;
-                clicked => { root.save-project(); canvas.take-focus(); }
-            }
-            Rectangle { width: 8px; }
             Button {
                 text: "Undo";
                 enabled: root.can-undo;
@@ -732,11 +789,6 @@ export component AppWindow inherits Window {
                 text: "Fit";
                 enabled: root.has-project;
                 clicked => { root.fit-view(); canvas.take-focus(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                text: "About";
-                clicked => { about.show(); }
             }
         }
 

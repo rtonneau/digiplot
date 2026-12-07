@@ -139,6 +139,8 @@ struct App {
     /// Hex text last pushed to the colour field; set again only when it changes (or after a
     /// refused entry), so a refresh never overwrites what the user is typing.
     shown_hex: Option<String>,
+    /// Recent Projects as last pushed to the menu.
+    shown_recent: Option<Vec<PathBuf>>,
     refresh_hex: bool,
     models: Models,
 }
@@ -169,6 +171,7 @@ impl App {
             refresh_field: None,
             eyedropper: false,
             shown_hex: None,
+            shown_recent: None,
             refresh_hex: false,
             models: Models::new(),
         }
@@ -178,6 +181,26 @@ impl App {
     /// reported in the status line but never stops the work.
     fn remember_folder(&mut self, folder: &std::path::Path) {
         self.settings.push_recent(folder);
+        self.save_settings();
+    }
+
+    /// Drop a Project folder that failed to open from the Recent Projects (saved if it was
+    /// there). Call before reporting the open error, so a failed save cannot hide it.
+    fn forget_folder(&mut self, folder: &std::path::Path) {
+        let before = self.settings.recent.len();
+        self.settings.remove_recent(folder);
+        if self.settings.recent.len() != before {
+            self.save_settings();
+        }
+    }
+
+    /// Empty the Recent Projects list.
+    fn clear_recent(&mut self) {
+        self.settings.recent.clear();
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
         if let Some(dir) = &self.config_dir
             && let Err(e) = self.settings.save(dir)
         {
@@ -1154,6 +1177,16 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_loupe_factor(i32::from(app.loupe_factor));
     ui.set_loupe_always(app.loupe_always);
     ui.set_panning(app.drag.is_panning());
+    if app.shown_recent.as_ref() != Some(&app.settings.recent) {
+        let titles: Vec<SharedString> = app
+            .settings
+            .recent
+            .iter()
+            .map(|p| recent_title(p))
+            .collect();
+        ui.set_recent_titles(ModelRc::new(VecModel::from(titles)));
+        app.shown_recent = Some(app.settings.recent.clone());
+    }
     if let Some(text) = app.set_cal_value.take() {
         ui.set_cal_value(text.into());
     }
@@ -1443,8 +1476,26 @@ impl Ctx {
         match Project::open(&folder) {
             Ok(project) => self.load(project, folder, "Opened"),
             Err(e) => self.update(move |_, app| {
+                app.forget_folder(&folder);
                 app.error(format!("Could not open {}: {e}", folder.display()))
             }),
+        }
+    }
+
+    /// Open Recent ▸ entry `index`: ask before discarding unsaved changes, then open it.
+    fn open_recent(&self, index: usize) {
+        let Some(folder) = self.app.borrow().settings.recent.get(index).cloned() else {
+            return;
+        };
+        if self.confirm_discard() {
+            self.open_folder(folder);
+        }
+    }
+
+    /// Quit: ask before discarding unsaved changes, then end the event loop.
+    fn quit(&self) {
+        if self.confirm_discard() {
+            let _ = slint::quit_event_loop();
         }
     }
 
@@ -1454,6 +1505,7 @@ impl Ctx {
             Ok(image) => image.to_rgba8(),
             Err(e) => {
                 self.update(move |_, app| {
+                    app.forget_folder(&folder);
                     app.error(format!(
                         "Could not read the image of {}: {e}",
                         folder.display()
@@ -1497,6 +1549,15 @@ impl Ctx {
     }
 }
 
+/// Menu line of a Recent Project: its folder name, then the full path.
+fn recent_title(folder: &std::path::Path) -> SharedString {
+    let name = folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    format!("{name}  ({})", folder.display()).into()
+}
+
 fn choices(field: MetaField) -> ModelRc<SharedString> {
     let items: Vec<SharedString> = field.choices().into_iter().map(Into::into).collect();
     ModelRc::new(VecModel::from(items))
@@ -1507,6 +1568,14 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_open_image(move || c.open_image());
     let c = ctx.clone();
     ui.on_open_project(move || c.open_project());
+    let c = ctx.clone();
+    ui.on_open_recent(move |index| c.open_recent(usize::try_from(index).unwrap_or(usize::MAX)));
+    let c = ctx.clone();
+    ui.on_clear_recent(move || c.update(|_, app| app.clear_recent()));
+    let c = ctx.clone();
+    ui.on_open_settings(move || c.update(|_, app| app.info("Settings come in the next update.")));
+    let c = ctx.clone();
+    ui.on_quit(move || c.quit());
     let c = ctx.clone();
     ui.on_save_project(move || c.update(|_, app| app.save()));
     let c = ctx.clone();

@@ -68,8 +68,6 @@ impl Settings {
     }
 
     /// Drop `folder` from the Recent Projects.
-    // Used by the Recent Projects menu (a later ticket) for folders that no longer open.
-    #[allow(dead_code)]
     pub fn remove_recent(&mut self, folder: &Path) {
         let key = normalised(folder);
         self.recent.retain(|p| normalised(p) != key);
