@@ -8,11 +8,13 @@
 //!
 //! [`Operation`] is the vocabulary an agent changes a Project with, applied to a [`History`] by
 //! [`apply`] (one undo step each); [`ProjectState`] summarises a Project for it, and
-//! [`ProjectFile`] guards `project.json` against a second writer.
+//! [`ProjectFile`] guards `project.json` against a second writer. [`detect_axes`] finds the plot's
+//! axis lines and tick pixels (candidates for the Calibration, which it never sets).
 //!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
 pub mod agent_view;
+pub mod axes;
 pub mod calibration;
 pub mod colours;
 pub mod export;
@@ -24,6 +26,7 @@ pub mod overlay;
 pub mod project;
 
 pub use agent_view::{AgentViewError, AgentViewInfo, DEFAULT_MAX_SIZE, render_agent_view};
+pub use axes::{AxisLine, DARK_LUMINANCE, DetectedAxes, detect_axes, nearest_tick};
 pub use calibration::{
     AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
 };
