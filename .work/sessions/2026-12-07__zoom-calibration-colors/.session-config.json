@@ -45,7 +45,42 @@
       "detail": {
         "tickets": 6
       }
+    },
+    {
+      "at": "2026-12-07T14:56:33.305Z",
+      "event": "auto_started",
+      "phase": "ship",
+      "detail": {
+        "target": "finish",
+        "steps": "ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-07T14:56:36.615Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-rotation-correction.md",
+        "03-implement/01-rotation-correction/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-rotation-correction"
+      }
+    },
+    {
+      "at": "2026-12-07T15:05:15.250Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-rotation-correction/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-rotation-correction",
+        "commit": "1bb7b75"
+      }
     }
   ],
-  "current_phase": "ship"
+  "current_phase": "ship",
+  "ship_mode": "delegate"
 }
