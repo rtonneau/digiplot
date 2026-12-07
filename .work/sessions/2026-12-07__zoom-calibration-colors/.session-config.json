@@ -199,8 +199,33 @@
         "ticket": "06-arrow-nudge",
         "commit": "94d23e1"
       }
+    },
+    {
+      "at": "2026-12-07T15:24:01.154Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-07T15:24:01.430Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
     }
   ],
-  "current_phase": "finish-pending",
-  "ship_mode": "delegate"
+  "current_phase": "finished",
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-07__zoom-calibration-colors.md",
+    "written_at": "2026-12-07T15:24:01.145Z"
+  },
+  "finished_at": "2026-12-07T15:24:01.430Z"
 }
