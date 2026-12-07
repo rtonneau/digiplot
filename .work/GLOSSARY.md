@@ -74,3 +74,33 @@ _Avoid_: output, result file
 **Overlay**:
 A PNG of the image (Crop region if set) with the Calibration points and the Points drawn on it: the verification evidence a human compares with the PDF figure.
 _Avoid_: preview, screenshot
+
+### AI assistance
+
+**Operation**:
+One Project change an agent can ask for (crop, set a Calibration point, add a Dataset, add or move a Point, Auto-trace, set metadata…), with the same meaning headless and live.
+_Avoid_: command (that is a keyboard shortcut in the UI), action (that is a canvas release result)
+
+**Headless mode**:
+`digiplot-mcp` working on Project folders with no window; every change is saved to `project.json` at once.
+_Avoid_: offline mode, batch mode
+
+**Live mode**:
+`digiplot-mcp` attached to a running GUI through its Control port; each Operation is one undoable step in the window, saved like a user's edit.
+_Avoid_: remote mode, attached mode
+
+**Control port**:
+The local TCP port (127.0.0.1, default 7994) a GUI started with `digiplot --control <port>` listens on for Operations.
+_Avoid_: socket, API port
+
+**Auto-trace**:
+Filling a Dataset with Points found from its Dataset colour: along a line (sampled at the snap-x values, else N points even in data x) or at the centroids of marker symbols; it replaces the Dataset's Points in one undo step.
+_Avoid_: auto-digitise, extract, detect curve
+
+**Axis detection**:
+Finding the plot frame's axis lines and their tick marks, so a Calibration point is placed on a tick pixel instead of a guess.
+_Avoid_: auto-calibration (the values still come from the labels)
+
+**Agent view**:
+A PNG of a region of the image at a chosen zoom, with a labelled pixel grid and the current Calibration points and Points, returned to an agent so it can see where things are.
+_Avoid_: screenshot, View (that is the canvas's pan and zoom in the UI), Overlay (that is the verification evidence)

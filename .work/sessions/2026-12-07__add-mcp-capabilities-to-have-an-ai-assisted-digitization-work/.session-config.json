@@ -1,0 +1,77 @@
+{
+  "session_id": "2026-12-07__add-mcp-capabilities-to-have-an-ai-assisted-digitization-work",
+  "feature_name": "add mcp capabilities to have an AI assisted digitization work",
+  "scratch_dir": ".scratch/tests/2026-12-07__add-mcp-capabilities-to-have-an-ai-assisted-digitization-work",
+  "created_at": "2026-12-07T18:41:27.433Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-07T18:41:27.433Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T19:11:40.893Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-07T19:12:07.190Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T19:12:07.325Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T19:13:15.252Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/mcp-ai-digitisation",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-07T19:13:15.297Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-operations.md",
+        "02-plan/tickets/02-core-agent-view.md",
+        "02-plan/tickets/03-core-axis-detection.md",
+        "02-plan/tickets/04-core-auto-trace.md",
+        "02-plan/tickets/05-mcp-headless.md",
+        "02-plan/tickets/06-live-control-port.md",
+        "02-plan/tickets/07-gui-trace-and-tick-snap.md",
+        "02-plan/tickets/08-docs.md"
+      ],
+      "detail": {
+        "tickets": 8
+      }
+    }
+  ],
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/mcp-ai-digitisation",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-07T19:13:15.252Z",
+    "pr_url": null
+  }
+}
