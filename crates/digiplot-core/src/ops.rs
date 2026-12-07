@@ -6,6 +6,10 @@
 //! History untouched. Positions are pixels of the full source image (y down); `value`s are data
 //! values. [`ProjectState`] is the matching read side: a serialisable summary of a Project.
 //!
+//! Most Operations need only the Project. `auto_trace` also reads the source image, which the
+//! History does not hold: give it to [`apply_with_image`]; [`apply`] refuses `auto_trace` with a
+//! readable error.
+//!
 //! ```json
 //! {"op": "set_calibration",
 //!  "x1": {"px": 100, "py": 400, "value": 0},  "x2": {"px": 300, "py": 400, "value": 10},
@@ -14,11 +18,13 @@
 //! {"op": "add_dataset", "name": "OH", "colour": "#e6194b"}
 //! {"op": "add_points", "dataset": "OH", "points": [{"px": 120, "py": 380}, {"px": 140, "py": 350}]}
 //! {"op": "set_metadata", "fields": {"paper": "Doe2020", "page": 7, "snap_x": [1, 10, 100]}}
+//! {"op": "auto_trace", "dataset": "OH", "kind": "line", "n": 40, "tolerance": 60, "replace": true}
 //! ```
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{
@@ -28,6 +34,7 @@ use crate::colours::{format_hex, parse_hex};
 use crate::history::History;
 use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
 use crate::project::{CropRegion, Point, Project, ProjectError};
+use crate::trace::{TraceError, TraceKind, auto_trace};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +180,21 @@ pub enum Operation {
     SetMetadata {
         fields: BTreeMap<MetaField, MetaValue>,
     },
+    /// Fill a Dataset with Points found from its colour in the image (needs
+    /// [`apply_with_image`]): `kind` `line` follows a curve and samples it at the snap-x values
+    /// when set, else at `n` points even in data x (default 20; log-even on a log x axis), and
+    /// needs a complete Calibration; `markers` takes the centroid of each marker symbol. Colour
+    /// distance is Euclidean in RGB, within `tolerance` (default 60). The search stays inside the
+    /// Crop region and the detected frame, clear of the axis lines. A Dataset that already has
+    /// Points is refused unless `replace` is true; the Points are then replaced in one undo step.
+    AutoTrace {
+        dataset: DatasetRef,
+        kind: TraceKind,
+        n: Option<usize>,
+        tolerance: Option<f64>,
+        #[serde(default)]
+        replace: bool,
+    },
 }
 
 /// What an applied Operation did, for the agent to read.
@@ -186,7 +208,7 @@ pub struct OpOutcome {
     /// The Dataset the Operation created or worked on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset: Option<usize>,
-    /// Indices (in the Dataset) of the Points an `add_points` created.
+    /// Indices (in the Dataset) of the Points an `add_points` or `auto_trace` created.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_points: Vec<usize>,
 }
@@ -219,6 +241,14 @@ pub enum OpError {
         field: MetaField,
         message: String,
     },
+    /// `auto_trace` was applied without the source image.
+    NoImage,
+    /// `auto_trace` on a Dataset that has Points, without `replace`.
+    DatasetNotEmpty {
+        dataset: String,
+        points: usize,
+    },
+    Trace(TraceError),
 }
 
 impl fmt::Display for OpError {
@@ -264,6 +294,14 @@ impl fmt::Display for OpError {
             Self::Metadata { field, message } => {
                 write!(f, "metadata field `{}`: {message}", field_name(*field))
             }
+            Self::NoImage => f.write_str(
+                "auto_trace needs the source image, and none is loaded here; open the project together with its image",
+            ),
+            Self::DatasetNotEmpty { dataset, points } => write!(
+                f,
+                "dataset `{dataset}` already has {points} points; auto_trace would replace them, so pass \"replace\": true to do that (one undo step), or trace into a new dataset"
+            ),
+            Self::Trace(e) => e.fmt(f),
         }
     }
 }
@@ -273,6 +311,12 @@ impl std::error::Error for OpError {}
 impl From<ProjectError> for OpError {
     fn from(e: ProjectError) -> Self {
         Self::Project(e)
+    }
+}
+
+impl From<TraceError> for OpError {
+    fn from(e: TraceError) -> Self {
+        Self::Trace(e)
     }
 }
 
@@ -286,9 +330,22 @@ fn field_name(field: MetaField) -> String {
 
 /// Apply one Operation to the History: one undo step if it changed the Project, nothing if it
 /// asked for what already was, and on `Err` the History (Project, undo and redo) is untouched.
+///
+/// An Operation that reads the image (`auto_trace`) is refused here; see [`apply_with_image`].
 pub fn apply(history: &mut History, op: Operation) -> Result<OpOutcome, OpError> {
+    apply_with_image(history, op, None)
+}
+
+/// Like [`apply`], with the Project's loaded source image for the Operations that read it
+/// (`auto_trace`; the others ignore it). With `None`, `auto_trace` is refused with
+/// [`OpError::NoImage`].
+pub fn apply_with_image(
+    history: &mut History,
+    op: Operation,
+    image: Option<&RgbaImage>,
+) -> Result<OpOutcome, OpError> {
     let before = history.project().clone();
-    let mut outcome = history.edit(|project| run(project, op))?;
+    let mut outcome = history.edit(|project| run(project, op, image))?;
     outcome.changed = *history.project() != before;
     if !outcome.changed {
         outcome.message = format!("no change (already so): {}", outcome.message);
@@ -296,7 +353,7 @@ pub fn apply(history: &mut History, op: Operation) -> Result<OpOutcome, OpError>
     Ok(outcome)
 }
 
-fn run(p: &mut Project, op: Operation) -> Result<OpOutcome, OpError> {
+fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOutcome, OpError> {
     match op {
         Operation::SetCrop {
             x,
@@ -499,6 +556,36 @@ fn run(p: &mut Project, op: Operation) -> Result<OpOutcome, OpError> {
             p.metadata = next;
             let names: Vec<String> = fields.keys().map(|f| field_name(*f)).collect();
             Ok(say(format!("metadata set: {}", names.join(", "))))
+        }
+        Operation::AutoTrace {
+            dataset,
+            kind,
+            n,
+            tolerance,
+            replace,
+        } => {
+            let index = resolve(p, &dataset)?;
+            let image = image.ok_or(OpError::NoImage)?;
+            let existing = p.datasets[index].points.len();
+            if existing > 0 && !replace {
+                return Err(OpError::DatasetNotEmpty {
+                    dataset: p.datasets[index].name.clone(),
+                    points: existing,
+                });
+            }
+            let traced = auto_trace(image, p, p.colour_of(index), kind, n, tolerance)?;
+            let mut message = format!(
+                "dataset {index} `{}`: {}",
+                p.datasets[index].name,
+                traced.describe()
+            );
+            if existing > 0 {
+                message.push_str(&format!("; replaced its {existing} earlier points"));
+            }
+            let mut outcome = on_dataset(index, message);
+            outcome.new_points = (0..traced.points.len()).collect();
+            p.datasets[index].points = traced.points;
+            Ok(outcome)
         }
     }
 }
@@ -1419,6 +1506,8 @@ mod tests {
             json!({"op": "move_point", "dataset": 0, "point": 1, "px": 1.0, "py": 2.0}),
             json!({"op": "remove_point", "dataset": "OH", "point": 4}),
             json!({"op": "set_metadata", "fields": {"page": 3.0, "paper": "P", "snap_x": [1.0, 2.0], "note": null, "source": "main"}}),
+            json!({"op": "auto_trace", "dataset": "OH", "kind": "markers", "n": null, "tolerance": null, "replace": false}),
+            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": 40, "tolerance": 55.5, "replace": true}),
         ];
         for case in cases {
             let parsed: Operation =
@@ -1451,6 +1540,211 @@ mod tests {
         let e = bad(r#"{"op":"add_points","dataset":0}"#);
         assert!(e.contains("missing field `points`"), "{e}");
         assert!(serde_json::from_str::<Operation>(r#"{"name":"A"}"#).is_err());
+        let e = bad(r#"{"op":"auto_trace","dataset":0,"kind":"curve"}"#);
+        assert!(
+            e.contains("unknown variant `curve`") && e.contains("markers"),
+            "{e}"
+        );
+        let e = bad(r#"{"op":"auto_trace","dataset":0}"#);
+        assert!(e.contains("missing field `kind`"), "{e}");
+    }
+
+    /// 400 x 500 white image with a red line (3 px thick) along the calibrated diagonal of
+    /// `calibrated()`: x = 0 to 10 over px 100 to 300 and y = 0 to 100 over py 400 to 200, the
+    /// line y = 5 x - 10 drawn from x = 1 to 9.
+    fn red_line_image() -> RgbaImage {
+        let mut img = RgbaImage::from_pixel(400, 500, image::Rgba([255, 255, 255, 255]));
+        for px in 120..=280 {
+            let py = 400 - (px - 100);
+            for dy in -1..=1 {
+                img.put_pixel(px as u32, (py + dy) as u32, image::Rgba([230, 25, 75, 255]));
+            }
+        }
+        img
+    }
+
+    fn with_snap_x(h: &mut History, values: &[f64]) {
+        run_json(
+            h,
+            json!({"op": "set_metadata", "fields": {"snap_x": values}}),
+        );
+    }
+
+    fn auto_trace_op(dataset: usize, kind: TraceKind, replace: bool) -> Operation {
+        Operation::AutoTrace {
+            dataset: DatasetRef::Index(dataset),
+            kind,
+            n: None,
+            tolerance: None,
+            replace,
+        }
+    }
+
+    #[test]
+    fn auto_trace_fills_an_empty_dataset_in_one_undo_step() {
+        let img = red_line_image();
+        let mut h = with_dataset();
+        with_snap_x(&mut h, &[2.0, 5.0, 8.0]);
+        let steps = depth(&h);
+        let before = h.project().clone();
+        let o =
+            apply_with_image(&mut h, auto_trace_op(0, TraceKind::Line, false), Some(&img)).unwrap();
+        assert!(o.changed && o.dataset == Some(0), "{o:?}");
+        assert_eq!(o.new_points, vec![0, 1, 2]);
+        assert!(o.message.contains("snap-x"), "{}", o.message);
+        assert_eq!(depth(&h), steps + 1, "exactly one undo step");
+        // x = 2, 5, 8 is px 140, 200, 260. The line is drawn on pixel indices, so in pixel-centre
+        // coordinates it is py = 401 - (px - 100).
+        let points = &h.project().datasets[0].points;
+        for (pt, x) in points.iter().zip([2.0, 5.0, 8.0]) {
+            assert!((pt.px - (100.0 + 20.0 * x)).abs() < 0.1, "{pt:?}");
+            assert!((pt.py - (401.0 - 20.0 * x)).abs() < 0.6, "{pt:?}");
+        }
+        let after = h.project().clone();
+        assert!(h.undo());
+        assert_eq!(*h.project(), before);
+        assert!(h.redo());
+        assert_eq!(*h.project(), after);
+    }
+
+    #[test]
+    fn auto_trace_markers_through_an_operation() {
+        let mut img = RgbaImage::from_pixel(400, 500, image::Rgba([255, 255, 255, 255]));
+        for (cx, cy) in [(150, 350), (200, 300), (250, 250)] {
+            for dy in -3i32..=3 {
+                for dx in -3i32..=3 {
+                    img.put_pixel(
+                        (cx + dx) as u32,
+                        (cy + dy) as u32,
+                        image::Rgba([230, 25, 75, 255]),
+                    );
+                }
+            }
+        }
+        let mut h = with_dataset();
+        let o = apply_with_image(
+            &mut h,
+            auto_trace_op(0, TraceKind::Markers, false),
+            Some(&img),
+        )
+        .unwrap();
+        assert_eq!(o.new_points.len(), 3);
+        let points = &h.project().datasets[0].points;
+        assert_eq!(
+            (points[0].px, points[0].py, points[2].px, points[2].py),
+            (150.5, 350.5, 250.5, 250.5)
+        );
+    }
+
+    #[test]
+    fn auto_trace_replaces_a_non_empty_dataset_only_when_asked() {
+        let img = red_line_image();
+        let mut h = with_points();
+        with_snap_x(&mut h, &[4.0, 6.0]);
+        let before = h.clone();
+        let e = apply_with_image(&mut h, auto_trace_op(0, TraceKind::Line, false), Some(&img))
+            .unwrap_err();
+        assert_eq!(
+            e,
+            OpError::DatasetNotEmpty {
+                dataset: "OH".into(),
+                points: 3
+            }
+        );
+        assert!(e.to_string().contains("\"replace\": true"), "{e}");
+        assert_eq!(h, before, "a refused Operation changes nothing");
+
+        let steps = depth(&h);
+        let o =
+            apply_with_image(&mut h, auto_trace_op(0, TraceKind::Line, true), Some(&img)).unwrap();
+        assert_eq!(h.project().datasets[0].points.len(), 2);
+        assert!(
+            o.message.contains("replaced its 3 earlier points"),
+            "{}",
+            o.message
+        );
+        assert_eq!(depth(&h), steps + 1);
+        assert!(h.undo());
+        assert_eq!(
+            h.project().datasets[0].points.len(),
+            3,
+            "undo brings the 3 back"
+        );
+    }
+
+    #[test]
+    fn auto_trace_without_an_image_is_refused() {
+        let mut h = with_dataset();
+        let e = refused(&mut h, auto_trace_op(0, TraceKind::Line, false));
+        assert_eq!(e, OpError::NoImage);
+        assert!(e.to_string().contains("source image"), "{e}");
+    }
+
+    #[test]
+    fn auto_trace_refusals_leave_the_history_alone() {
+        let img = red_line_image();
+        let mut h = with_dataset();
+        // Nothing of the dataset's colour: recolour it to green.
+        run_json(
+            &mut h,
+            json!({"op": "recolour_dataset", "dataset": 0, "colour": "#00c800"}),
+        );
+        let before = h.clone();
+        let e = apply_with_image(
+            &mut h,
+            auto_trace_op(0, TraceKind::Markers, false),
+            Some(&img),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, OpError::Trace(TraceError::NothingMatched { .. })),
+            "{e}"
+        );
+        assert!(e.to_string().contains("#00c800"), "{e}");
+        assert_eq!(h, before);
+
+        // No such dataset, bad tolerance, incomplete calibration for a line.
+        let e = apply_with_image(&mut h, auto_trace_op(3, TraceKind::Line, false), Some(&img))
+            .unwrap_err();
+        assert!(matches!(e, OpError::NoSuchDataset { .. }));
+        let bad = Operation::AutoTrace {
+            dataset: 0.into(),
+            kind: TraceKind::Line,
+            n: None,
+            tolerance: Some(-3.0),
+            replace: false,
+        };
+        let e = apply_with_image(&mut h, bad, Some(&img)).unwrap_err();
+        assert!(matches!(e, OpError::Trace(TraceError::BadTolerance(_))));
+        let mut uncalibrated = history();
+        run_json(
+            &mut uncalibrated,
+            json!({"op": "add_dataset", "name": "OH"}),
+        );
+        let e = apply_with_image(
+            &mut uncalibrated,
+            auto_trace_op(0, TraceKind::Line, false),
+            Some(&img),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, OpError::Trace(TraceError::Calibration(_))),
+            "{e}"
+        );
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn the_other_operations_ignore_the_image() {
+        let img = red_line_image();
+        let mut h = history();
+        let o = apply_with_image(
+            &mut h,
+            op(json!({"op": "add_dataset", "name": "A"})),
+            Some(&img),
+        )
+        .unwrap();
+        assert!(o.changed);
     }
 
     #[test]

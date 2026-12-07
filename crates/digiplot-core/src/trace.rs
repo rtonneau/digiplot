@@ -1,0 +1,1339 @@
+//! Auto-trace: filling a Dataset with Points found from a colour in the image.
+//!
+//! Two kinds. [`TraceKind::Line`] follows a curve of the target colour and samples it where the
+//! caller wants it: at the Project's snap-x values when set, else at N points evenly spaced in
+//! data x (log-even on a log x axis). [`TraceKind::Markers`] returns the centroid of each blob of
+//! the target colour that is the size of a marker symbol.
+//!
+//! A pixel matches when its colour, over white (a transparent pixel is white), is within a
+//! Euclidean RGB distance of the target; [`DEFAULT_TOLERANCE`] suits an anti-aliased stroke of a
+//! saturated colour, whose edge pixels blend towards white and drop out while the core stays.
+//!
+//! The search area is the Crop region (else the whole image) cut down to the plot frame found by
+//! [`detect_axes`], keeping clear of the axis lines themselves, so the axes are never traced even
+//! when the target colour is black. Where no axis is found (an image already cropped to the plot
+//! interior) the Crop region or the whole image is searched.
+//!
+//! Line tracing works column by column. Each pixel column has runs of matching pixels (gaps of
+//! two pixels bridged); a run continues the piece of curve whose last run is nearest, within a
+//! jump that grows with the columns skipped, so a dashed line, or a curve a second curve crosses,
+//! stays one piece, while a legend sample or a label of the same colour starts a piece of its
+//! own. The longest piece is the curve; other pieces count only if they are long enough and
+//! lie beside it, which keeps a curve with a real hole whole. A run is read at its centre, so a
+//! very steep or vertical stretch is a single point per column. The samples are joined by
+//! straight lines to read the curve at a wanted x; an x the curve does not reach, or one inside a
+//! gap too wide to be a dash, gets no Point, and the caller is told rather than given a guess.
+//!
+//! Positions are `f64` pixels in the full source image, y down, the centre of pixel (3, 4) being
+//! (3.5, 4.5), like the rest of the crate.
+
+use std::fmt;
+
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+
+use crate::axes::detect_axes;
+use crate::calibration::{AxisScale, CalibrationError};
+use crate::colours::format_hex;
+use crate::project::{CropRegion, Point, Project};
+
+/// Default colour tolerance: Euclidean distance in RGB, 0 to about 441.
+pub const DEFAULT_TOLERANCE: f64 = 60.0;
+/// Default number of points of a line traced without snap-x values.
+pub const DEFAULT_POINTS: usize = 20;
+/// Most points a line trace may ask for.
+pub const MAX_POINTS: usize = 10_000;
+
+/// Pixels kept clear of an axis line, beyond half its thickness.
+const AXIS_MARGIN: f64 = 1.5;
+/// Gap in a column, in pixels, that does not split a run (anti-aliasing, a thin crossing stroke).
+const RUN_GAP: usize = 2;
+/// A curve may be missing for this many columns (or this share of the search width, whichever is
+/// more) and still be one piece: the gap of a dashed line.
+const BRIDGE_MIN: usize = 15;
+const BRIDGE_SHARE: f64 = 0.04;
+/// How far, in pixels, a run may lie from the piece it continues, plus this much per column skipped.
+const JUMP_BASE: f64 = 4.0;
+const JUMP_PER_GAP: f64 = 3.0;
+/// A piece needs this many columns to be counted as ignored; shorter ones are specks.
+const NOTICEABLE_COLUMNS: usize = 3;
+/// A second piece of the curve needs this many columns, and this share of the longest piece's.
+const MIN_PIECE_COLUMNS: usize = 8;
+const MIN_PIECE_SHARE: f64 = 0.2;
+/// An interpolation across at least this many missing columns is reported as across a gap.
+const NOTICEABLE_GAP: usize = 2;
+/// Fewest pixels of a blob that can be a marker.
+const MIN_BLOB_PIXELS: usize = 3;
+/// A marker blob has between 1/this and this times the median blob's pixels.
+const BLOB_SIZE_SPREAD: usize = 3;
+
+/// What to trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceKind {
+    /// A curve, sampled at the snap-x values or at N points even in data x.
+    Line,
+    /// Marker symbols, one centroid each, ordered by x.
+    Markers,
+}
+
+/// Why no trace was made.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TraceError {
+    /// A line trace reads data x, so the Calibration must be complete.
+    Calibration(CalibrationError),
+    /// The tolerance is not a finite number of at least 0.
+    BadTolerance(f64),
+    /// `n` is below 2 or above [`MAX_POINTS`].
+    BadPointCount(usize),
+    /// Nothing is left to search: the Crop region misses the image, or the detected axis lines
+    /// leave no room.
+    NoRoom,
+    /// Nothing of the colour was found (or no curve, or no marker).
+    NothingMatched {
+        kind: TraceKind,
+        colour: [u8; 3],
+        tolerance: f64,
+        searched: CropRegion,
+    },
+    /// The line was found, but none of the snap-x values lies where the curve is.
+    NoSnapXReached {
+        /// The snap-x values asked for, all skipped.
+        skipped: Vec<f64>,
+        /// The data x range the traced curve covers.
+        curve_x: (f64, f64),
+    },
+}
+
+impl fmt::Display for TraceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Calibration(e) => write!(
+                f,
+                "tracing a line reads data x, so the calibration must be complete: {e}"
+            ),
+            Self::BadTolerance(t) => write!(
+                f,
+                "the tolerance {t} must be a finite number of at least 0 (an RGB distance; the default is {DEFAULT_TOLERANCE})"
+            ),
+            Self::BadPointCount(n) => write!(
+                f,
+                "n = {n} points is not allowed: use 2 to {MAX_POINTS} (the default is {DEFAULT_POINTS})"
+            ),
+            Self::NoRoom => f.write_str(
+                "the search area is empty: the crop region misses the image, or the detected axis lines leave no room; set a crop region on the plot interior",
+            ),
+            Self::NoSnapXReached { skipped, curve_x } => {
+                let list: Vec<String> = skipped.iter().map(|x| short(*x)).collect();
+                write!(
+                    f,
+                    "the line was found, covering data x {} to {}, but none of the snap-x values ({}) lies on it; check the snap-x metadata, or clear it to sample N points instead",
+                    short(curve_x.0.min(curve_x.1)),
+                    short(curve_x.0.max(curve_x.1)),
+                    list.join(", ")
+                )
+            }
+            Self::NothingMatched {
+                kind,
+                colour,
+                tolerance,
+                searched,
+            } => {
+                let what = match kind {
+                    TraceKind::Line => "a line",
+                    TraceKind::Markers => "markers",
+                };
+                write!(
+                    f,
+                    "found no {what} of colour {} within tolerance {tolerance} in x {:.0} to {:.0}, y {:.0} to {:.0}; check the dataset colour against the image's colours, raise the tolerance or widen the crop region",
+                    format_hex(*colour),
+                    searched.x,
+                    searched.x + searched.width,
+                    searched.y,
+                    searched.y + searched.height,
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TraceError {}
+
+/// A trace: the Points, in order of increasing data x (a line) or pixel x (markers), and what
+/// the caller should tell the user about how they came about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceResult {
+    pub kind: TraceKind,
+    pub points: Vec<Point>,
+    /// Line: the wanted x values (snap-x) the curve does not reach.
+    pub skipped: Vec<f64>,
+    /// Line: the Points read by joining samples across a gap in the curve (a dash gap, a crossing).
+    pub bridged: usize,
+    /// Line: sampled at the snap-x values; else evenly over the curve's extent in data x.
+    pub at_snap_x: bool,
+    /// Line without snap-x values: data x of the first and last sample of the curve.
+    pub x_range: Option<(f64, f64)>,
+    /// Pieces of the colour left out: other short pieces of line, blobs too small or too large.
+    pub ignored: usize,
+    /// The part of the image searched, in full-image pixels.
+    pub searched: CropRegion,
+}
+
+impl TraceResult {
+    /// One sentence on what was found, for the agent or the status line.
+    pub fn describe(&self) -> String {
+        let mut s = match self.kind {
+            TraceKind::Line if self.at_snap_x => {
+                format!("traced the line at {} snap-x values", self.points.len())
+            }
+            TraceKind::Line => {
+                let range = self.x_range.map_or(String::new(), |(a, b)| {
+                    format!(", from x = {} to {}", short(a), short(b))
+                });
+                format!(
+                    "traced the line with {} points evenly spaced in data x{range}",
+                    self.points.len()
+                )
+            }
+            TraceKind::Markers => format!("found {} markers, ordered by x", self.points.len()),
+        };
+        if self.bridged > 0 {
+            s.push_str(&format!(
+                "; {} of them read across gaps in the line",
+                self.bridged
+            ));
+        }
+        if !self.skipped.is_empty() {
+            let list: Vec<String> = self.skipped.iter().map(|x| short(*x)).collect();
+            s.push_str(&format!(
+                "; skipped snap-x {} where the curve is absent",
+                list.join(", ")
+            ));
+        }
+        if self.ignored > 0 {
+            let what = match self.kind {
+                TraceKind::Line => "other pieces of this colour",
+                TraceKind::Markers => "blobs of this colour too small or too large for a marker",
+            };
+            s.push_str(&format!("; ignored {} {what}", self.ignored));
+        }
+        s.push_str(&format!(
+            " (searched x {:.0} to {:.0}, y {:.0} to {:.0})",
+            self.searched.x,
+            self.searched.x + self.searched.width,
+            self.searched.y,
+            self.searched.y + self.searched.height
+        ));
+        s
+    }
+}
+
+/// A number for a message: at most six significant digits, no trailing noise.
+fn short(v: f64) -> String {
+    format!("{v:.5e}")
+        .parse::<f64>()
+        .map_or_else(|_| v.to_string(), |r| r.to_string())
+}
+
+/// Trace `colour` in `image` for `project`: its Crop region, Calibration and snap-x values.
+/// `n` (points of a line without snap-x values) and `tolerance` default to [`DEFAULT_POINTS`]
+/// and [`DEFAULT_TOLERANCE`]; `n` is not used for markers.
+pub fn auto_trace(
+    image: &RgbaImage,
+    project: &Project,
+    colour: [u8; 3],
+    kind: TraceKind,
+    n: Option<usize>,
+    tolerance: Option<f64>,
+) -> Result<TraceResult, TraceError> {
+    let tolerance = tolerance.unwrap_or(DEFAULT_TOLERANCE);
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(TraceError::BadTolerance(tolerance));
+    }
+    let n = n.unwrap_or(DEFAULT_POINTS);
+    if kind == TraceKind::Line {
+        if !(2..=MAX_POINTS).contains(&n) && project.metadata.snap_x.is_empty() {
+            return Err(TraceError::BadPointCount(n));
+        }
+        project
+            .calibration
+            .to_value(0.0, 0.0)
+            .map_err(TraceError::Calibration)?;
+    }
+    let bounds = search_bounds(image, project.crop)?;
+    let grid = Grid::new(image, bounds, colour, tolerance).ok_or(TraceError::NoRoom)?;
+    let nothing = || TraceError::NothingMatched {
+        kind,
+        colour,
+        tolerance,
+        searched: grid.region(),
+    };
+    match kind {
+        TraceKind::Line => trace_line(&grid, project, n)?.ok_or_else(nothing),
+        TraceKind::Markers => trace_markers(&grid).ok_or_else(nothing),
+    }
+}
+
+/// A rectangle in full-image pixels, as edges.
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+/// The Crop region (else the image) inside the detected frame, clear of the axis lines.
+fn search_bounds(image: &RgbaImage, crop: Option<CropRegion>) -> Result<Bounds, TraceError> {
+    let axes = detect_axes(image, crop);
+    let r = axes.region;
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return Err(TraceError::NoRoom);
+    }
+    let mut b = Bounds {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.width,
+        bottom: r.y + r.height,
+    };
+    let clear = |thickness: f64| thickness / 2.0 + AXIS_MARGIN;
+    let both = axes.x_axis.is_some() && axes.y_axis.is_some();
+    if let Some(l) = axes.x_axis {
+        b.bottom = b.bottom.min(l.position - clear(l.thickness));
+        if both && axes.right_frame.is_none() {
+            b.right = b.right.min(l.end);
+        }
+    }
+    if let Some(l) = axes.y_axis {
+        b.left = b.left.max(l.position + clear(l.thickness));
+        if both && axes.top_frame.is_none() {
+            b.top = b.top.max(l.start);
+        }
+    }
+    if let Some(l) = axes.top_frame {
+        b.top = b.top.max(l.position + clear(l.thickness));
+    }
+    if let Some(l) = axes.right_frame {
+        b.right = b.right.min(l.position - clear(l.thickness));
+    }
+    if b.right - b.left < 1.0 || b.bottom - b.top < 1.0 {
+        return Err(TraceError::NoRoom);
+    }
+    Ok(b)
+}
+
+/// Pixels whose centre lies within `lo..=hi`, as a half-open index range.
+fn pixel_span(lo: f64, hi: f64, max: u32) -> (usize, usize) {
+    let start = (lo - 0.5).ceil().max(0.0);
+    let end = ((hi - 0.5).floor() + 1.0).min(f64::from(max));
+    if end <= start {
+        (0, 0)
+    } else {
+        (start as usize, end as usize)
+    }
+}
+
+/// Which pixels of the search area match the target colour.
+struct Grid {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    matched: Vec<bool>,
+}
+
+impl Grid {
+    fn new(image: &RgbaImage, b: Bounds, colour: [u8; 3], tolerance: f64) -> Option<Self> {
+        let (xa, xb) = pixel_span(b.left, b.right, image.width());
+        let (ya, yb) = pixel_span(b.top, b.bottom, image.height());
+        if xb <= xa || yb <= ya {
+            return None;
+        }
+        let limit = tolerance * tolerance;
+        let target = colour.map(f64::from);
+        let mut matched = Vec::with_capacity((xb - xa) * (yb - ya));
+        for y in ya..yb {
+            for x in xa..xb {
+                let [r, g, bl, a] = image.get_pixel(x as u32, y as u32).0;
+                let cover = f64::from(a) / 255.0;
+                let shown = [r, g, bl].map(|c| cover * f64::from(c) + (1.0 - cover) * 255.0);
+                let d2: f64 = shown
+                    .iter()
+                    .zip(&target)
+                    .map(|(s, t)| (s - t) * (s - t))
+                    .sum();
+                matched.push(d2 <= limit);
+            }
+        }
+        Some(Self {
+            x0: xa,
+            y0: ya,
+            w: xb - xa,
+            h: yb - ya,
+            matched,
+        })
+    }
+
+    fn region(&self) -> CropRegion {
+        CropRegion {
+            x: self.x0 as f64,
+            y: self.y0 as f64,
+            width: self.w as f64,
+            height: self.h as f64,
+        }
+    }
+
+    fn at(&self, col: usize, row: usize) -> bool {
+        self.matched[row * self.w + col]
+    }
+
+    /// The runs of matching pixels in one column, top to bottom; runs closer than [`RUN_GAP`]
+    /// non-matching pixels are one.
+    fn column_runs(&self, col: usize) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        for row in 0..self.h {
+            if !self.at(col, row) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(last) if row - last.hi - 1 <= RUN_GAP => last.hi = row,
+                _ => runs.push(Run { lo: row, hi: row }),
+            }
+        }
+        runs
+    }
+}
+
+/// Matching pixels of one column, rows `lo..=hi` of the grid.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    lo: usize,
+    hi: usize,
+}
+
+/// A stretch of the curve found column by column.
+struct Piece {
+    samples: Vec<Sample>,
+    /// The span in y (full-image pixels, `[from, to)`) of the last run added.
+    last: (f64, f64),
+}
+
+impl Piece {
+    fn last_col(&self) -> usize {
+        self.samples.last().map_or(0, |s| s.col)
+    }
+}
+
+/// The curve in one column: the column index in the grid and the centre of the run.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    col: usize,
+    px: f64,
+    py: f64,
+}
+
+/// How many columns without a match still leave the curve one piece.
+fn bridge_limit(width: usize) -> usize {
+    BRIDGE_MIN.max((BRIDGE_SHARE * width as f64).round() as usize)
+}
+
+/// Follow the matching runs from column to column into pieces of curve.
+fn follow(grid: &Grid) -> Vec<Piece> {
+    let max_gap = bridge_limit(grid.w);
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    for col in 0..grid.w {
+        active.retain(|&i| col - pieces[i].last_col() - 1 <= max_gap);
+        let runs = grid.column_runs(col);
+        if runs.is_empty() {
+            continue;
+        }
+        let span = |run: &Run| {
+            (
+                grid.y0 as f64 + run.lo as f64,
+                grid.y0 as f64 + run.hi as f64 + 1.0,
+            )
+        };
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (ri, run) in runs.iter().enumerate() {
+            let (from, to) = span(run);
+            for &ti in &active {
+                let (lf, lt) = pieces[ti].last;
+                let gap = col - pieces[ti].last_col() - 1;
+                let allowed = JUMP_BASE + JUMP_PER_GAP * gap as f64;
+                let distance = (from - lt).max(lf - to).max(0.0);
+                if distance <= allowed {
+                    pairs.push((distance, ti, ri));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut run_taken = vec![false; runs.len()];
+        let mut piece_taken: Vec<usize> = Vec::new();
+        for (_, ti, ri) in pairs {
+            if run_taken[ri] || piece_taken.contains(&ti) {
+                continue;
+            }
+            run_taken[ri] = true;
+            piece_taken.push(ti);
+            let (from, to) = span(&runs[ri]);
+            pieces[ti].samples.push(sample(grid, col, from, to));
+            pieces[ti].last = (from, to);
+        }
+        for (ri, run) in runs.iter().enumerate() {
+            if !run_taken[ri] {
+                let (from, to) = span(run);
+                pieces.push(Piece {
+                    samples: vec![sample(grid, col, from, to)],
+                    last: (from, to),
+                });
+                active.push(pieces.len() - 1);
+            }
+        }
+    }
+    pieces
+}
+
+fn sample(grid: &Grid, col: usize, from: f64, to: f64) -> Sample {
+    Sample {
+        col,
+        px: (grid.x0 + col) as f64 + 0.5,
+        py: (from + to) / 2.0,
+    }
+}
+
+/// The curve out of the pieces: the longest, and any long piece beside it. Returns the samples
+/// in column order and the number of noticeable pieces left out.
+fn choose(mut pieces: Vec<Piece>) -> (Vec<Sample>, usize) {
+    pieces.sort_by_key(|p| std::cmp::Reverse(p.samples.len()));
+    let mut kept: Vec<Sample> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut ignored = 0;
+    let longest = pieces.first().map_or(0, |p| p.samples.len());
+    for piece in &pieces {
+        let len = piece.samples.len();
+        let first = piece.samples[0].col;
+        let last = piece.last_col();
+        let long_enough =
+            len >= MIN_PIECE_COLUMNS && len as f64 >= MIN_PIECE_SHARE * longest as f64;
+        let beside = spans.iter().all(|&(a, b)| last < a || first > b);
+        if spans.is_empty() || (long_enough && beside) {
+            kept.extend_from_slice(&piece.samples);
+            spans.push((first, last));
+        } else if len >= NOTICEABLE_COLUMNS {
+            ignored += 1;
+        }
+    }
+    kept.sort_by_key(|s| s.col);
+    (kept, ignored)
+}
+
+/// A curve sample with the data x it stands at.
+struct Read {
+    sample: Sample,
+    x: f64,
+}
+
+/// `Ok(None)` when no line of the colour was found; `Err` when one was, but no snap-x value
+/// lies on it.
+fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceResult>, TraceError> {
+    let (samples, ignored) = choose(follow(grid));
+    if samples.len() < 2 {
+        return Ok(None);
+    }
+    let cal = &project.calibration;
+    let Some(reads) = samples
+        .iter()
+        .map(|s| {
+            cal.to_value(s.px, s.py)
+                .ok()
+                .map(|(x, _)| Read { sample: *s, x })
+        })
+        .collect::<Option<Vec<Read>>>()
+    else {
+        return Ok(None);
+    };
+    let log = cal.x_scale == AxisScale::Log10;
+    let transform = |x: f64| if log { x.ln() } else { x };
+    let max_gap = bridge_limit(grid.w);
+
+    // Where the curve is read: the snap-x values, else N points over the curve's extent.
+    let snap: Vec<f64> = {
+        let mut s = project.metadata.snap_x.clone();
+        s.sort_by(f64::total_cmp);
+        s.dedup();
+        s
+    };
+    let at_snap_x = !snap.is_empty();
+    let first_x = reads[0].x;
+    let last_x = reads[reads.len() - 1].x;
+    let (lo, hi) = (first_x.min(last_x), first_x.max(last_x));
+    let wanted: Vec<f64> = if at_snap_x {
+        snap
+    } else {
+        (0..n)
+            .map(|i| {
+                if i == 0 {
+                    lo
+                } else if i == n - 1 {
+                    hi
+                } else {
+                    let f = i as f64 / (n - 1) as f64;
+                    let (tl, th) = (transform(lo), transform(hi));
+                    let t = tl + f * (th - tl);
+                    if log { t.exp() } else { t }
+                }
+            })
+            .collect()
+    };
+
+    let mut points = Vec::with_capacity(wanted.len());
+    let mut skipped = Vec::new();
+    let mut bridged = 0;
+    for x in wanted {
+        match read_at(&reads, x, log, max_gap) {
+            Some((point, across)) => {
+                points.push(point);
+                bridged += usize::from(across);
+            }
+            None => skipped.push(x),
+        }
+    }
+    if points.is_empty() {
+        if at_snap_x && !skipped.is_empty() {
+            return Err(TraceError::NoSnapXReached {
+                skipped,
+                curve_x: (lo, hi),
+            });
+        }
+        return Ok(None);
+    }
+    Ok(Some(TraceResult {
+        kind: TraceKind::Line,
+        points,
+        skipped,
+        bridged,
+        at_snap_x,
+        x_range: (!at_snap_x).then_some((lo, hi)),
+        ignored,
+        searched: grid.region(),
+    }))
+}
+
+/// The curve at data x `x`, by joining the two samples that straddle it; whether that crosses
+/// missing columns. `None` where the curve is not (outside its extent, or in a gap too wide).
+fn read_at(reads: &[Read], x: f64, log: bool, max_gap: usize) -> Option<(Point, bool)> {
+    if log && x <= 0.0 {
+        return None;
+    }
+    let t = |v: f64| if log { v.ln() } else { v };
+    let target = t(x);
+    for pair in reads.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let missing = b.sample.col - a.sample.col - 1;
+        if missing > max_gap {
+            continue;
+        }
+        let (ta, tb) = (t(a.x), t(b.x));
+        let (lo, hi) = (ta.min(tb), ta.max(tb));
+        let slack = 1e-6 * (hi - lo) + 1e-12 * target.abs();
+        if target < lo - slack || target > hi + slack {
+            continue;
+        }
+        let f = if tb == ta {
+            0.0
+        } else {
+            ((target - ta) / (tb - ta)).clamp(0.0, 1.0)
+        };
+        let point = Point {
+            px: a.sample.px + f * (b.sample.px - a.sample.px),
+            py: a.sample.py + f * (b.sample.py - a.sample.py),
+        };
+        return Some((point, missing >= NOTICEABLE_GAP));
+    }
+    None
+}
+
+fn trace_markers(grid: &Grid) -> Option<TraceResult> {
+    // 8-connected blobs of matching pixels: pixel count and the sums of the pixel centres.
+    let mut seen = vec![false; grid.matched.len()];
+    let mut blobs: Vec<(usize, f64, f64)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for row in 0..grid.h {
+        for col in 0..grid.w {
+            if !grid.at(col, row) || seen[row * grid.w + col] {
+                continue;
+            }
+            seen[row * grid.w + col] = true;
+            stack.push((col, row));
+            let (mut count, mut sx, mut sy) = (0usize, 0.0, 0.0);
+            while let Some((c, r)) = stack.pop() {
+                count += 1;
+                sx += (grid.x0 + c) as f64 + 0.5;
+                sy += (grid.y0 + r) as f64 + 0.5;
+                for dr in -1i64..=1 {
+                    for dc in -1i64..=1 {
+                        let (nc, nr) = (c as i64 + dc, r as i64 + dr);
+                        if nc < 0 || nr < 0 || nc >= grid.w as i64 || nr >= grid.h as i64 {
+                            continue;
+                        }
+                        let (nc, nr) = (nc as usize, nr as usize);
+                        if grid.at(nc, nr) && !seen[nr * grid.w + nc] {
+                            seen[nr * grid.w + nc] = true;
+                            stack.push((nc, nr));
+                        }
+                    }
+                }
+            }
+            blobs.push((count, sx / count as f64, sy / count as f64));
+        }
+    }
+    blobs.retain(|b| b.0 >= MIN_BLOB_PIXELS);
+    if blobs.is_empty() {
+        return None;
+    }
+    let mut sizes: Vec<usize> = blobs.iter().map(|b| b.0).collect();
+    sizes.sort_unstable();
+    let median = sizes[sizes.len() / 2];
+    let total = blobs.len();
+    blobs.retain(|b| b.0 * BLOB_SIZE_SPREAD >= median && b.0 <= median * BLOB_SIZE_SPREAD);
+    let ignored = total - blobs.len();
+    let mut points: Vec<Point> = blobs.iter().map(|b| Point { px: b.1, py: b.2 }).collect();
+    points.sort_by(|a, b| a.px.total_cmp(&b.px).then(a.py.total_cmp(&b.py)));
+    Some(TraceResult {
+        kind: TraceKind::Markers,
+        points,
+        skipped: Vec::new(),
+        bridged: 0,
+        at_snap_x: false,
+        x_range: None,
+        ignored,
+        searched: grid.region(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::{Calibration, CalibrationPoint};
+    use image::Rgba;
+    use std::f64::consts::PI;
+
+    const RED: [u8; 3] = [230, 25, 75];
+    const BLUE: [u8; 3] = [0, 114, 255];
+    const BLACK: [u8; 3] = [0, 0, 0];
+
+    /// 800 x 600, white, with black axes: x axis rows 500-501, y axis columns 100-101.
+    fn blank() -> RgbaImage {
+        let mut img = RgbaImage::from_pixel(800, 600, Rgba([255, 255, 255, 255]));
+        for x in 100..701 {
+            for y in 500..502 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 100..502 {
+            for x in 100..102 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        img
+    }
+
+    /// Draw a polyline of the given half width with anti-aliased edges, over what is there.
+    fn stroke(img: &mut RgbaImage, points: &[(f64, f64)], colour: [u8; 3], half: f64) {
+        let (w, h) = img.dimensions();
+        let mut cover = vec![0.0f64; (w * h) as usize];
+        let mut stamp = |cx: f64, cy: f64| {
+            let reach = half + 1.0;
+            for y in (cy - reach).floor().max(0.0) as u32
+                ..=(cy + reach).ceil().min(f64::from(h - 1)) as u32
+            {
+                for x in (cx - reach).floor().max(0.0) as u32
+                    ..=(cx + reach).ceil().min(f64::from(w - 1)) as u32
+                {
+                    let d = ((f64::from(x) + 0.5 - cx).powi(2) + (f64::from(y) + 0.5 - cy).powi(2))
+                        .sqrt();
+                    let c = (half + 0.5 - d).clamp(0.0, 1.0);
+                    let slot = &mut cover[(y * w + x) as usize];
+                    *slot = slot.max(c);
+                }
+            }
+        };
+        for pair in points.windows(2) {
+            let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+            let steps = ((x1 - x0).hypot(y1 - y0) * 4.0).ceil().max(1.0) as usize;
+            for i in 0..=steps {
+                let f = i as f64 / steps as f64;
+                stamp(x0 + f * (x1 - x0), y0 + f * (y1 - y0));
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let c = cover[(y * w + x) as usize];
+                if c > 0.0 {
+                    let old = img.get_pixel(x, y).0;
+                    let mix =
+                        |o: u8, n: u8| (f64::from(o) * (1.0 - c) + f64::from(n) * c).round() as u8;
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgba([
+                            mix(old[0], colour[0]),
+                            mix(old[1], colour[1]),
+                            mix(old[2], colour[2]),
+                            255,
+                        ]),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The curve y = 300 - 100 sin(2 pi (px - 150) / 500), as pixels from `from` to `to`.
+    fn wave(from: f64, to: f64) -> Vec<(f64, f64)> {
+        let mut pts = Vec::new();
+        let mut px = from;
+        while px <= to {
+            pts.push((px, wave_y(px)));
+            px += 1.0;
+        }
+        pts
+    }
+
+    fn wave_y(px: f64) -> f64 {
+        300.0 - 100.0 * (2.0 * PI * (px - 150.0) / 500.0).sin()
+    }
+
+    fn calibration(x_scale: AxisScale, x_reversed: bool) -> Calibration {
+        let (a, b, va, vb) = match x_scale {
+            AxisScale::Linear => (100.0, 700.0, 0.0, 10.0),
+            AxisScale::Log10 => (100.0, 700.0, 1.0, 1000.0),
+        };
+        let (a, b) = if x_reversed { (b, a) } else { (a, b) };
+        Calibration {
+            x_scale,
+            y_scale: AxisScale::Linear,
+            x1: Some(CalibrationPoint {
+                px: a,
+                py: 500.0,
+                value: va,
+            }),
+            x2: Some(CalibrationPoint {
+                px: b,
+                py: 500.0,
+                value: vb,
+            }),
+            y1: Some(CalibrationPoint {
+                px: 100.0,
+                py: 500.0,
+                value: 0.0,
+            }),
+            y2: Some(CalibrationPoint {
+                px: 100.0,
+                py: 100.0,
+                value: 100.0,
+            }),
+            rotation_correction: false,
+        }
+    }
+
+    fn project(x_scale: AxisScale, snap_x: &[f64]) -> Project {
+        let mut p = Project::new("t");
+        p.image_width = 800;
+        p.image_height = 600;
+        p.calibration = calibration(x_scale, false);
+        p.metadata.snap_x = snap_x.to_vec();
+        p
+    }
+
+    fn trace(
+        img: &RgbaImage,
+        p: &Project,
+        colour: [u8; 3],
+        kind: TraceKind,
+        n: Option<usize>,
+    ) -> Result<TraceResult, TraceError> {
+        auto_trace(img, p, colour, kind, n, None)
+    }
+
+    fn near(a: f64, b: f64, tol: f64, what: &str) {
+        assert!(
+            (a - b).abs() <= tol,
+            "{what}: {a} is not within {tol} of {b}"
+        );
+    }
+
+    /// The curve of the wave image, a red wave from px 150 to 650.
+    fn wave_image() -> RgbaImage {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 650.0), RED, 1.5);
+        img
+    }
+
+    #[test]
+    fn line_at_snap_x_on_linear_axes() {
+        let img = wave_image();
+        let p = project(AxisScale::Linear, &[9.0, 1.0, 2.5, 5.0]);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert!(r.at_snap_x && r.skipped.is_empty(), "{r:?}");
+        assert_eq!(r.points.len(), 4);
+        // Ascending x, whatever the order the snap-x values were given in.
+        for (pt, x) in r.points.iter().zip([1.0, 2.5, 5.0, 9.0]) {
+            let px = 100.0 + 60.0 * x;
+            near(pt.px, px, 0.05, "px");
+            near(pt.py, wave_y(px), 1.0, "py");
+        }
+    }
+
+    #[test]
+    fn line_at_snap_x_on_a_log_x_axis() {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 650.0), RED, 1.5);
+        let p = project(AxisScale::Log10, &[10.0, 100.0, 30.0, 500.0]);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.points.len(), 4, "{r:?}");
+        for (pt, x) in r.points.iter().zip([10.0f64, 30.0, 100.0, 500.0]) {
+            let px = 100.0 + 200.0 * x.log10();
+            near(pt.px, px, 0.05, "px");
+            near(pt.py, wave_y(px), 1.0, "py");
+        }
+    }
+
+    #[test]
+    fn n_points_even_in_data_x() {
+        let img = wave_image();
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace(&img, &p, RED, TraceKind::Line, Some(11)).unwrap();
+        assert!(!r.at_snap_x && r.skipped.is_empty());
+        assert_eq!(r.points.len(), 11);
+        let xs: Vec<f64> = r
+            .points
+            .iter()
+            .map(|pt| p.calibration.to_value(pt.px, pt.py).unwrap().0)
+            .collect();
+        let step = (xs[10] - xs[0]) / 10.0;
+        for (i, x) in xs.iter().enumerate() {
+            near(*x, xs[0] + step * i as f64, 1e-6, "even in x");
+        }
+        // The ends are the curve's ends (150 and 650 px, give or take the round caps).
+        near(r.points[0].px, 150.0, 2.5, "first");
+        near(r.points[10].px, 650.0, 2.5, "last");
+        for pt in &r.points {
+            near(pt.py, wave_y(pt.px), 1.2, "on the curve");
+        }
+        assert!(r.describe().contains("evenly spaced"), "{}", r.describe());
+    }
+
+    #[test]
+    fn n_points_log_even_on_a_log_x_axis() {
+        let img = wave_image();
+        let p = project(AxisScale::Log10, &[]);
+        let r = trace(&img, &p, RED, TraceKind::Line, Some(6)).unwrap();
+        assert_eq!(r.points.len(), 6);
+        let xs: Vec<f64> = r
+            .points
+            .iter()
+            .map(|pt| p.calibration.to_value(pt.px, pt.py).unwrap().0)
+            .collect();
+        let ratio = (xs[5] / xs[0]).powf(1.0 / 5.0);
+        for (i, x) in xs.iter().enumerate() {
+            near(
+                x.ln(),
+                xs[0].ln() + ratio.ln() * i as f64,
+                1e-6,
+                "even in log x",
+            );
+        }
+        // Even in log x is not even in pixels' data x: the last gap in data is the largest.
+        assert!(xs[5] - xs[4] > 5.0 * (xs[1] - xs[0]));
+    }
+
+    #[test]
+    fn a_reversed_x_axis_reads_the_same_curve() {
+        let img = wave_image();
+        let mut p = project(AxisScale::Linear, &[2.0, 8.0]);
+        p.calibration = calibration(AxisScale::Linear, true);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.points.len(), 2, "{r:?}");
+        for (pt, x) in r.points.iter().zip([2.0, 8.0]) {
+            let px = 700.0 - 60.0 * x;
+            near(pt.px, px, 0.05, "px");
+            near(pt.py, wave_y(px), 1.0, "py");
+        }
+    }
+
+    #[test]
+    fn a_dashed_line_is_followed_through_its_gaps() {
+        let mut img = blank();
+        // Dashes 14 px long with 8 px gaps.
+        let mut from = 150.0;
+        while from < 650.0 {
+            stroke(&mut img, &wave(from, (from + 14.0).min(650.0)), RED, 1.5);
+            from += 22.0;
+        }
+        let snap = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let p = project(AxisScale::Linear, &snap);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.points.len(), 9, "{r:?}");
+        assert!(r.skipped.is_empty());
+        assert!(r.bridged > 0, "some of the Points sit in a dash gap");
+        for (pt, x) in r.points.iter().zip(snap) {
+            let px = 100.0 + 60.0 * x;
+            near(pt.px, px, 0.05, "px");
+            near(pt.py, wave_y(px), 1.5, "py");
+        }
+        assert!(r.describe().contains("across gaps"));
+    }
+
+    #[test]
+    fn a_curve_absent_at_a_snap_x_is_skipped_not_invented() {
+        let mut img = blank();
+        // A hole from px 330 to 500 (170 px: more than a dash gap); the curve stops at 600.
+        stroke(&mut img, &wave(150.0, 330.0), RED, 1.5);
+        stroke(&mut img, &wave(500.0, 600.0), RED, 1.5);
+        // x = 0.5 is left of the curve (px 130), 4 is in the hole (px 340), 6 and 7 are on the
+        // second stretch (px 460 is in the hole, 520 on it), 9.5 is past its end.
+        let snap = [0.5, 1.0, 3.0, 4.0, 6.0, 7.0, 9.5];
+        let p = project(AxisScale::Linear, &snap);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        // Hole px 330-500 is x 3.83 to 6.67: 4 and 6 are in it; 6.67..: 7 is px 520.
+        assert_eq!(r.skipped, vec![0.5, 4.0, 6.0, 9.5], "{r:?}");
+        assert_eq!(r.points.len(), 3);
+        for (pt, x) in r.points.iter().zip([1.0, 3.0, 7.0]) {
+            let px = 100.0 + 60.0 * x;
+            near(pt.px, px, 0.05, "px");
+            near(pt.py, wave_y(px), 1.0, "py");
+        }
+        let text = r.describe();
+        assert!(text.contains("skipped snap-x 0.5, 4, 6, 9.5"), "{text}");
+    }
+
+    #[test]
+    fn snap_x_values_all_off_the_curve_are_named_not_a_colour_problem() {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 600.0), RED, 1.5);
+        let p = project(AxisScale::Linear, &[0.2, 1000.0]);
+        let e = trace(&img, &p, RED, TraceKind::Line, None).unwrap_err();
+        assert!(
+            matches!(&e, TraceError::NoSnapXReached { skipped, .. } if skipped == &vec![0.2, 1000.0]),
+            "{e}"
+        );
+        let text = e.to_string();
+        assert!(text.contains("snap-x values (0.2, 1000)"), "{text}");
+        assert!(!text.contains("tolerance"), "{text}");
+    }
+
+    #[test]
+    fn two_curves_of_different_colours_are_told_apart() {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 650.0), RED, 1.5);
+        // A blue curve across the red one, over it.
+        let blue: Vec<(f64, f64)> = (150..=650)
+            .map(|x| (f64::from(x), 450.0 - 0.6 * f64::from(x - 150)))
+            .collect();
+        stroke(&mut img, &blue, BLUE, 1.5);
+        let snap = [1.0, 3.0, 5.0, 7.0, 9.0];
+        let p = project(AxisScale::Linear, &snap);
+
+        let red = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        let blue_trace = trace(&img, &p, BLUE, TraceKind::Line, None).unwrap();
+        assert_eq!(red.points.len(), 5, "{red:?}");
+        assert_eq!(blue_trace.points.len(), 5, "{blue_trace:?}");
+        for (i, x) in snap.iter().enumerate() {
+            let px = 100.0 + 60.0 * x;
+            near(red.points[i].py, wave_y(px), 1.2, "red py");
+            near(
+                blue_trace.points[i].py,
+                450.0 - 0.6 * (px - 150.0),
+                1.2,
+                "blue py",
+            );
+        }
+    }
+
+    #[test]
+    fn a_curve_crossed_by_another_stays_whole() {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 650.0), RED, 1.5);
+        // A steep blue line over the red curve near px 400, hiding some red columns.
+        let cross: Vec<(f64, f64)> = vec![(398.0, 150.0), (402.0, 480.0)];
+        stroke(&mut img, &cross, BLUE, 2.5);
+        let p = project(AxisScale::Linear, &[4.0, 5.0, 5.1]);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.points.len(), 3, "{r:?}");
+        for (pt, x) in r.points.iter().zip([4.0, 5.0, 5.1]) {
+            near(
+                pt.py,
+                wave_y(100.0 + 60.0 * x),
+                1.5,
+                "py across the crossing",
+            );
+        }
+        assert!(r.bridged >= 1, "5.0 sits under the blue line");
+    }
+
+    #[test]
+    fn a_legend_sample_of_the_same_colour_is_not_the_curve() {
+        let mut img = wave_image();
+        // A legend swatch in the plot, above the curve and inside its x range.
+        stroke(&mut img, &[(300.0, 130.0), (340.0, 130.0)], RED, 1.5);
+        let p = project(AxisScale::Linear, &[3.0, 4.0]);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.points.len(), 2);
+        assert_eq!(r.ignored, 1, "{r:?}");
+        for (pt, x) in r.points.iter().zip([3.0, 4.0]) {
+            near(pt.py, wave_y(100.0 + 60.0 * x), 1.0, "py");
+        }
+    }
+
+    #[test]
+    fn a_steep_stretch_is_read_within_a_pixel_or_two() {
+        let mut img = blank();
+        let pts: Vec<(f64, f64)> = vec![
+            (150.0, 450.0),
+            (300.0, 450.0),
+            (320.0, 150.0),
+            (650.0, 150.0),
+        ];
+        stroke(&mut img, &pts, RED, 1.5);
+        let p = project(AxisScale::Linear, &[2.5, 3.5, 5.0, 8.0]);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.points.len(), 4);
+        near(r.points[0].py, 450.0, 1.0, "before the rise");
+        near(r.points[2].py, 150.0, 1.0, "after the rise");
+        // px 310 is half way up: x = 3.5.
+        near(r.points[1].py, 300.0, 15.0, "on the rise");
+    }
+
+    #[test]
+    fn the_axes_are_never_traced_even_for_a_black_curve() {
+        let mut img = blank();
+        // A box frame too, and a black diagonal curve.
+        for x in 100..701 {
+            for y in 100..102 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        for y in 100..502 {
+            for x in 699..701 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        let diag: Vec<(f64, f64)> = (150..=650)
+            .map(|x| (f64::from(x), 450.0 - 0.6 * f64::from(x - 150)))
+            .collect();
+        stroke(&mut img, &diag, [0, 0, 0], 1.5);
+        let p = project(AxisScale::Linear, &[]);
+        for colour in [BLACK, [40, 40, 40]] {
+            let r = auto_trace(&img, &p, colour, TraceKind::Line, Some(20), Some(80.0)).unwrap();
+            assert_eq!(r.points.len(), 20, "{r:?}");
+            for pt in &r.points {
+                assert!(
+                    pt.px > 103.0 && pt.px < 697.0 && pt.py > 103.0 && pt.py < 498.0,
+                    "{pt:?}"
+                );
+                near(pt.py, 450.0 - 0.6 * (pt.px - 150.0), 1.5, "on the diagonal");
+            }
+            let m = auto_trace(&img, &p, colour, TraceKind::Markers, None, Some(80.0));
+            // The diagonal is one huge blob and the only one: it is the median, so it is kept;
+            // what matters is that no blob is the axis or the frame.
+            if let Ok(m) = m {
+                for pt in &m.points {
+                    assert!(pt.px > 103.0 && pt.px < 697.0 && pt.py > 103.0 && pt.py < 498.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_axes_alone_leave_nothing_to_trace() {
+        let img = blank();
+        let p = project(AxisScale::Linear, &[]);
+        let e = trace(&img, &p, BLACK, TraceKind::Line, None).unwrap_err();
+        assert!(matches!(e, TraceError::NothingMatched { .. }), "{e}");
+        let e = trace(&img, &p, BLACK, TraceKind::Markers, None).unwrap_err();
+        assert!(matches!(e, TraceError::NothingMatched { .. }), "{e}");
+    }
+
+    fn disc(img: &mut RgbaImage, cx: f64, cy: f64, r: f64, colour: [u8; 3]) {
+        for y in 0..img.height() {
+            for x in 0..img.width() {
+                let d =
+                    ((f64::from(x) + 0.5 - cx).powi(2) + (f64::from(y) + 0.5 - cy).powi(2)).sqrt();
+                if d <= r {
+                    img.put_pixel(x, y, Rgba([colour[0], colour[1], colour[2], 255]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markers_are_centroids_ordered_by_x() {
+        let mut img = blank();
+        let centres = [
+            (520.3, 210.6),
+            (180.0, 400.0),
+            (300.5, 330.5),
+            (410.2, 250.9),
+            (600.0, 150.0),
+        ];
+        for (cx, cy) in centres {
+            disc(&mut img, cx, cy, 4.5, RED);
+        }
+        // Other things: a blue marker, a one-pixel speck of red, a legend text-sized smudge.
+        disc(&mut img, 250.0, 200.0, 4.5, BLUE);
+        img.put_pixel(350, 420, Rgba([RED[0], RED[1], RED[2], 255]));
+        let p = project(AxisScale::Linear, &[1.0, 2.0]); // snap-x is for lines only
+        let r = trace(&img, &p, RED, TraceKind::Markers, Some(3)).unwrap();
+        let mut expected = centres.to_vec();
+        expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(r.points.len(), 5, "{r:?}");
+        for (pt, (cx, cy)) in r.points.iter().zip(expected) {
+            near(pt.px, cx, 0.4, "centroid x");
+            near(pt.py, cy, 0.4, "centroid y");
+        }
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn markers_of_the_wrong_size_are_filtered() {
+        let mut img = blank();
+        for (cx, cy) in [
+            (200.0, 300.0),
+            (300.0, 300.0),
+            (400.0, 300.0),
+            (500.0, 300.0),
+        ] {
+            disc(&mut img, cx, cy, 4.5, RED);
+        }
+        // A big red disc (a swatch) and a tiny blob.
+        disc(&mut img, 600.0, 200.0, 14.0, RED);
+        disc(&mut img, 250.5, 420.5, 0.6, RED);
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace(&img, &p, RED, TraceKind::Markers, None).unwrap();
+        assert_eq!(r.points.len(), 4, "{r:?}");
+        assert_eq!(r.ignored, 1, "the swatch; the speck is below any marker");
+        for (pt, cx) in r.points.iter().zip([200.0, 300.0, 400.0, 500.0]) {
+            near(pt.px, cx, 0.3, "x");
+            near(pt.py, 300.0, 0.3, "y");
+        }
+    }
+
+    #[test]
+    fn markers_need_no_calibration() {
+        let mut img = blank();
+        disc(&mut img, 300.0, 300.0, 4.5, RED);
+        let mut p = project(AxisScale::Linear, &[]);
+        p.calibration = Calibration::new();
+        let r = trace(&img, &p, RED, TraceKind::Markers, None).unwrap();
+        assert_eq!(r.points.len(), 1);
+    }
+
+    #[test]
+    fn the_crop_region_limits_the_search() {
+        let img = wave_image();
+        let mut p = project(AxisScale::Linear, &[1.0, 3.0, 7.0]);
+        // The left half of the plot: px 100 to 400 is x 0 to 5.
+        p.crop = Some(CropRegion::new(100.0, 50.0, 300.0, 500.0).unwrap());
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.points.len(), 2, "{r:?}");
+        assert_eq!(r.skipped, vec![7.0]);
+        // A crop of the interior alone, with no axes in sight, is searched whole.
+        p.crop = Some(CropRegion::new(140.0, 150.0, 520.0, 300.0).unwrap());
+        p.metadata.snap_x = vec![5.0];
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        near(r.points[0].py, wave_y(400.0), 1.0, "py");
+        assert!(r.searched.x >= 140.0 && r.searched.x + r.searched.width <= 660.0);
+    }
+
+    #[test]
+    fn a_tight_tolerance_still_finds_the_core_of_an_antialiased_line() {
+        let img = wave_image();
+        let p = project(AxisScale::Linear, &[5.0]);
+        let r = auto_trace(&img, &p, RED, TraceKind::Line, None, Some(8.0)).unwrap();
+        near(r.points[0].py, wave_y(400.0), 1.0, "py");
+        // Blue is nowhere near, even at a generous tolerance.
+        let e = auto_trace(&img, &p, BLUE, TraceKind::Line, None, Some(120.0)).unwrap_err();
+        assert!(matches!(e, TraceError::NothingMatched { .. }));
+    }
+
+    #[test]
+    fn rotation_correction_with_straight_axes_gives_the_same_points() {
+        let img = wave_image();
+        let snap = [2.0, 5.5, 8.0];
+        let plain = project(AxisScale::Linear, &snap);
+        let mut rotated = plain.clone();
+        rotated.calibration.rotation_correction = true;
+        let a = trace(&img, &plain, RED, TraceKind::Line, None).unwrap();
+        let b = trace(&img, &rotated, RED, TraceKind::Line, None).unwrap();
+        for (p, q) in a.points.iter().zip(&b.points) {
+            near(p.px, q.px, 1e-6, "px");
+            near(p.py, q.py, 1e-6, "py");
+        }
+    }
+
+    #[test]
+    fn refusals_are_readable() {
+        let img = wave_image();
+        let mut p = project(AxisScale::Linear, &[]);
+        let say = |e: TraceError| e.to_string();
+
+        p.calibration = Calibration::new();
+        let e = trace(&img, &p, RED, TraceKind::Line, None).unwrap_err();
+        assert!(matches!(
+            e,
+            TraceError::Calibration(CalibrationError::Incomplete)
+        ));
+        assert!(say(e).contains("calibration must be complete"));
+
+        let p = project(AxisScale::Linear, &[]);
+        for bad in [f64::NAN, -1.0, f64::INFINITY] {
+            let e = auto_trace(&img, &p, RED, TraceKind::Line, None, Some(bad)).unwrap_err();
+            assert!(matches!(e, TraceError::BadTolerance(_)), "{e}");
+            assert!(say(e).contains("tolerance"));
+        }
+        for bad in [0, 1, MAX_POINTS + 1] {
+            let e = trace(&img, &p, RED, TraceKind::Line, Some(bad)).unwrap_err();
+            assert_eq!(e, TraceError::BadPointCount(bad));
+        }
+        // With snap-x values n is not used, so a bad n is no reason to refuse.
+        let snapped = project(AxisScale::Linear, &[5.0]);
+        assert!(trace(&img, &snapped, RED, TraceKind::Line, Some(0)).is_ok());
+
+        let e = trace(&img, &p, [0, 200, 0], TraceKind::Line, None).unwrap_err();
+        let text = say(e);
+        assert!(
+            text.contains("#00c800") && text.contains("tolerance 60"),
+            "{text}"
+        );
+
+        let mut p = project(AxisScale::Linear, &[]);
+        p.crop = Some(CropRegion::new(2000.0, 2000.0, 10.0, 10.0).unwrap());
+        assert_eq!(
+            trace(&img, &p, RED, TraceKind::Line, None),
+            Err(TraceError::NoRoom)
+        );
+    }
+
+    #[test]
+    fn a_snap_x_value_off_a_log_axis_is_skipped() {
+        let img = wave_image();
+        let p = project(AxisScale::Log10, &[-5.0, 0.0, 10.0]);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        assert_eq!(r.skipped, vec![-5.0, 0.0]);
+        assert_eq!(r.points.len(), 1);
+    }
+
+    #[test]
+    fn a_transparent_background_counts_as_white() {
+        let mut img = wave_image();
+        for pixel in img.pixels_mut() {
+            if pixel.0 == [255, 255, 255, 255] {
+                *pixel = Rgba([0, 0, 0, 0]);
+            }
+        }
+        let p = project(AxisScale::Linear, &[5.0]);
+        let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
+        near(r.points[0].py, wave_y(400.0), 1.0, "py");
+    }
+}

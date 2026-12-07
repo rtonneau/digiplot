@@ -9,7 +9,9 @@
 //! [`Operation`] is the vocabulary an agent changes a Project with, applied to a [`History`] by
 //! [`apply`] (one undo step each); [`ProjectState`] summarises a Project for it, and
 //! [`ProjectFile`] guards `project.json` against a second writer. [`detect_axes`] finds the plot's
-//! axis lines and tick pixels (candidates for the Calibration, which it never sets).
+//! axis lines and tick pixels (candidates for the Calibration, which it never sets), and
+//! [`auto_trace`] finds a curve or marker symbols of a colour (the `auto_trace` Operation, which
+//! needs the source image: [`apply_with_image`]).
 //!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
@@ -24,6 +26,7 @@ pub mod metadata;
 pub mod ops;
 pub mod overlay;
 pub mod project;
+pub mod trace;
 
 pub use agent_view::{AgentViewError, AgentViewInfo, DEFAULT_MAX_SIZE, render_agent_view};
 pub use axes::{AxisLine, DARK_LUMINANCE, DetectedAxes, detect_axes, nearest_tick};
@@ -44,10 +47,13 @@ pub use metadata::{
 };
 pub use ops::{
     CalibrationState, ColourSpec, DatasetRef, DatasetState, MetaValue, OpError, OpOutcome,
-    Operation, PointState, ProjectState, apply,
+    Operation, PointState, ProjectState, apply, apply_with_image,
 };
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
 pub use project::{CropRegion, Dataset, Point, Project, ProjectError};
+pub use trace::{
+    DEFAULT_POINTS, DEFAULT_TOLERANCE, MAX_POINTS, TraceError, TraceKind, TraceResult, auto_trace,
+};
 
 /// The crate version, as built.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
