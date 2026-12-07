@@ -456,7 +456,8 @@ pub fn is_click(start: (f64, f64), end: (f64, f64)) -> bool {
     distance(start, end) <= CLICK_SLOP
 }
 
-/// The Point under the screen position `at`, within [`HIT_RADIUS`]: the nearest Point of the
+/// The Point under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the marker
+/// size factor): the nearest Point of the
 /// active Dataset if one is in reach, else the nearest of the others. Of Points equally near, the
 /// later one (drawn on top).
 pub fn hit_point(
@@ -464,13 +465,14 @@ pub fn hit_point(
     view: &View,
     at: (f64, f64),
     active: Option<usize>,
+    scale: f64,
 ) -> Option<(usize, usize)> {
     let nearest = |datasets: &mut dyn Iterator<Item = usize>| {
         let mut best: Option<((usize, usize), f64)> = None;
         for d in datasets {
             for (i, p) in project.datasets[d].points.iter().enumerate() {
                 let dist = distance(view.image_to_screen(p.px, p.py), at);
-                if dist <= HIT_RADIUS && best.is_none_or(|(_, b)| dist <= b) {
+                if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
                     best = Some(((d, i), dist));
                 }
             }
@@ -484,14 +486,19 @@ pub fn hit_point(
         .or_else(|| nearest(&mut (0..n).filter(|d| Some(*d) != active)))
 }
 
-/// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] (the nearest; of
-/// crosses equally near, the later slot).
-pub fn hit_cross(cal: &Calibration, view: &View, at: (f64, f64)) -> Option<CalibrationSlot> {
+/// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the
+/// nearest; of crosses equally near, the later slot).
+pub fn hit_cross(
+    cal: &Calibration,
+    view: &View,
+    at: (f64, f64),
+    scale: f64,
+) -> Option<CalibrationSlot> {
     let mut best: Option<(CalibrationSlot, f64)> = None;
     for slot in SLOTS {
         if let Some(p) = cal.point(slot) {
             let dist = distance(view.image_to_screen(p.px, p.py), at);
-            if dist <= HIT_RADIUS && best.is_none_or(|(_, b)| dist <= b) {
+            if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
                 best = Some((slot, dist));
             }
         }
@@ -587,6 +594,8 @@ pub struct Scene<'a> {
     /// Calibrate mode is placing a slot that is not set yet: every click places it, even on a
     /// cross (X1 and Y1 often share the origin), so crosses are not hit-tested.
     pub placing: bool,
+    /// Marker size factor (Settings): the hit radius grows with the drawn markers.
+    pub marker_scale: f64,
 }
 
 impl Drag {
@@ -614,44 +623,48 @@ impl Drag {
                 },
                 Action::None,
             ),
-            Mode::Pick => match hit_point(scene.project, view, at, scene.active) {
-                Some((dataset, point)) => {
-                    let p = scene.project.datasets[dataset].points[point];
-                    (
-                        Drag::MovePoint {
-                            dataset,
-                            point,
-                            start: at,
-                            grab: grab_from(p.px, p.py),
-                            current: (p.px, p.py),
-                            moved: false,
-                        },
-                        Action::SelectPoint { dataset, point },
-                    )
+            Mode::Pick => {
+                match hit_point(scene.project, view, at, scene.active, scene.marker_scale) {
+                    Some((dataset, point)) => {
+                        let p = scene.project.datasets[dataset].points[point];
+                        (
+                            Drag::MovePoint {
+                                dataset,
+                                point,
+                                start: at,
+                                grab: grab_from(p.px, p.py),
+                                current: (p.px, p.py),
+                                moved: false,
+                            },
+                            Action::SelectPoint { dataset, point },
+                        )
+                    }
+                    None => (Drag::Click { start: at }, Action::None),
                 }
-                None => (Drag::Click { start: at }, Action::None),
-            },
+            }
             Mode::Calibrate if scene.placing => (Drag::Click { start: at }, Action::None),
-            Mode::Calibrate => match hit_cross(&scene.project.calibration, view, at) {
-                Some(slot) => {
-                    let p = scene
-                        .project
-                        .calibration
-                        .point(slot)
-                        .expect("a hit cross is set");
-                    (
-                        Drag::MoveCross {
-                            slot,
-                            start: at,
-                            grab: grab_from(p.px, p.py),
-                            current: (p.px, p.py),
-                            moved: false,
-                        },
-                        Action::SelectSlot(slot),
-                    )
+            Mode::Calibrate => {
+                match hit_cross(&scene.project.calibration, view, at, scene.marker_scale) {
+                    Some(slot) => {
+                        let p = scene
+                            .project
+                            .calibration
+                            .point(slot)
+                            .expect("a hit cross is set");
+                        (
+                            Drag::MoveCross {
+                                slot,
+                                start: at,
+                                grab: grab_from(p.px, p.py),
+                                current: (p.px, p.py),
+                                moved: false,
+                            },
+                            Action::SelectSlot(slot),
+                        )
+                    }
+                    None => (Drag::Click { start: at }, Action::None),
                 }
-                None => (Drag::Click { start: at }, Action::None),
-            },
+            }
         }
     }
 
@@ -729,7 +742,13 @@ impl Drag {
                 match (scene.mode, button, moved) {
                     // A right click on a Point (any Dataset) deletes it.
                     (Mode::Pick, BUTTON_RIGHT, false) => {
-                        match hit_point(scene.project, view, start, scene.active) {
+                        match hit_point(
+                            scene.project,
+                            view,
+                            start,
+                            scene.active,
+                            scene.marker_scale,
+                        ) {
                             Some((dataset, point)) => Action::DeletePoint { dataset, point },
                             None => Action::None,
                         }
@@ -933,6 +952,7 @@ mod tests {
             project,
             active: Some(0),
             placing: false,
+            marker_scale: 1.0,
         }
     }
 
@@ -974,20 +994,38 @@ mod tests {
         let v = view();
         // A's first Point and B's are 4 screen px apart; both in reach.
         let at = screen(&v, 301.5, 200.0);
-        assert_eq!(hit_point(&p, &v, at, Some(0)), Some((0, 0)));
-        assert_eq!(hit_point(&p, &v, at, Some(1)), Some((1, 0)));
+        assert_eq!(hit_point(&p, &v, at, Some(0), 1.0), Some((0, 0)));
+        assert_eq!(hit_point(&p, &v, at, Some(1), 1.0), Some((1, 0)));
         // Without an active Dataset in reach, the nearest of any.
         let near_a2 = screen(&v, 203.0, 300.0);
-        assert_eq!(hit_point(&p, &v, near_a2, Some(1)), Some((0, 1)));
+        assert_eq!(hit_point(&p, &v, near_a2, Some(1), 1.0), Some((0, 1)));
         // Radius is in screen pixels: 3 image px at zoom 2 is 6 screen px (in), 5 is 10 (out).
         assert_eq!(
-            hit_point(&p, &v, screen(&v, 200.0, 303.0), None),
+            hit_point(&p, &v, screen(&v, 200.0, 303.0), None, 1.0),
             Some((0, 1))
         );
-        assert_eq!(hit_point(&p, &v, screen(&v, 200.0, 305.0), None), None);
+        assert_eq!(hit_point(&p, &v, screen(&v, 200.0, 305.0), None, 1.0), None);
         // An out-of-range active index is ignored.
-        assert_eq!(hit_point(&p, &v, near_a2, Some(9)), Some((0, 1)));
-        assert_eq!(hit_point(&Project::new("e"), &v, at, Some(0)), None);
+        assert_eq!(hit_point(&p, &v, near_a2, Some(9), 1.0), Some((0, 1)));
+        assert_eq!(hit_point(&Project::new("e"), &v, at, Some(0), 1.0), None);
+    }
+
+    #[test]
+    fn hit_radius_follows_the_marker_scale() {
+        let p = project();
+        let v = view();
+        // 5 image px at zoom 2 is 10 screen px: out at 1.0, in at 1.5 (radius 12).
+        let at = screen(&v, 200.0, 305.0);
+        assert_eq!(hit_point(&p, &v, at, None, 1.0), None);
+        assert_eq!(hit_point(&p, &v, at, None, 1.5), Some((0, 1)));
+        assert_eq!(
+            hit_cross(&p.calibration, &v, screen(&v, 100.0, 404.0), 0.7),
+            None
+        );
+        assert_eq!(
+            hit_cross(&p.calibration, &v, screen(&v, 100.0, 404.0), 1.0),
+            Some(Y1)
+        );
     }
 
     #[test]
@@ -997,7 +1035,7 @@ mod tests {
         p.add_point(d, 50.0, 50.0).unwrap();
         p.add_point(d, 50.0, 50.0).unwrap();
         let v = View::new(100.0, 100.0);
-        assert_eq!(hit_point(&p, &v, (50.0, 50.0), Some(0)), Some((0, 1)));
+        assert_eq!(hit_point(&p, &v, (50.0, 50.0), Some(0), 1.0), Some((0, 1)));
     }
 
     #[test]
@@ -1006,18 +1044,18 @@ mod tests {
         let v = view();
         // X1 and Y1 coincide at (100, 400): the later slot wins.
         assert_eq!(
-            hit_cross(&p.calibration, &v, screen(&v, 100.0, 400.0)),
+            hit_cross(&p.calibration, &v, screen(&v, 100.0, 400.0), 1.0),
             Some(Y1)
         );
         assert_eq!(
-            hit_cross(&p.calibration, &v, screen(&v, 497.0, 401.0)),
+            hit_cross(&p.calibration, &v, screen(&v, 497.0, 401.0), 1.0),
             Some(X2)
         );
         assert_eq!(
-            hit_cross(&p.calibration, &v, screen(&v, 300.0, 300.0)),
+            hit_cross(&p.calibration, &v, screen(&v, 300.0, 300.0), 1.0),
             None
         );
-        assert_eq!(hit_cross(&Calibration::new(), &v, (0.0, 0.0)), None);
+        assert_eq!(hit_cross(&Calibration::new(), &v, (0.0, 0.0), 1.0), None);
     }
 
     #[test]

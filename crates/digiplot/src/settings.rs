@@ -21,6 +21,35 @@ pub enum MarkerSize {
     L,
 }
 
+impl MarkerSize {
+    /// Factor applied to the markers: M is the drawn size as it always was.
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::S => 0.7,
+            Self::M => 1.0,
+            Self::L => 1.5,
+        }
+    }
+
+    /// Position in the S/M/L choice shown in the Settings dialog.
+    pub fn index(self) -> i32 {
+        match self {
+            Self::S => 0,
+            Self::M => 1,
+            Self::L => 2,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::S),
+            1 => Some(Self::M),
+            2 => Some(Self::L),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -110,6 +139,18 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn marker_size_maps_to_the_scale_factor() {
+        assert_eq!(MarkerSize::S.scale(), 0.7);
+        assert_eq!(MarkerSize::M.scale(), 1.0);
+        assert_eq!(MarkerSize::L.scale(), 1.5);
+        for size in [MarkerSize::S, MarkerSize::M, MarkerSize::L] {
+            assert_eq!(MarkerSize::from_index(size.index()), Some(size));
+        }
+        assert_eq!(MarkerSize::from_index(3), None);
+        assert_eq!(MarkerSize::from_index(-1), None);
     }
 
     #[test]

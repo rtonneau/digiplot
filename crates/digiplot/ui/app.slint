@@ -65,24 +65,26 @@ export struct PointItem {
 // ringed. Place it with x and y; its children are centred.
 component PointMark inherits Rectangle {
     in property <PointMarker> m;
-    width: 24px;
-    height: 24px;
+    // Marker size factor (Settings); 1 is the base size.
+    in property <float> k: 1;
+    width: 24px * root.k;
+    height: 24px * root.k;
     if root.m.selected: Rectangle {
-        width: 22px;
-        height: 22px;
-        border-radius: 11px;
+        width: 22px * root.k;
+        height: 22px * root.k;
+        border-radius: 11px * root.k;
         border-width: 1px;
         border-color: black;
     }
     if root.m.selected: Rectangle {
-        width: 20px;
-        height: 20px;
-        border-radius: 10px;
-        border-width: 3px;
+        width: 20px * root.k;
+        height: 20px * root.k;
+        border-radius: 10px * root.k;
+        border-width: 3px * root.k;
         border-color: #ffd400;
     }
     Rectangle {
-        width: root.m.active ? 9px : 7px;
+        width: (root.m.active ? 9px : 7px) * root.k;
         height: self.width;
         border-radius: self.width / 2;
         background: root.m.color;
@@ -95,42 +97,44 @@ component PointMark inherits Rectangle {
 // waiting for its value is orange. Place it with x and y.
 component CrossMark inherits Rectangle {
     in property <CalCross> c;
+    // Marker size factor (Settings); 1 is the base size.
+    in property <float> k: 1;
     property <color> ink: root.c.pending ? #ff8c00 : #d0006f;
-    width: 28px;
-    height: 28px;
+    width: 28px * root.k;
+    height: 28px * root.k;
     Rectangle {
-        width: 4px;
-        height: 28px;
+        width: 4px * root.k;
+        height: 28px * root.k;
         background: #ffffffb0;
     }
     Rectangle {
-        width: 28px;
-        height: 4px;
+        width: 28px * root.k;
+        height: 4px * root.k;
         background: #ffffffb0;
     }
     Rectangle {
-        width: 2px;
-        height: 26px;
+        width: 2px * root.k;
+        height: 26px * root.k;
         background: root.ink;
     }
     Rectangle {
-        width: 26px;
-        height: 2px;
+        width: 26px * root.k;
+        height: 2px * root.k;
         background: root.ink;
     }
     Rectangle {
-        x: 16px;
-        y: root.c.x-axis ? 16px : -self.height - 2px;
-        width: tag.preferred-width + 8px;
-        height: tag.preferred-height + 2px;
-        border-radius: 3px;
+        x: 16px * root.k;
+        y: root.c.x-axis ? 16px * root.k : -self.height - 2px * root.k;
+        width: tag.preferred-width + 8px * root.k;
+        height: tag.preferred-height + 2px * root.k;
+        border-radius: 3px * root.k;
         background: #ffffffd8;
         border-width: 1px;
         border-color: root.ink;
         tag := Text {
             text: root.c.tag;
             color: root.ink;
-            font-size: 12px;
+            font-size: 12px * root.k;
             font-weight: 700;
         }
     }
@@ -158,6 +162,8 @@ component ImageCanvas inherits Rectangle {
     in property <bool> panning;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // Marker size factor (Settings): scales the Points and Calibration crosses.
+    in property <float> marker-scale: 1;
     // The Loupe: a square of loupe-size at (loupe-x, loupe-y) on the canvas, showing the image at
     // loupe-zoom screen pixels per image pixel, centred on image pixel (loupe-ix, loupe-iy).
     in property <bool> loupe-visible;
@@ -284,15 +290,17 @@ component ImageCanvas inherits Rectangle {
     // Points, each in its Dataset's colour; the selected one ringed.
     for m in root.markers: PointMark {
         m: m;
-        x: root.sx(m.x) - 12px;
-        y: root.sy(m.y) - 12px;
+        k: root.marker-scale;
+        x: root.sx(m.x) - self.width / 2;
+        y: root.sy(m.y) - self.height / 2;
     }
 
     // Calibration crosses with their tags.
     for c in root.crosses: CrossMark {
         c: c;
-        x: root.sx(c.x) - 14px;
-        y: root.sy(c.y) - 14px;
+        k: root.marker-scale;
+        x: root.sx(c.x) - self.width / 2;
+        y: root.sy(c.y) - self.height / 2;
     }
 
     // The Crop region being dragged.
@@ -418,13 +426,15 @@ component ImageCanvas inherits Rectangle {
         }
         for m in root.markers: PointMark {
             m: m;
-            x: root.lx(m.x) - 12px;
-            y: root.ly(m.y) - 12px;
+            k: root.marker-scale;
+            x: root.lx(m.x) - self.width / 2;
+            y: root.ly(m.y) - self.height / 2;
         }
         for c in root.crosses: CrossMark {
             c: c;
-            x: root.lx(c.x) - 14px;
-            y: root.ly(c.y) - 14px;
+            k: root.marker-scale;
+            x: root.lx(c.x) - self.width / 2;
+            y: root.ly(c.y) - self.height / 2;
         }
         // Centre crosshair, dark on a light halo so it reads on any image.
         Rectangle {
@@ -545,6 +555,13 @@ export component AppWindow inherits Window {
     in property <bool> can-redo;
     // Recent Projects, newest first, one display line each.
     in property <[string]> recent-titles;
+    // Settings dialog values (saved defaults; the Loupe ones differ from loupe-factor and
+    // loupe-always, which are the current values).
+    in property <int> settings-loupe-factor;
+    in-out property <bool> settings-loupe-always;
+    in property <string> default-folder;
+    in property <int> marker-size: 1;
+    in property <float> marker-scale: 1;
 
     // View state (see ImageCanvas).
     in property <image> source;
@@ -629,7 +646,11 @@ export component AppWindow inherits Window {
     callback open-recent(index: int);
     callback clear-recent();
     callback save-project();
-    callback open-settings();
+    callback set-default-loupe-factor(factor: int);
+    callback set-default-loupe-always(on: bool);
+    callback settings-choose-folder();
+    callback settings-clear-folder();
+    callback settings-marker-size(index: int);
     callback quit();
     callback undo();
     callback redo();
@@ -711,7 +732,7 @@ export component AppWindow inherits Window {
             MenuSeparator { }
             MenuItem {
                 title: "Settings…";
-                activated => { root.open-settings(); canvas.take-focus(); }
+                activated => { settings-dialog.show(); }
             }
             MenuSeparator { }
             MenuItem {
@@ -812,6 +833,7 @@ export component AppWindow inherits Window {
                 panning: root.panning;
                 markers: root.markers;
                 crosses: root.crosses;
+                marker-scale: root.marker-scale;
                 loupe-visible: root.loupe-visible;
                 loupe-size: root.loupe-size;
                 loupe-x: root.loupe-x;
@@ -1294,6 +1316,86 @@ export component AppWindow inherits Window {
                 Button {
                     text: "Close";
                     clicked => { about.close(); }
+                }
+            }
+        }
+    }
+
+    settings-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 460px) / 2;
+        y: 60px;
+        width: 460px;
+        Rectangle {
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Settings";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Default Loupe magnification";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for f in [0, 2, 4, 8]: Button {
+                        text: f == 0 ? "off" : f + "×";
+                        primary: root.settings-loupe-factor == f;
+                        clicked => { root.set-default-loupe-factor(f); }
+                    }
+                }
+                CheckBox {
+                    text: "Always show by default";
+                    checked <=> root.settings-loupe-always;
+                    toggled => { root.set-default-loupe-always(self.checked); }
+                }
+                Text {
+                    text: "Default Project folder";
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.default-folder == "" ? "(none: ask each time)" : root.default-folder;
+                    wrap: word-wrap;
+                    color: Palette.foreground.transparentize(root.default-folder == "" ? 40% : 0%);
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    Button {
+                        text: "Choose…";
+                        clicked => { root.settings-choose-folder(); }
+                    }
+                    Button {
+                        text: "Clear";
+                        enabled: root.default-folder != "";
+                        clicked => { root.settings-clear-folder(); }
+                    }
+                }
+                Text {
+                    text: "Marker size";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in ["S", "M", "L"]: Button {
+                        text: label;
+                        primary: root.marker-size == index;
+                        clicked => { root.settings-marker-size(index); }
+                    }
+                }
+                Button {
+                    text: "Clear recent list";
+                    enabled: root.recent-titles.length > 0;
+                    clicked => { root.clear-recent(); }
+                }
+                Button {
+                    text: "Close";
+                    clicked => { settings-dialog.close(); canvas.take-focus(); }
                 }
             }
         }

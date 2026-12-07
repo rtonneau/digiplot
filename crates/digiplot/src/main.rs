@@ -31,7 +31,7 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
-use settings::Settings;
+use settings::{MarkerSize, Settings};
 use state::{Action, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name};
 use view::{
     DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, View, loupe_visible, wheel_factor,
@@ -197,6 +197,30 @@ impl App {
     /// Empty the Recent Projects list.
     fn clear_recent(&mut self) {
         self.settings.recent.clear();
+        self.save_settings();
+    }
+
+    /// Settings dialog: the Loupe magnification default. Saved, and applied now.
+    fn set_default_loupe_factor(&mut self, factor: u8) {
+        self.settings.loupe_factor = factor;
+        self.loupe_factor = factor;
+        self.save_settings();
+    }
+
+    /// Settings dialog: the Loupe "Always show" default. Saved, and applied now.
+    fn set_default_loupe_always(&mut self, on: bool) {
+        self.settings.loupe_always = on;
+        self.loupe_always = on;
+        self.save_settings();
+    }
+
+    fn set_default_folder(&mut self, folder: Option<PathBuf>) {
+        self.settings.default_folder = folder;
+        self.save_settings();
+    }
+
+    fn set_marker_size(&mut self, size: MarkerSize) {
+        self.settings.marker_size = size;
         self.save_settings();
     }
 
@@ -436,6 +460,7 @@ impl App {
             project: s.project(),
             active: self.selection.active,
             placing: self.placing(s.project()),
+            marker_scale: self.settings.marker_size.scale(),
         };
         let (drag, action) = Drag::press(&scene, pan, button, at);
         self.drag = drag;
@@ -466,6 +491,7 @@ impl App {
             project: s.project(),
             active: self.selection.active,
             placing: self.placing(s.project()),
+            marker_scale: self.settings.marker_size.scale(),
         };
         let (drag, action) = self.drag.release(&scene, button, at);
         self.drag = drag;
@@ -1176,6 +1202,18 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_eyedropper_armed(app.eyedropper);
     ui.set_loupe_factor(i32::from(app.loupe_factor));
     ui.set_loupe_always(app.loupe_always);
+    ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
+    ui.set_settings_loupe_always(app.settings.loupe_always);
+    ui.set_default_folder(
+        app.settings
+            .default_folder
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_marker_size(app.settings.marker_size.index());
+    ui.set_marker_scale(app.settings.marker_size.scale() as f32);
     ui.set_panning(app.drag.is_panning());
     if app.shown_recent.as_ref() != Some(&app.settings.recent) {
         let titles: Vec<SharedString> = app
@@ -1440,12 +1478,27 @@ impl Ctx {
         else {
             return;
         };
-        let mut folder_dialog = self.file_dialog("Choose where to create the Project folder");
-        if let Some(dir) = image.parent() {
-            folder_dialog = folder_dialog.set_directory(dir);
-        }
-        let Some(parent) = folder_dialog.pick_folder() else {
-            return;
+        let default_folder = self.app.borrow().settings.default_folder.clone();
+        let parent = match default_folder {
+            Some(dir) if dir.is_dir() => dir,
+            missing => {
+                if let Some(dir) = missing {
+                    let message = format!(
+                        "The default Project folder {} no longer exists; choose where to create the Project.",
+                        dir.display()
+                    );
+                    self.update(move |_, app| app.info(message));
+                }
+                let mut folder_dialog =
+                    self.file_dialog("Choose where to create the Project folder");
+                if let Some(dir) = image.parent() {
+                    folder_dialog = folder_dialog.set_directory(dir);
+                }
+                let Some(parent) = folder_dialog.pick_folder() else {
+                    return;
+                };
+                parent
+            }
         };
         match Project::create(&image, &parent) {
             Ok((project, folder)) => self.load(project, folder, "Created"),
@@ -1456,6 +1509,18 @@ impl Ctx {
                     parent.display()
                 ))
             }),
+        }
+    }
+
+    /// Settings ▸ default Project folder ▸ Choose…
+    fn choose_default_folder(&self) {
+        let current = self.app.borrow().settings.default_folder.clone();
+        let mut dialog = self.file_dialog("Choose the default Project folder");
+        if let Some(dir) = current.filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            self.update(move |_, app| app.set_default_folder(Some(folder)));
         }
     }
 
@@ -1573,7 +1638,28 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_clear_recent(move || c.update(|_, app| app.clear_recent()));
     let c = ctx.clone();
-    ui.on_open_settings(move || c.update(|_, app| app.info("Settings come in the next update.")));
+    ui.on_set_default_loupe_factor(move |factor| {
+        if let Some(factor) = u8::try_from(factor)
+            .ok()
+            .filter(|f| LOUPE_FACTORS.contains(f))
+        {
+            c.update(move |_, app| app.set_default_loupe_factor(factor));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_set_default_loupe_always(move |on| {
+        c.update(move |_, app| app.set_default_loupe_always(on))
+    });
+    let c = ctx.clone();
+    ui.on_settings_choose_folder(move || c.choose_default_folder());
+    let c = ctx.clone();
+    ui.on_settings_clear_folder(move || c.update(|_, app| app.set_default_folder(None)));
+    let c = ctx.clone();
+    ui.on_settings_marker_size(move |index| {
+        if let Some(size) = MarkerSize::from_index(index) {
+            c.update(move |_, app| app.set_marker_size(size));
+        }
+    });
     let c = ctx.clone();
     ui.on_quit(move || c.quit());
     let c = ctx.clone();
