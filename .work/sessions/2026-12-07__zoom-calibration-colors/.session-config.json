@@ -175,8 +175,32 @@
         "ticket": "05-loupe",
         "commit": "0c67d10"
       }
+    },
+    {
+      "at": "2026-12-07T15:20:33.868Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-arrow-nudge.md",
+        "03-implement/06-arrow-nudge/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-arrow-nudge"
+      }
+    },
+    {
+      "at": "2026-12-07T15:23:52.917Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/06-arrow-nudge/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-arrow-nudge",
+        "commit": "94d23e1"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "ship_mode": "delegate"
 }
