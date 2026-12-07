@@ -28,7 +28,7 @@ A rectangle on the source image that limits the view and the Overlay; every pixe
 _Avoid_: cropped image
 
 **Calibration**:
-The mapping from image pixels to data values: two Calibration points on X and two on Y, each axis linear or log10, no rotation or skew.
+The mapping from image pixels to data values: two Calibration points on X and two on Y, each axis linear or log10; without Rotation correction, x reads only the pixel x of X1/X2 and y only the pixel y of Y1/Y2.
 _Avoid_: axes (except in the WPD format's `axesColl`), scale
 
 **Calibration point**:
@@ -38,6 +38,22 @@ _Avoid_: anchor, reference point
 **Dataset**:
 The picked Points of one curve, under one name that becomes the record text in LiterArthur (species, reaction or particle).
 _Avoid_: series, curve (for the stored object)
+
+**Rotation correction**:
+A per-Project Calibration setting (off by default) that uses both pixel coordinates of all four Calibration points, so a rotated or skewed scan still maps right.
+_Avoid_: deskew, rotation mode
+
+**Dataset colour**:
+The RGB colour of a Dataset, stored in the Project and used on the canvas, the Overlay and the Export's `colorRGB`.
+_Avoid_: series colour, marker colour
+
+**Image colour**:
+A distinct, non-grey colour found in the Crop region (or the whole image), offered as a Dataset colour suggestion.
+_Avoid_: palette (that is digiplot's own fixed colours)
+
+**Loupe**:
+A floating magnifier that follows the cursor over the canvas and shows the image, Points and Calibration points around it at 2×, 4× or 8× the view.
+_Avoid_: zoom view, magnifier window
 
 **Point**:
 A pixel position picked on a curve; its (x, y) value is always computed from the Calibration, never stored.
