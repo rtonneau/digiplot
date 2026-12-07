@@ -185,6 +185,30 @@
         "ticket": "05-mcp-headless",
         "commit": "4213a73"
       }
+    },
+    {
+      "at": "2026-12-07T19:59:18.710Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-live-control-port.md",
+        "03-implement/06-live-control-port/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-live-control-port"
+      }
+    },
+    {
+      "at": "2026-12-07T20:38:34.306Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-live-control-port/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-live-control-port",
+        "commit": "5250e36"
+      }
     }
   ],
   "current_phase": "ship",
