@@ -113,6 +113,30 @@
         "ticket": "02-core-agent-view",
         "commit": "1e683e5"
       }
+    },
+    {
+      "at": "2026-12-07T19:28:09.978Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-core-axis-detection.md",
+        "03-implement/03-core-axis-detection/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-axis-detection"
+      }
+    },
+    {
+      "at": "2026-12-07T19:33:57.853Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-core-axis-detection/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-axis-detection",
+        "commit": "721088a"
+      }
     }
   ],
   "current_phase": "ship",
