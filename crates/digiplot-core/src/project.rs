@@ -1,6 +1,6 @@
 //! The Project model: Crop region, Calibration, Datasets of Points, Metadata.
 //!
-//! No I/O here. Points are stored as pixels in the full image's space (y down); their data values
+//! Disk I/O lives in `io`. Points are stored as pixels in the full image's space (y down); their data values
 //! are computed from the Calibration, and only when it is complete.
 
 use std::fmt;
@@ -106,6 +106,15 @@ impl From<CalibrationError> for ProjectError {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
+    /// Fixed name of the image copy inside the Project folder (`image.png` or `image.jpg`);
+    /// empty for a Project not yet created on disk.
+    #[serde(default)]
+    pub image_file: String,
+    /// Pixel size of the image.
+    #[serde(default)]
+    pub image_width: u32,
+    #[serde(default)]
+    pub image_height: u32,
     #[serde(default)]
     pub crop: Option<CropRegion>,
     #[serde(default)]
