@@ -174,8 +174,32 @@
         "ticket": "05-ui-shell",
         "commit": "35de148"
       }
+    },
+    {
+      "at": "2026-12-07T13:08:28.445Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-ui-digitise.md",
+        "03-implement/06-ui-digitise/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-ui-digitise"
+      }
+    },
+    {
+      "at": "2026-12-07T13:44:12.047Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/06-ui-digitise/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-ui-digitise",
+        "commit": "d23f1d5"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "ship_mode": "delegate"
 }
