@@ -233,9 +233,33 @@
         "ticket": "07-gui-trace-and-tick-snap",
         "commit": "2f8d882"
       }
+    },
+    {
+      "at": "2026-12-07T20:46:34.513Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-docs.md",
+        "03-implement/08-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-docs"
+      }
+    },
+    {
+      "at": "2026-12-07T20:47:33.922Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/08-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-docs",
+        "commit": "658c252"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/mcp-ai-digitisation",
     "base_branch": "main",
