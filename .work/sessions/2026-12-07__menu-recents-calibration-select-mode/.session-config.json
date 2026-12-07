@@ -126,6 +126,30 @@
         "ticket": "03-settings-dialog",
         "commit": "c97a7c8"
       }
+    },
+    {
+      "at": "2026-12-07T15:51:48.906Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-calibration-run.md",
+        "03-implement/04-calibration-run/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-calibration-run"
+      }
+    },
+    {
+      "at": "2026-12-07T16:09:58.550Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-calibration-run/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-calibration-run",
+        "commit": "a00839b"
+      }
     }
   ],
   "current_phase": "ship",
