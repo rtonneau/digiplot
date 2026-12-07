@@ -149,8 +149,18 @@ impl Project {
 
     /// Add an empty Dataset; returns its index. The name is trimmed, non-blank and unique.
     pub fn add_dataset(&mut self, name: &str) -> Result<usize, ProjectError> {
+        self.add_dataset_with_image_colours(name, &[])
+    }
+
+    /// Like [`Project::add_dataset`], but the starting colour is the first of `image_colours`
+    /// no other Dataset uses (see [`crate::colours::starting_colour`]).
+    pub fn add_dataset_with_image_colours(
+        &mut self,
+        name: &str,
+        image_colours: &[[u8; 3]],
+    ) -> Result<usize, ProjectError> {
         let name = self.check_name(name, None)?;
-        let colour = self.next_colour();
+        let colour = crate::colours::starting_colour(self, image_colours);
         self.datasets.push(Dataset {
             name,
             points: Vec::new(),
@@ -161,7 +171,7 @@ impl Project {
 
     /// The first palette colour no Dataset uses; the palette cycled by Dataset count when all
     /// are in use.
-    fn next_colour(&self) -> [u8; 3] {
+    pub(crate) fn next_colour(&self) -> [u8; 3] {
         PALETTE
             .iter()
             .find(|c| !self.datasets.iter().any(|d| d.colour == Some(**c)))

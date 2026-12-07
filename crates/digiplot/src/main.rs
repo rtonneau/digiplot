@@ -44,6 +44,12 @@ struct Session {
     /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
     /// through transient sizes while the window opens, so one fit at load time is not enough.
     auto_fit: bool,
+    /// The full source image, kept to compute the Image colours.
+    image: digiplot_core::RgbaImage,
+    /// Image colours of the Crop region in `colours_for` (see [`App::refresh_colours`]).
+    image_colours: Vec<[u8; 3]>,
+    /// The Crop region `image_colours` was computed for; `None` until first computed.
+    colours_for: Option<Option<CropRegion>>,
 }
 
 impl Session {
@@ -149,9 +155,30 @@ impl App {
         self.session.as_ref().map(Session::project)
     }
 
+    /// Recompute the cached Image colours if the Crop region changed since they were computed
+    /// (or they never were). Every Crop change and every load goes through [`App::frame`].
+    fn refresh_colours(&mut self) {
+        if let Some(s) = &mut self.session {
+            let crop = s.project().crop;
+            if s.colours_for != Some(crop) {
+                s.image_colours = digiplot_core::image_colours(&s.image, crop);
+                s.colours_for = Some(crop);
+            }
+        }
+    }
+
+    /// The cached Image colours (empty without a Project).
+    fn image_colours(&self) -> Vec<[u8; 3]> {
+        self.session
+            .as_ref()
+            .map(|s| s.image_colours.clone())
+            .unwrap_or_default()
+    }
+
     /// Show the Crop region (or the whole image) and fit it. Crop mode shows the whole image,
     /// with the current Crop region outlined, so a new one can be dragged anywhere.
     fn frame(&mut self, ui: &AppWindow) {
+        self.refresh_colours();
         let mode = self.mode;
         if let Some(s) = &mut self.session {
             let crop = match mode {
@@ -342,10 +369,11 @@ impl App {
     /// [`state::FIRST_DATASET`] is created with it, in one undo step.
     fn add_point(&mut self, at: (f64, f64)) {
         let created = self.selection.active.is_none();
+        let colours = self.image_colours();
         let added = match self.selection.active {
             Some(d) => self.edit(|p| p.add_point(d, at.0, at.1)).map(|i| (d, i)),
             None => self.edit(|p| {
-                let d = p.add_dataset(state::FIRST_DATASET)?;
+                let d = p.add_dataset_with_image_colours(state::FIRST_DATASET, &colours)?;
                 let i = p.add_point(d, at.0, at.1)?;
                 Ok::<_, ProjectError>((d, i))
             }),
@@ -541,7 +569,8 @@ impl App {
     }
 
     fn add_dataset(&mut self, name: &str) {
-        if let Some(i) = self.edit(|p| p.add_dataset(name)) {
+        let colours = self.image_colours();
+        if let Some(i) = self.edit(|p| p.add_dataset_with_image_colours(name, &colours)) {
             self.selection.select_dataset(i);
             self.clear_dataset_name = true;
             let name = self.project().map(|p| p.datasets[i].name.clone());
@@ -1172,7 +1201,6 @@ impl Ctx {
         };
         let (w, h) = decoded.dimensions();
         let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(decoded.as_raw(), w, h);
-        drop(decoded);
         self.update(move |ui, app| {
             ui.set_source(Image::from_rgba8(pixels));
             let message = format!("{verb} {}.", folder.display());
@@ -1184,6 +1212,9 @@ impl Ctx {
                 saved: project,
                 view: View::new(f64::from(w), f64::from(h)),
                 auto_fit: true,
+                image: decoded,
+                image_colours: Vec::new(),
+                colours_for: None,
             });
             app.mode = state::Mode::Navigate;
             app.drag = Drag::None;

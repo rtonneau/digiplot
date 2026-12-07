@@ -9,6 +9,7 @@
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
 pub mod calibration;
+pub mod colours;
 pub mod export;
 pub mod history;
 pub mod io;
@@ -19,11 +20,13 @@ pub mod project;
 pub use calibration::{
     AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
 };
+pub use colours::{image_colours, starting_colour};
 pub use export::{
     ExportError, digitise_args, digitise_command, export_file_name, export_name, export_order,
     export_wpd, format_value, round_significant, save_export,
 };
 pub use history::History;
+pub use image::RgbaImage;
 pub use io::{FORMAT_VERSION, IoError};
 pub use metadata::{Metadata, RecordType, Source, XCondition};
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
