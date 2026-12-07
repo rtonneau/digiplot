@@ -599,8 +599,8 @@ pub enum Drag {
         last: (f64, f64),
         moved: bool,
     },
-    /// A left press on empty canvas in Pick or Calibrate mode: a click (add a Point, place the
-    /// next point of a Calibration run) on release, or a pan once it moves.
+    /// A left press on empty canvas in Navigate, Pick or Calibrate mode: a click (deselect, add a
+    /// Point, place the next point of a Calibration run) on release, or a pan once it moves.
     Click {
         start: (f64, f64),
     },
@@ -653,6 +653,8 @@ pub enum Action {
         at: (f64, f64),
     },
     SelectSlot(CalibrationSlot),
+    /// A click on empty canvas in Navigate mode: clear the selected Point and Calibration cross.
+    Deselect,
     MoveCross {
         slot: CalibrationSlot,
         to: (f64, f64),
@@ -696,7 +698,21 @@ impl Drag {
         let image_at = view.screen_to_image(at.0, at.1);
         let grab_from = |px: f64, py: f64| (px - image_at.0, py - image_at.1);
         match scene.mode {
-            Mode::Navigate => (pan_drag, Action::None),
+            // Select only: a Point or a cross is selected and the press still pans; a press on
+            // empty canvas is a click (Deselect) unless it moves, then a pan.
+            Mode::Navigate => {
+                if let Some((dataset, point)) =
+                    hit_point(scene.project, view, at, scene.active, scene.marker_scale)
+                {
+                    (pan_drag, Action::SelectPoint { dataset, point })
+                } else if let Some(slot) =
+                    hit_cross(&scene.project.calibration, view, at, scene.marker_scale)
+                {
+                    (pan_drag, Action::SelectSlot(slot))
+                } else {
+                    (Drag::Click { start: at }, Action::None)
+                }
+            }
             Mode::Crop => (
                 Drag::Crop {
                     start: image_at,
@@ -837,6 +853,7 @@ impl Drag {
                     _ => Action::None,
                 }
             }
+            Drag::Click { .. } if scene.mode == Mode::Navigate => Action::Deselect,
             Drag::Click { start } => {
                 if !view.shows(start.0, start.1) {
                     Action::Outside
@@ -1721,18 +1738,76 @@ mod tests {
     }
 
     #[test]
+    fn navigate_selects_and_never_adds() {
+        let p = project();
+        let mut v = view();
+        let s = scene(Mode::Navigate, &v, &p);
+
+        // A press on a Point selects it and still pans; a click there changes nothing more.
+        let on = screen(&v, 300.0, 200.0);
+        let (d, action) = Drag::press(&s, false, BUTTON_LEFT, on);
+        assert_eq!(
+            action,
+            Action::SelectPoint {
+                dataset: 0,
+                point: 0
+            }
+        );
+        assert!(matches!(d, Drag::Pan { .. }));
+        assert_eq!(d.release(&s, BUTTON_LEFT, on).1, Action::None);
+        // Dragging from it pans the view and moves nothing.
+        let (mut d, _) = Drag::press(&s, false, BUTTON_LEFT, on);
+        assert!(d.moved(&mut v, (on.0 + 30.0, on.1)));
+        assert!(d.moving_point().is_none());
+        assert_eq!(
+            d.release(
+                &scene(Mode::Navigate, &v, &p),
+                BUTTON_LEFT,
+                (on.0 + 30.0, on.1)
+            )
+            .1,
+            Action::None
+        );
+
+        // A press on a Calibration cross selects its slot, and also pans.
+        let v = view();
+        let s = scene(Mode::Navigate, &v, &p);
+        let on_x2 = screen(&v, 500.0, 400.0);
+        let (d, action) = Drag::press(&s, false, BUTTON_LEFT, on_x2);
+        assert_eq!(action, Action::SelectSlot(X2));
+        assert!(matches!(d, Drag::Pan { .. }));
+        assert_eq!(d.release(&s, BUTTON_LEFT, on_x2).1, Action::None);
+
+        // A click on empty canvas deselects; off the image too. Nothing is added.
+        let empty = screen(&v, 250.0, 250.0);
+        let (d, action) = Drag::press(&s, false, BUTTON_LEFT, empty);
+        assert_eq!(action, Action::None);
+        assert_eq!(d.release(&s, BUTTON_LEFT, empty).1, Action::Deselect);
+
+        // A drag on empty canvas pans and does nothing else.
+        let mut v = view();
+        let (mut d, action) =
+            Drag::press(&scene(Mode::Navigate, &v, &p), false, BUTTON_LEFT, empty);
+        assert_eq!(action, Action::None);
+        assert!(d.moved(&mut v, (empty.0 + 30.0, empty.1)));
+        assert_eq!(
+            d.release(
+                &scene(Mode::Navigate, &v, &p),
+                BUTTON_LEFT,
+                (empty.0 + 30.0, empty.1)
+            )
+            .1,
+            Action::None
+        );
+    }
+
+    #[test]
     fn navigate_and_crop_presses() {
         let p = project();
         let v = view();
         let at = screen(&v, 10.0, 20.0);
         let (d, _) = Drag::press(&scene(Mode::Navigate, &v, &p), false, BUTTON_LEFT, at);
-        assert!(matches!(
-            d,
-            Drag::Pan {
-                button: BUTTON_LEFT,
-                ..
-            }
-        ));
+        assert!(matches!(d, Drag::Click { .. }));
         let (d, _) = Drag::press(&scene(Mode::Crop, &v, &p), false, BUTTON_LEFT, at);
         assert!(matches!(d, Drag::Crop { .. }));
         let end = (at.0 + 40.0, at.1 + 40.0);

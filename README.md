@@ -29,6 +29,9 @@ cargo run -p digiplot -- path/to/figure.digiplot   # open a Project at start
   folder, marker size) and the recent list are kept in `%LOCALAPPDATA%\digiplot\settings.json`. The window title marks unsaved changes with `*`.
 - Mouse wheel: zoom at the cursor. Middle or right drag, or Space + drag: pan. **Fit** frames the
   image again.
+- **Navigate**: left drag pans. A click on a Point or a Calibration cross selects it (Delete
+  removes a selected Point, the arrow keys nudge it); a click on empty canvas deselects. Navigate
+  never adds anything.
 - **Crop**: drag a rectangle over the part of the figure to keep; the view then shows only that
   region. **Clear crop** removes it.
 - **Calibrate**: click the image four times to place X1, X2, Y1 and Y2 in a row (Esc takes the

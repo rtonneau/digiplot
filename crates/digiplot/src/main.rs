@@ -371,9 +371,9 @@ impl App {
         }
     }
 
-    /// Arrow key (`dx`, `dy` signs on the screen): move the selected Point, or in Calibrate mode
-    /// the selected Calibration cross, by 1 screen pixel (10 with `shift`). A run of nudges of
-    /// the same target is one undo step.
+    /// Arrow key (`dx`, `dy` signs on the screen): move the selected Point, or the selected
+    /// Calibration cross (in Calibrate mode, or in Navigate mode when one is selected), by 1
+    /// screen pixel (10 with `shift`). A run of nudges of the same target is one undo step.
     fn nudge(&mut self, dx: i32, dy: i32, shift: bool) {
         if self.drag != Drag::None || self.eyedropper {
             return;
@@ -384,7 +384,8 @@ impl App {
         let Some(delta) = state::nudge_delta(dx, dy, shift, s.view.zoom()) else {
             return;
         };
-        if self.mode == state::Mode::Calibrate {
+        let slot_selected = self.mode == state::Mode::Navigate && self.calibrate.slot.is_some();
+        if self.mode == state::Mode::Calibrate || slot_selected {
             if self.calibrate.run {
                 return;
             }
@@ -501,10 +502,15 @@ impl App {
             Action::None => {}
             Action::SelectPoint { dataset, point } => {
                 self.selection.select_point(dataset, point);
+                // A Point and a Calibration cross are never selected together.
+                self.calibrate.slot = None;
                 let text = self.point_text(dataset, point);
-                self.info(format!(
-                    "Selected {text}. Drag it to move it; Delete removes it."
-                ));
+                let how = if self.mode == state::Mode::Pick {
+                    "Drag it to move it; Delete removes it."
+                } else {
+                    "Delete removes it; the arrow keys nudge it."
+                };
+                self.info(format!("Selected {text}. {how}"));
             }
             Action::AddPoint { at } => self.add_point(at),
             Action::MovePoint { dataset, point, to } => {
@@ -519,6 +525,11 @@ impl App {
             Action::DeletePoint { dataset, point } => self.delete_point(dataset, point),
             Action::PlaceCalibration { at } => self.place_calibration(at),
             Action::SelectSlot(slot) => self.select_slot(ui, slot),
+            Action::Deselect => {
+                self.end_nudge_run();
+                self.selection.point = None;
+                self.calibrate.slot = None;
+            }
             Action::MoveCross { slot, to } => self.move_cross(slot, to),
             Action::Crop { start, end } => self.finish_crop(ui, start, end),
             Action::Outside => self.error("Click on the image."),
@@ -621,15 +632,21 @@ impl App {
     /// A press on a Calibration cross outside a run: select it for the arrow keys.
     fn select_slot(&mut self, ui: &AppWindow, slot: CalibrationSlot) {
         self.end_nudge_run();
-        self.set_mode(ui, state::Mode::Calibrate);
+        // Navigate only selects: it stays in Navigate. Elsewhere a cross press means Calibrate.
+        if self.mode != state::Mode::Navigate {
+            self.set_mode(ui, state::Mode::Calibrate);
+        }
         if self.calibrate.run {
             return;
         }
         self.calibrate.slot = Some(slot);
-        self.info(format!(
-            "{} selected: drag its cross, or use the arrow keys (Shift for 10 pixels).",
-            slot_name(slot)
-        ));
+        self.selection.point = None;
+        let how = if self.mode == state::Mode::Navigate {
+            "use the arrow keys (Shift for 10 pixels)"
+        } else {
+            "drag its cross, or use the arrow keys (Shift for 10 pixels)"
+        };
+        self.info(format!("{} selected: {how}.", slot_name(slot)));
     }
 
     /// The Recalibrate button: a Calibration run over the existing Calibration, whose crosses
@@ -936,6 +953,7 @@ impl App {
             state::Mode::Crop => self.set_mode(ui, state::Mode::Navigate),
             state::Mode::Calibrate if self.calibrate.run => self.escape_run(),
             _ if self.selection.point.is_some() => self.selection.point = None,
+            state::Mode::Navigate if self.calibrate.slot.is_some() => self.calibrate.slot = None,
             _ => {}
         }
     }
@@ -1022,7 +1040,7 @@ fn hint(app: &App) -> &'static str {
 fn mode_hint(mode: state::Mode) -> &'static str {
     match mode {
         state::Mode::Navigate => {
-            "Navigate: left drag pans. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans."
+            "Navigate: left drag pans; a click selects a Point or a Calibration cross (and never adds one), a click on empty canvas deselects. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans."
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => {
@@ -1361,7 +1379,8 @@ fn push(ui: &AppWindow, app: &mut App) {
             current: if run {
                 app.calibrate.next_slot() == Some(*slot)
             } else {
-                calibrating && app.calibrate.slot == Some(*slot)
+                (calibrating || app.mode == state::Mode::Navigate)
+                    && app.calibrate.slot == Some(*slot)
             },
         })
         .collect();
