@@ -1,8 +1,24 @@
 //! digiplot core: the digitisation model, with no UI.
 //!
-//! Planned here: axis calibration (pixel to data coordinates, linear and log axes), datasets of
-//! picked points, and the export in the WebPlotDigitizer JSON subset that LiterArthur imports
-//! (see `docs/literarthur-interface.md`). Nothing is implemented yet.
+//! The model: a [`Project`] holds a [`Calibration`] (pixel to data value, linear or log10 axes),
+//! named [`Dataset`]s of picked [`Point`]s (stored as pixels), an optional [`CropRegion`] and
+//! LiterArthur [`Metadata`]. [`History`] gives undo/redo over Project snapshots. The export in
+//! the WebPlotDigitizer JSON subset that LiterArthur imports comes later (see
+//! `docs/literarthur-interface.md`).
+//!
+//! Pixel coordinates are `f64` in the full source image, with y pointing down.
+
+pub mod calibration;
+pub mod history;
+pub mod metadata;
+pub mod project;
+
+pub use calibration::{
+    AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
+};
+pub use history::History;
+pub use metadata::{Metadata, RecordType, Source, XCondition};
+pub use project::{CropRegion, Dataset, Point, Project, ProjectError};
 
 /// The crate version, as built.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
