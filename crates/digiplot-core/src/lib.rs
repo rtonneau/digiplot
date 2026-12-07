@@ -13,6 +13,7 @@ pub mod export;
 pub mod history;
 pub mod io;
 pub mod metadata;
+pub mod overlay;
 pub mod project;
 
 pub use calibration::{
@@ -25,6 +26,7 @@ pub use export::{
 pub use history::History;
 pub use io::{FORMAT_VERSION, IoError};
 pub use metadata::{Metadata, RecordType, Source, XCondition};
+pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
 pub use project::{CropRegion, Dataset, Point, Project, ProjectError};
 
 /// The crate version, as built.
