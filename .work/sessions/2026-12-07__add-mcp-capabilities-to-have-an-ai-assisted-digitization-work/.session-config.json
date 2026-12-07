@@ -137,6 +137,30 @@
         "ticket": "03-core-axis-detection",
         "commit": "721088a"
       }
+    },
+    {
+      "at": "2026-12-07T19:33:58.416Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-core-auto-trace.md",
+        "03-implement/04-core-auto-trace/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-core-auto-trace"
+      }
+    },
+    {
+      "at": "2026-12-07T19:45:41.405Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-core-auto-trace/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-core-auto-trace",
+        "commit": "cd8f653"
+      }
     }
   ],
   "current_phase": "ship",
