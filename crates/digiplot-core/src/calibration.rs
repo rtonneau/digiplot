@@ -1,8 +1,13 @@
 //! Calibration: the mapping from image pixels to data values.
 //!
 //! Four Calibration points (X1, X2, Y1, Y2), each a pixel position plus a typed value; each axis
-//! linear or log10; no rotation or skew. The x value depends on the pixel x of the X points only,
-//! the y value on the pixel y of the Y points only.
+//! linear or log10.
+//!
+//! By default there is no rotation or skew: the x value depends on the pixel x of the X points
+//! only, the y value on the pixel y of the Y points only. With Rotation correction on (ADR 0004)
+//! the plot may be rotated or slightly skewed: a pixel p is split along the X1->X2 and Y1->Y2
+//! directions, (p - X1) and (p - Y1) decomposed in the basis u = X2 - X1, v = Y2 - Y1; the share
+//! along u gives x, the share along v gives y, each interpolated on its linear or log10 axis.
 
 use std::fmt;
 
@@ -38,6 +43,8 @@ pub enum CalibrationError {
     SameValue,
     /// One of the four points is missing.
     Incomplete,
+    /// Rotation correction needs the X1->X2 and Y1->Y2 directions to differ.
+    ParallelAxes,
 }
 
 impl fmt::Display for CalibrationError {
@@ -50,6 +57,9 @@ impl fmt::Display for CalibrationError {
             }
             Self::SameValue => "the two calibration points of an axis must have different values",
             Self::Incomplete => "the calibration is incomplete: X1, X2, Y1 and Y2 are all required",
+            Self::ParallelAxes => {
+                "rotation correction needs the X axis (X1 to X2) and the Y axis (Y1 to Y2) to point in different directions"
+            }
         })
     }
 }
@@ -74,6 +84,10 @@ pub struct Calibration {
     pub x2: Option<CalibrationPoint>,
     pub y1: Option<CalibrationPoint>,
     pub y2: Option<CalibrationPoint>,
+    /// Map pixels with all four points so a rotated or skewed scan reads right (ADR 0004). Off by
+    /// default, and off for a Project saved before it existed.
+    #[serde(default)]
+    pub rotation_correction: bool,
 }
 
 impl Calibration {
@@ -93,7 +107,9 @@ impl Calibration {
 
     /// Set (or replace) a Calibration point. Refused, leaving the Calibration unchanged, if a
     /// number is not finite, the value is <= 0 on a log axis, or the point coincides (pixel along
-    /// the axis, or value) with the other point of the same axis.
+    /// the axis, or value) with the other point of the same axis. With Rotation correction on, the
+    /// pixel check is on the 2D position, and a point that would make a complete Calibration's
+    /// two axes parallel is refused.
     pub fn set_point(
         &mut self,
         slot: CalibrationSlot,
@@ -112,35 +128,43 @@ impl Calibration {
             return Err(CalibrationError::LogNeedsPositive);
         }
         if let Some(other) = other {
-            let (pixel, other_pixel) = if is_x {
-                (point.px, other.px)
+            let same_pixel = if self.rotation_correction {
+                point.px == other.px && point.py == other.py
+            } else if is_x {
+                point.px == other.px
             } else {
-                (point.py, other.py)
+                point.py == other.py
             };
-            if pixel == other_pixel {
+            if same_pixel {
                 return Err(CalibrationError::SamePixel);
             }
             if point.value == other.value {
                 return Err(CalibrationError::SameValue);
             }
         }
-        match slot {
-            CalibrationSlot::X1 => self.x1 = Some(point),
-            CalibrationSlot::X2 => self.x2 = Some(point),
-            CalibrationSlot::Y1 => self.y1 = Some(point),
-            CalibrationSlot::Y2 => self.y2 = Some(point),
+        if self.rotation_correction {
+            let mut next = self.clone();
+            next.store(slot, Some(point));
+            if next.axes().err() == Some(CalibrationError::ParallelAxes) {
+                return Err(CalibrationError::ParallelAxes);
+            }
         }
+        self.store(slot, Some(point));
         Ok(())
+    }
+
+    fn store(&mut self, slot: CalibrationSlot, point: Option<CalibrationPoint>) {
+        match slot {
+            CalibrationSlot::X1 => self.x1 = point,
+            CalibrationSlot::X2 => self.x2 = point,
+            CalibrationSlot::Y1 => self.y1 = point,
+            CalibrationSlot::Y2 => self.y2 = point,
+        }
     }
 
     /// Clear a Calibration point.
     pub fn clear_point(&mut self, slot: CalibrationSlot) {
-        match slot {
-            CalibrationSlot::X1 => self.x1 = None,
-            CalibrationSlot::X2 => self.x2 = None,
-            CalibrationSlot::Y1 => self.y1 = None,
-            CalibrationSlot::Y2 => self.y2 = None,
-        }
+        self.store(slot, None);
     }
 
     /// Change the x axis scale. Refused (unchanged) if switching to log with a value <= 0.
@@ -157,6 +181,44 @@ impl Calibration {
         Ok(())
     }
 
+    /// Turn Rotation correction on or off. Refused (unchanged) if a Calibration that is usable now
+    /// would not be with the new setting (the two axes parallel, or an axis whose points share one
+    /// pixel coordinate while Rotation correction is off), if turning it on while an X or Y pair
+    /// sits at the same 2D pixel, or if turning it off while a set pair shares its pixel coordinate
+    /// along its axis.
+    pub fn set_rotation_correction(&mut self, on: bool) -> Result<(), CalibrationError> {
+        let mut next = self.clone();
+        next.rotation_correction = on;
+        if on {
+            for (a, b) in [(self.x1, self.x2), (self.y1, self.y2)] {
+                if let (Some(a), Some(b)) = (a, b)
+                    && a.px == b.px
+                    && a.py == b.py
+                {
+                    return Err(CalibrationError::SamePixel);
+                }
+            }
+        } else {
+            // Off, each pair must differ along its own axis, even before the Calibration is
+            // complete: `set_point` would otherwise complete it in an unusable state.
+            if let (Some(a), Some(b)) = (self.x1, self.x2)
+                && a.px == b.px
+            {
+                return Err(CalibrationError::SamePixel);
+            }
+            if let (Some(a), Some(b)) = (self.y1, self.y2)
+                && a.py == b.py
+            {
+                return Err(CalibrationError::SamePixel);
+            }
+        }
+        if self.is_complete() {
+            next.axes()?;
+        }
+        self.rotation_correction = on;
+        Ok(())
+    }
+
     /// True when all four points are set and the Calibration is usable.
     pub fn is_complete(&self) -> bool {
         self.axes().is_ok()
@@ -164,24 +226,34 @@ impl Calibration {
 
     /// Data value (x, y) of the pixel (`px`, `py`); `Incomplete` until all four points are set.
     pub fn to_value(&self, px: f64, py: f64) -> Result<(f64, f64), CalibrationError> {
-        let (x, y) = self.axes()?;
-        Ok((x.pixel_to_value(px), y.pixel_to_value(py)))
+        Ok(match self.axes()? {
+            Mapping::Aligned(x, y) => (x.pixel_to_value(px), y.pixel_to_value(py)),
+            Mapping::Oblique(o) => o.pixel_to_value(px, py),
+        })
     }
 
     /// Pixel position (px, py) of the data value (`x`, `y`); the inverse of [`Self::to_value`].
     /// Refused on a log axis for a value <= 0.
     pub fn to_pixel(&self, x: f64, y: f64) -> Result<(f64, f64), CalibrationError> {
-        let (ax, ay) = self.axes()?;
-        Ok((ax.value_to_pixel(x)?, ay.value_to_pixel(y)?))
+        match self.axes()? {
+            Mapping::Aligned(ax, ay) => Ok((ax.value_to_pixel(x)?, ay.value_to_pixel(y)?)),
+            Mapping::Oblique(o) => o.value_to_pixel(x, y),
+        }
     }
 
-    /// Validate every point and build both axis maps (also catches a hand-edited project file).
-    fn axes(&self) -> Result<(Axis, Axis), CalibrationError> {
+    /// Validate every point and build the mapping (also catches a hand-edited project file).
+    fn axes(&self) -> Result<Mapping, CalibrationError> {
         let (x1, x2, y1, y2) = match (self.x1, self.x2, self.y1, self.y2) {
             (Some(x1), Some(x2), Some(y1), Some(y2)) => (x1, x2, y1, y2),
             _ => return Err(CalibrationError::Incomplete),
         };
-        Ok((
+        if self.rotation_correction {
+            return Ok(Mapping::Oblique(Oblique::new(
+                (self.x_scale, self.y_scale),
+                [x1, x2, y1, y2],
+            )?));
+        }
+        Ok(Mapping::Aligned(
             Axis::new(self.x_scale, x1.px, x1.value, x2.px, x2.value)?,
             Axis::new(self.y_scale, y1.py, y1.value, y2.py, y2.value)?,
         ))
@@ -249,6 +321,90 @@ impl Axis {
         }
         let t = forward(self.scale, v);
         Ok(self.p1 + (t - self.t1) / (self.t2 - self.t1) * (self.p2 - self.p1))
+    }
+}
+
+/// The two ways to map pixels to values.
+enum Mapping {
+    /// Each axis reads one pixel coordinate.
+    Aligned(Axis, Axis),
+    /// Rotation correction: both coordinates of a pixel count.
+    Oblique(Oblique),
+}
+
+/// Rotation correction. With u = X2 - X1 and v = Y2 - Y1, a pixel p has p - X1 = a u + b v and
+/// p - Y1 = c u + d v; x is read from the share `a` and y from the share `d`. The shares are
+/// interpolated like pixel positions on an axis from 0 (first point) to 1 (second point).
+#[derive(Debug, Clone, Copy)]
+struct Oblique {
+    x1: (f64, f64),
+    y1: (f64, f64),
+    u: (f64, f64),
+    v: (f64, f64),
+    det: f64,
+    /// Share along v of Y1 - X1 (the offset between the two origins).
+    origin_v: f64,
+    x: Axis,
+    y: Axis,
+}
+
+fn cross(a: (f64, f64), b: (f64, f64)) -> f64 {
+    a.0 * b.1 - a.1 * b.0
+}
+
+impl Oblique {
+    fn new(
+        scales: (AxisScale, AxisScale),
+        pts: [CalibrationPoint; 4],
+    ) -> Result<Self, CalibrationError> {
+        let [x1, x2, y1, y2] = pts;
+        if !pts
+            .iter()
+            .all(|p| p.px.is_finite() && p.py.is_finite() && p.value.is_finite())
+        {
+            return Err(CalibrationError::NotFinite);
+        }
+        if (x1.px, x1.py) == (x2.px, x2.py) || (y1.px, y1.py) == (y2.px, y2.py) {
+            return Err(CalibrationError::SamePixel);
+        }
+        let x = Axis::new(scales.0, 0.0, x1.value, 1.0, x2.value)?;
+        let y = Axis::new(scales.1, 0.0, y1.value, 1.0, y2.value)?;
+        let u = (x2.px - x1.px, x2.py - x1.py);
+        let v = (y2.px - y1.px, y2.py - y1.py);
+        let det = cross(u, v);
+        let norms = u.0.hypot(u.1) * v.0.hypot(v.1);
+        if !det.is_finite() || det.abs() <= 1e-12 * norms {
+            return Err(CalibrationError::ParallelAxes);
+        }
+        let x1 = (x1.px, x1.py);
+        let y1 = (y1.px, y1.py);
+        Ok(Self {
+            x1,
+            y1,
+            u,
+            v,
+            det,
+            origin_v: cross(u, (y1.0 - x1.0, y1.1 - x1.1)) / det,
+            x,
+            y,
+        })
+    }
+
+    fn pixel_to_value(&self, px: f64, py: f64) -> (f64, f64) {
+        let from_x1 = (px - self.x1.0, py - self.x1.1);
+        let from_y1 = (px - self.y1.0, py - self.y1.1);
+        let a = cross(from_x1, self.v) / self.det;
+        let d = cross(self.u, from_y1) / self.det;
+        (self.x.pixel_to_value(a), self.y.pixel_to_value(d))
+    }
+
+    fn value_to_pixel(&self, x: f64, y: f64) -> Result<(f64, f64), CalibrationError> {
+        let a = self.x.value_to_pixel(x)?;
+        let b = self.y.value_to_pixel(y)? + self.origin_v;
+        Ok((
+            self.x1.0 + a * self.u.0 + b * self.v.0,
+            self.x1.1 + a * self.u.1 + b * self.v.1,
+        ))
     }
 }
 
@@ -479,6 +635,231 @@ mod tests {
         assert!(json.contains("\"log10\""));
         let back: Calibration = serde_json::from_str(&json).unwrap();
         assert_eq!(back, c);
+    }
+
+    /// Rotate a pixel by `deg` degrees around (300, 250).
+    fn rotate(deg: f64, (px, py): (f64, f64)) -> (f64, f64) {
+        let (s, c) = deg.to_radians().sin_cos();
+        let (dx, dy) = (px - 300.0, py - 250.0);
+        (300.0 + c * dx - s * dy, 250.0 + s * dx + c * dy)
+    }
+
+    /// `calibrated`, every Calibration point rotated by `deg`, Rotation correction on.
+    fn rotated(deg: f64, x_scale: AxisScale, y_scale: AxisScale) -> Calibration {
+        let base = calibrated(x_scale, y_scale);
+        let mut c = Calibration::new();
+        c.set_x_scale(x_scale).unwrap();
+        c.set_y_scale(y_scale).unwrap();
+        c.set_rotation_correction(true).unwrap();
+        for slot in [X1, X2, Y1, Y2] {
+            let p = base.point(slot).unwrap();
+            let (px, py) = rotate(deg, (p.px, p.py));
+            c.set_point(slot, cp(px, py, p.value)).unwrap();
+        }
+        c
+    }
+
+    const KNOWN: [(f64, f64); 5] = [
+        (100.0, 50.0),
+        (123.4, 399.9),
+        (300.0, 225.0),
+        (500.0, 400.0),
+        (420.5, 77.25),
+    ];
+
+    #[test]
+    fn rotated_plot_maps_back_to_its_values() {
+        for xs in [AxisScale::Linear, AxisScale::Log10] {
+            for ys in [AxisScale::Linear, AxisScale::Log10] {
+                let straight = calibrated(xs, ys);
+                let c = rotated(3.0, xs, ys);
+                assert!(c.rotation_correction && c.is_complete());
+                // The Calibration points themselves.
+                for (slot, want) in [(X1, 1.0), (X2, 1000.0)] {
+                    let p = c.point(slot).unwrap();
+                    let (x, _) = c.to_value(p.px, p.py).unwrap();
+                    assert!(close(x, want), "{xs:?}/{ys:?} {slot:?} {x} {want}");
+                }
+                for (slot, want) in [(Y1, 0.1), (Y2, 100.0)] {
+                    let p = c.point(slot).unwrap();
+                    let (_, y) = c.to_value(p.px, p.py).unwrap();
+                    assert!(close(y, want), "{xs:?}/{ys:?} {slot:?} {y}");
+                }
+                // Five known points: the straight plot's value at the unrotated pixel.
+                for at in KNOWN {
+                    let (wx, wy) = straight.to_value(at.0, at.1).unwrap();
+                    let (rx, ry) = rotate(3.0, at);
+                    let (x, y) = c.to_value(rx, ry).unwrap();
+                    assert!(close(x, wx), "{xs:?} x {x} {wx} at {at:?}");
+                    assert!(close(y, wy), "{ys:?} y {y} {wy} at {at:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_plot_round_trips() {
+        for xs in [AxisScale::Linear, AxisScale::Log10] {
+            for ys in [AxisScale::Linear, AxisScale::Log10] {
+                let c = rotated(3.0, xs, ys);
+                for at in KNOWN {
+                    let (px, py) = rotate(3.0, at);
+                    let (x, y) = c.to_value(px, py).unwrap();
+                    let (qx, qy) = c.to_pixel(x, y).unwrap();
+                    assert!((px - qx).abs() < 1e-9 * 500.0, "{xs:?} px {px} {qx}");
+                    assert!((py - qy).abs() < 1e-9 * 500.0, "{ys:?} py {py} {qy}");
+                }
+                for (x, y) in [(1.0, 0.1), (3.7, 42.0), (999.0, 99.0)] {
+                    let (px, py) = c.to_pixel(x, y).unwrap();
+                    let (qx, qy) = c.to_value(px, py).unwrap();
+                    assert!(close(x, qx), "{xs:?} x {x} {qx}");
+                    assert!(close(y, qy), "{ys:?} y {y} {qy}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_plot_round_trips() {
+        // X1 -> X2 tilted by 3 degrees, Y1 -> Y2 by -2: not a pure rotation.
+        let mut c = Calibration::new();
+        c.set_rotation_correction(true).unwrap();
+        c.set_point(X1, cp(100.0, 420.0, 1.0)).unwrap();
+        c.set_point(X2, cp(499.0, 440.9, 1000.0)).unwrap();
+        c.set_point(Y1, cp(80.0, 400.0, 0.1)).unwrap();
+        c.set_point(Y2, cp(92.2, 50.0, 100.0)).unwrap();
+        for at in KNOWN {
+            let (x, y) = c.to_value(at.0, at.1).unwrap();
+            let (qx, qy) = c.to_pixel(x, y).unwrap();
+            assert!((at.0 - qx).abs() < 1e-9 * 500.0 && (at.1 - qy).abs() < 1e-9 * 500.0);
+        }
+    }
+
+    #[test]
+    fn unrotated_calibration_is_the_same_on_and_off() {
+        for xs in [AxisScale::Linear, AxisScale::Log10] {
+            for ys in [AxisScale::Linear, AxisScale::Log10] {
+                let off = calibrated(xs, ys);
+                let mut on = off.clone();
+                on.set_rotation_correction(true).unwrap();
+                for (px, py) in KNOWN {
+                    let (x0, y0) = off.to_value(px, py).unwrap();
+                    let (x1, y1) = on.to_value(px, py).unwrap();
+                    assert!(close(x0, x1) && close(y0, y1), "{xs:?}/{ys:?} at {px},{py}");
+                }
+                for (x, y) in [(1.0, 0.1), (3.7, 42.0), (999.0, 99.0)] {
+                    let (a, b) = off.to_pixel(x, y).unwrap();
+                    let (c, d) = on.to_pixel(x, y).unwrap();
+                    assert!((a - c).abs() < 1e-9 && (b - d).abs() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_correction_is_off_by_default_and_in_older_files() {
+        assert!(!Calibration::new().rotation_correction);
+        let mut json: serde_json::Value =
+            serde_json::to_value(calibrated(AxisScale::Linear, AxisScale::Linear)).unwrap();
+        json.as_object_mut().unwrap().remove("rotation_correction");
+        let c: Calibration = serde_json::from_value(json).unwrap();
+        assert!(!c.rotation_correction);
+        assert!(c.is_complete());
+        let on = rotated(3.0, AxisScale::Linear, AxisScale::Log10);
+        let back: Calibration = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert_eq!(back, on);
+        assert!(back.rotation_correction);
+    }
+
+    #[test]
+    fn parallel_axes_are_refused() {
+        // X1 -> X2 = (400, 10) and Y1 -> Y2 = (-40, -1) are parallel, yet each axis is fine with
+        // rotation correction off.
+        let mut c = Calibration::new();
+        c.set_point(X1, cp(100.0, 400.0, 1.0)).unwrap();
+        c.set_point(X2, cp(500.0, 410.0, 2.0)).unwrap();
+        c.set_point(Y1, cp(100.0, 300.0, 1.0)).unwrap();
+        c.set_point(Y2, cp(60.0, 299.0, 2.0)).unwrap();
+        assert!(c.is_complete());
+        let before = c.clone();
+        assert_eq!(
+            c.set_rotation_correction(true),
+            Err(CalibrationError::ParallelAxes)
+        );
+        assert_eq!(c, before);
+        // With it on, a point that would make the axes parallel is refused.
+        let mut on = Calibration::new();
+        on.set_rotation_correction(true).unwrap();
+        on.set_point(X1, cp(100.0, 400.0, 1.0)).unwrap();
+        on.set_point(X2, cp(500.0, 410.0, 2.0)).unwrap();
+        on.set_point(Y1, cp(100.0, 300.0, 1.0)).unwrap();
+        let before = on.clone();
+        assert_eq!(
+            on.set_point(Y2, cp(60.0, 299.0, 2.0)),
+            Err(CalibrationError::ParallelAxes)
+        );
+        assert_eq!(on, before);
+        on.set_point(Y2, cp(100.0, 50.0, 2.0)).unwrap();
+        // A hand-edited file with it on and parallel axes gives no values.
+        let mut hand = on.clone();
+        hand.y2 = Some(cp(60.0, 299.0, 2.0));
+        assert_eq!(hand.to_value(1.0, 1.0), Err(CalibrationError::ParallelAxes));
+        assert_eq!(hand.to_pixel(1.0, 1.0), Err(CalibrationError::ParallelAxes));
+        assert!(!hand.is_complete());
+        assert_eq!(
+            CalibrationError::ParallelAxes.to_string(),
+            "rotation correction needs the X axis (X1 to X2) and the Y axis (Y1 to Y2) to point in different directions"
+        );
+    }
+
+    #[test]
+    fn same_2d_pixel_rule_depends_on_the_setting() {
+        let mut c = Calibration::new();
+        c.set_point(X1, cp(100.0, 420.0, 1.0)).unwrap();
+        c.set_point(Y1, cp(80.0, 400.0, 0.1)).unwrap();
+        // Off: the same pixel x on the X pair is refused even at another py.
+        assert_eq!(
+            c.set_point(X2, cp(100.0, 300.0, 5.0)),
+            Err(CalibrationError::SamePixel)
+        );
+        c.set_rotation_correction(true).unwrap();
+        // On: only the same 2D pixel is refused.
+        assert_eq!(
+            c.set_point(X2, cp(100.0, 420.0, 5.0)),
+            Err(CalibrationError::SamePixel)
+        );
+        assert_eq!(
+            c.set_point(Y2, cp(80.0, 400.0, 5.0)),
+            Err(CalibrationError::SamePixel)
+        );
+        c.set_point(X2, cp(100.0, 300.0, 5.0)).unwrap();
+        // Turning it off would leave the X pair at one pixel x: refused, even while incomplete.
+        let incomplete = c.clone();
+        assert_eq!(
+            c.set_rotation_correction(false),
+            Err(CalibrationError::SamePixel)
+        );
+        assert_eq!(c, incomplete);
+        c.set_point(Y2, cp(60.0, 100.0, 5.0)).unwrap();
+        let before = c.clone();
+        assert_eq!(
+            c.set_rotation_correction(false),
+            Err(CalibrationError::SamePixel)
+        );
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn turning_on_with_a_pair_at_one_pixel_is_refused() {
+        let mut c = Calibration::new();
+        c.set_point(X1, cp(100.0, 420.0, 1.0)).unwrap();
+        c.set_point(X2, cp(100.0, 420.0, 2.0)).unwrap_err();
+        c.x2 = Some(cp(100.0, 420.0, 2.0)); // hand-edited
+        assert_eq!(
+            c.set_rotation_correction(true),
+            Err(CalibrationError::SamePixel)
+        );
+        assert!(!c.rotation_correction);
     }
 
     #[test]

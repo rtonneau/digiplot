@@ -515,6 +515,19 @@ impl App {
         }
     }
 
+    fn set_rotation_correction(&mut self, on: bool) {
+        if self
+            .edit(|p| p.calibration.set_rotation_correction(on))
+            .is_some()
+        {
+            self.info(if on {
+                "Rotation correction is on."
+            } else {
+                "Rotation correction is off."
+            });
+        }
+    }
+
     fn select_dataset(&mut self, index: usize) {
         let Some(name) = self
             .project()
@@ -978,6 +991,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_cal_can_set(calibrating && app.calibrate.slot.is_some());
     ui.set_x_log(p.calibration.x_scale == AxisScale::Log10);
     ui.set_y_log(p.calibration.y_scale == AxisScale::Log10);
+    ui.set_rotation_correction(p.calibration.rotation_correction);
     ui.set_cal_status(state::calibration_status(&p.calibration).into());
 
     // Datasets and point list.
@@ -1281,6 +1295,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_cal_clear(move || c.update(|_, app| app.clear_slot()));
     let c = ctx.clone();
     ui.on_cal_scale(move |x_axis, log| c.update(move |_, app| app.set_scale(x_axis, log)));
+    let c = ctx.clone();
+    ui.on_cal_rotation(move |on| c.update(move |_, app| app.set_rotation_correction(on)));
     let c = ctx.clone();
     ui.on_dataset_select(move |i| {
         if let Ok(i) = usize::try_from(i) {

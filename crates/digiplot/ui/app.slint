@@ -455,6 +455,7 @@ export component AppWindow inherits Window {
     in property <bool> cal-can-set;
     in-out property <bool> x-log;
     in-out property <bool> y-log;
+    in-out property <bool> rotation-correction;
     in property <string> cal-status;
 
     // Datasets and point list.
@@ -512,6 +513,7 @@ export component AppWindow inherits Window {
     callback cal-commit(text: string);
     callback cal-clear();
     callback cal-scale(x-axis: bool, log: bool);
+    callback cal-rotation(on: bool);
     callback dataset-select(index: int);
     callback dataset-add(name: string);
     callback dataset-rename(name: string);
@@ -690,6 +692,12 @@ export component AppWindow inherits Window {
                                 checked <=> root.y-log;
                                 toggled => { root.cal-scale(false, self.checked); }
                             }
+                        }
+                        CheckBox {
+                            text: "Correct rotation";
+                            enabled: root.has-project;
+                            checked <=> root.rotation-correction;
+                            toggled => { root.cal-rotation(self.checked); }
                         }
                         Text {
                             text: root.cal-status;

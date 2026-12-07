@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! { "version": [4, 2],
-//!   "axesColl": [ { "name": "XY", "type": "XYAxes", "isLogX", "isLogY", "noRotation": true,
+//!   "axesColl": [ { "name": "XY", "type": "XYAxes", "isLogX", "isLogY", "noRotation",
 //!                   "calibrationPoints": [ {px, py, dx, dy} × 4: X1, X2, Y1, Y2 ] } ],
 //!   "datasetColl": [ { "name", "axesName": "XY", "data": [ {x, y, value: [x, y]} ] } ] }
 //! ```
@@ -206,7 +206,10 @@ pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
         "      \"isLogY\": {},\n",
         cal.y_scale == AxisScale::Log10
     ));
-    out.push_str("      \"noRotation\": true,\n");
+    out.push_str(&format!(
+        "      \"noRotation\": {},\n",
+        !cal.rotation_correction
+    ));
     out.push_str("      \"calibrationPoints\": [\n");
     // WPD's convention: X points carry (their x, Y1's y), Y points (X1's x, their y).
     let cps = [
@@ -513,6 +516,24 @@ mod tests {
         assert_eq!(oh[2].1, round_significant(10f64.powf(-1.0)));
         assert!(text.contains("\"value\": [50.0, 1.0]"), "{text}");
         assert!(text.ends_with("}\n") && !text.contains('\r'));
+    }
+
+    #[test]
+    fn export_no_rotation_follows_the_setting() {
+        let mut p = project();
+        let text = export_wpd(&p).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["axesColl"][0]["noRotation"], true);
+        assert!(text.contains("\"noRotation\": true,"));
+        p.calibration.set_rotation_correction(true).unwrap();
+        let text = export_wpd(&p).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["axesColl"][0]["noRotation"], false);
+        assert!(text.contains("\"noRotation\": false,"));
+        // The project is axis aligned, so the values do not change.
+        let on = &v["datasetColl"][0]["data"][1]["value"];
+        let off: Value = serde_json::from_str(&export_wpd(&project()).unwrap()).unwrap();
+        assert_eq!(on, &off["datasetColl"][0]["data"][1]["value"]);
     }
 
     #[test]
