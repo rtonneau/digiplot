@@ -2,13 +2,14 @@
 //!
 //! The model: a [`Project`] holds a [`Calibration`] (pixel to data value, linear or log10 axes),
 //! named [`Dataset`]s of picked [`Point`]s (stored as pixels), an optional [`CropRegion`] and
-//! LiterArthur [`Metadata`]. [`History`] gives undo/redo over Project snapshots. The export in
-//! the WebPlotDigitizer JSON subset that LiterArthur imports comes later (see
-//! `docs/literarthur-interface.md`).
+//! LiterArthur [`Metadata`]. [`History`] gives undo/redo over Project snapshots. [`export_wpd`]
+//! writes the Export, the WebPlotDigitizer JSON subset that LiterArthur imports (see
+//! `docs/literarthur-interface.md`), and [`digitise_command`] the `literarthur digitise` line.
 //!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
 pub mod calibration;
+pub mod export;
 pub mod history;
 pub mod io;
 pub mod metadata;
@@ -16,6 +17,10 @@ pub mod project;
 
 pub use calibration::{
     AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
+};
+pub use export::{
+    ExportError, digitise_args, digitise_command, export_file_name, export_name, export_wpd,
+    format_value, round_significant, save_export,
 };
 pub use history::History;
 pub use io::{FORMAT_VERSION, IoError};

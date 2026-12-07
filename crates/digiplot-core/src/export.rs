@@ -1,0 +1,659 @@
+//! Export: the WebPlotDigitizer (WPD) 4.x JSON that `literarthur digitise` imports, and the
+//! `literarthur digitise …` command line that imports it.
+//!
+//! The shape (see `docs/literarthur-interface.md`; LiterArthur reads only a non-empty `axesColl`,
+//! `datasetColl[].name` and `datasetColl[].data[].value`):
+//!
+//! ```text
+//! { "version": [4, 2],
+//!   "axesColl": [ { "name": "XY", "type": "XYAxes", "isLogX", "isLogY", "noRotation": true,
+//!                   "calibrationPoints": [ {px, py, dx, dy} × 4: X1, X2, Y1, Y2 ] } ],
+//!   "datasetColl": [ { "name", "axesName": "XY", "data": [ {x, y, value: [x, y]} ] } ] }
+//! ```
+//!
+//! Every number is rounded to 6 significant digits and written as a JSON float (ADR 0003): `10.0`,
+//! never `10`, because LiterArthur keeps a JSON integer an integer record. The text depends only on
+//! the Project, so exporting twice, or after save and reopen, gives the same bytes.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::calibration::{AxisScale, CalibrationError};
+use crate::project::Project;
+
+/// WPD version written in the Export.
+pub const WPD_VERSION: [u32; 2] = [4, 2];
+/// Significant digits of every exported number.
+pub const SIGNIFICANT_DIGITS: usize = 6;
+/// Name of the one axes entry, referenced by every dataset.
+const AXES_NAME: &str = "XY";
+/// Export name when neither the figure nor the Project name gives a slug.
+const FALLBACK_NAME: &str = "export";
+
+/// Why an Export was refused or could not be written.
+#[derive(Debug)]
+pub enum ExportError {
+    /// The Calibration is incomplete or invalid.
+    Calibration(CalibrationError),
+    /// A Point's value is not a finite number (e.g. a log axis overflowed).
+    NotFinite {
+        dataset: String,
+        point: usize,
+    },
+    /// A Dataset name is blank or used twice (only possible in a hand-edited Project file).
+    DatasetName(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Calibration(e) => write!(f, "cannot export: {e}"),
+            Self::NotFinite { dataset, point } => write!(
+                f,
+                "cannot export: point {point} of dataset `{dataset}` has no finite value"
+            ),
+            Self::DatasetName(n) => write!(
+                f,
+                "cannot export: dataset names must be non-blank and unique (`{n}`)"
+            ),
+            Self::Io(e) => write!(f, "cannot write the export: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Calibration(e) => Some(e),
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<CalibrationError> for ExportError {
+    fn from(e: CalibrationError) -> Self {
+        Self::Calibration(e)
+    }
+}
+
+impl From<io::Error> for ExportError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// `x` rounded to [`SIGNIFICANT_DIGITS`] significant digits (decimal, half to even on the exact
+/// binary value, as Python's `'%.6g'`); negative zero becomes zero. Non-finite input is returned
+/// unchanged.
+pub fn round_significant(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let r: f64 = format!("{:.*e}", SIGNIFICANT_DIGITS - 1, x)
+        .parse()
+        .expect("a formatted f64 parses");
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// The Export text of a number: rounded by [`round_significant`], then written as Python's
+/// `repr` of that float, so always a JSON float: `10.0`, `0.123457`, `1.5e-07`, `1.23457e+16`.
+/// Plain decimals for exponents -4 to 15, scientific notation outside. A non-finite number has no
+/// JSON form: it comes back as Rust writes it (`NaN`, `inf`); [`export_wpd`] never writes one.
+pub fn format_value(x: f64) -> String {
+    if !x.is_finite() {
+        return x.to_string();
+    }
+    let r = round_significant(x);
+    let sci = format!("{r:e}"); // shortest digits: "1.5e-7", "1e1"
+    let (mantissa, exp) = sci.split_once('e').expect("`{:e}` has an exponent");
+    let exp: i32 = exp.parse().expect("`{:e}` exponent is an integer");
+    if (-4..16).contains(&exp) {
+        let plain = format!("{r}"); // shortest digits, never an exponent
+        if plain.contains('.') {
+            plain
+        } else {
+            plain + ".0"
+        }
+    } else {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mantissa}e{sign}{:02}", exp.abs())
+    }
+}
+
+/// One exported Point: pixel, then rounded value.
+struct Row {
+    px: f64,
+    py: f64,
+    x: f64,
+    y: f64,
+}
+
+/// The Export of a Project: WPD 4.x JSON text (UTF-8, `\n` line ends, final newline).
+///
+/// Refused without a complete Calibration. Datasets without Points are left out; the Points of a
+/// Dataset are sorted by their (rounded) x value, ties in pick order.
+pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
+    let cal = &project.calibration;
+    // Validates the whole Calibration, with the precise reason (incomplete, same pixel, ...).
+    cal.to_value(0.0, 0.0)?;
+    let (x1, x2, y1, y2) = match (cal.x1, cal.x2, cal.y1, cal.y2) {
+        (Some(x1), Some(x2), Some(y1), Some(y2)) => (x1, x2, y1, y2),
+        _ => return Err(CalibrationError::Incomplete.into()),
+    };
+
+    let mut datasets: Vec<(&str, Vec<Row>)> = Vec::new();
+    let mut names = HashSet::new();
+    for d in project.datasets.iter().filter(|d| !d.points.is_empty()) {
+        if d.name.trim().is_empty() || !names.insert(d.name.as_str()) {
+            return Err(ExportError::DatasetName(d.name.clone()));
+        }
+        let mut rows = Vec::with_capacity(d.points.len());
+        for (i, p) in d.points.iter().enumerate() {
+            let (x, y) = cal.to_value(p.px, p.py)?;
+            let finite = [p.px, p.py, x, y].iter().all(|n| n.is_finite());
+            if !finite {
+                return Err(ExportError::NotFinite {
+                    dataset: d.name.clone(),
+                    point: i,
+                });
+            }
+            rows.push(Row {
+                px: p.px,
+                py: p.py,
+                x: round_significant(x),
+                y: round_significant(y),
+            });
+        }
+        // Stable: equal x keep their pick order.
+        rows.sort_by(|a, b| a.x.total_cmp(&b.x));
+        datasets.push((d.name.as_str(), rows));
+    }
+
+    let n = format_value;
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"version\": [{}, {}],\n",
+        WPD_VERSION[0], WPD_VERSION[1]
+    ));
+    out.push_str("  \"axesColl\": [\n    {\n");
+    out.push_str(&format!("      \"name\": {},\n", json_string(AXES_NAME)));
+    out.push_str("      \"type\": \"XYAxes\",\n");
+    out.push_str(&format!(
+        "      \"isLogX\": {},\n",
+        cal.x_scale == AxisScale::Log10
+    ));
+    out.push_str(&format!(
+        "      \"isLogY\": {},\n",
+        cal.y_scale == AxisScale::Log10
+    ));
+    out.push_str("      \"noRotation\": true,\n");
+    out.push_str("      \"calibrationPoints\": [\n");
+    // WPD's convention: X points carry (their x, Y1's y), Y points (X1's x, their y).
+    let cps = [
+        (x1, x1.value, y1.value),
+        (x2, x2.value, y1.value),
+        (y1, x1.value, y1.value),
+        (y2, x1.value, y2.value),
+    ];
+    for (i, (p, dx, dy)) in cps.iter().enumerate() {
+        out.push_str(&format!(
+            "        {{\"px\": {}, \"py\": {}, \"dx\": {}, \"dy\": {}}}{}\n",
+            n(p.px),
+            n(p.py),
+            n(*dx),
+            n(*dy),
+            comma(i, cps.len())
+        ));
+    }
+    out.push_str("      ]\n    }\n  ],\n");
+    if datasets.is_empty() {
+        out.push_str("  \"datasetColl\": []\n");
+    } else {
+        out.push_str("  \"datasetColl\": [\n");
+        for (i, (name, rows)) in datasets.iter().enumerate() {
+            out.push_str("    {\n");
+            out.push_str(&format!("      \"name\": {},\n", json_string(name)));
+            out.push_str(&format!(
+                "      \"axesName\": {},\n",
+                json_string(AXES_NAME)
+            ));
+            out.push_str("      \"data\": [\n");
+            for (j, r) in rows.iter().enumerate() {
+                out.push_str(&format!(
+                    "        {{\"x\": {}, \"y\": {}, \"value\": [{}, {}]}}{}\n",
+                    n(r.px),
+                    n(r.py),
+                    n(r.x),
+                    n(r.y),
+                    comma(j, rows.len())
+                ));
+            }
+            out.push_str("      ]\n");
+            out.push_str(&format!("    }}{}\n", comma(i, datasets.len())));
+        }
+        out.push_str("  ]\n");
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
+fn comma(i: usize, len: usize) -> &'static str {
+    if i + 1 < len { "," } else { "" }
+}
+
+fn json_string(s: &str) -> String {
+    serde_json::to_string(s).expect("a string serialises")
+}
+
+/// Lowercase ASCII letters and digits, every other run of characters one `-`, none at either end:
+/// `Fig. 35` → `fig-35`. Empty when `text` has no ASCII letter or digit.
+pub fn slug(text: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            if dash && !out.is_empty() {
+                out.push('-');
+            }
+            dash = false;
+            out.push(c.to_ascii_lowercase());
+        } else {
+            dash = true;
+        }
+    }
+    out
+}
+
+/// Base name of the Export and the Overlay: the slug of the figure name, else of the Project name,
+/// else `export`. Always a plain file name (no spaces, no path separator, no leading dot).
+pub fn export_name(project: &Project) -> String {
+    let figure = project.metadata.figure.as_deref().map(slug);
+    figure
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(slug(&project.name)).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| FALLBACK_NAME.to_string())
+}
+
+/// File name of the Export: `<export_name>.json`.
+pub fn export_file_name(project: &Project) -> String {
+    format!("{}.json", export_name(project))
+}
+
+/// Write the Export into `folder` (normally the Project folder) as [`export_file_name`],
+/// replacing an earlier one; returns its path.
+pub fn save_export(project: &Project, folder: &Path) -> Result<PathBuf, ExportError> {
+    let text = export_wpd(project)?;
+    let path = folder.join(export_file_name(project));
+    fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// The arguments of `literarthur digitise` for this Project's Export at `export_path`, starting
+/// with `literarthur`, `digitise`: the paper (`<paper>` when unset), the file, then one option per
+/// metadata field that is set (`--page`, `--type`, `--x`, `--x-unit`, `--y-unit`, `--figure`,
+/// `--source`, `--note`, `--snap-x`…). A blank text field counts as unset. A value starting with
+/// `-` goes in one `--name=value` argument, so it is not read as an option.
+pub fn digitise_args(project: &Project, export_path: &Path) -> Vec<String> {
+    let m = &project.metadata;
+    let mut args = vec![
+        "literarthur".to_string(),
+        "digitise".to_string(),
+        text(&m.paper).unwrap_or("<paper>").to_string(),
+        export_path.to_string_lossy().into_owned(),
+    ];
+    let mut opt = |name: &str, value: Option<String>| {
+        if let Some(v) = value {
+            if v.starts_with('-') {
+                args.push(format!("--{name}={v}"));
+            } else {
+                args.push(format!("--{name}"));
+                args.push(v);
+            }
+        }
+    };
+    opt("page", m.page.map(|p| p.to_string()));
+    opt("type", m.record_type.map(|t| t.as_str().to_string()));
+    opt("x", m.x_condition.map(|c| c.as_str().to_string()));
+    opt("x-unit", text(&m.x_unit).map(str::to_string));
+    opt("y-unit", text(&m.y_unit).map(str::to_string));
+    opt("figure", text(&m.figure).map(str::to_string));
+    opt("source", m.source.map(|s| s.as_str().to_string()));
+    opt("note", text(&m.note).map(str::to_string));
+    for x in &m.snap_x {
+        opt("snap-x", Some(x.to_string()));
+    }
+    args
+}
+
+/// A text field, `None` when unset or blank.
+fn text(v: &Option<String>) -> Option<&str> {
+    v.as_deref().filter(|s| !s.trim().is_empty())
+}
+
+/// [`digitise_args`] as one line to paste into a POSIX shell or PowerShell (see [`shell_quote`]).
+pub fn digitise_command(project: &Project, export_path: &Path) -> String {
+    digitise_args(project, export_path)
+        .iter()
+        .map(|a| shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An argument as a POSIX shell and PowerShell both read it: bare when it holds only
+/// `A-Za-z0-9 _ . / \ : + - =`; else in single quotes; holding a single quote (`'`, or one of the
+/// curly ones PowerShell also reads as quotes, U+2018 to U+201B), in double quotes when nothing in
+/// it is special there (`" $ \` \ !`, and the curly double quotes U+201C to U+201E); else POSIX
+/// quoting (`'\''`), which PowerShell does not read.
+pub fn shell_quote(arg: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_./\\:+-=".contains(c);
+    if !arg.is_empty() && arg.chars().all(safe) {
+        return arg.to_string();
+    }
+    let single_quote = |c: char| c == '\'' || ('\u{2018}'..='\u{201B}').contains(&c);
+    if !arg.chars().any(single_quote) {
+        return format!("'{arg}'");
+    }
+    let special = |c: char| "\"$`\\!".contains(c) || ('\u{201C}'..='\u{201E}').contains(&c);
+    if !arg.chars().any(special) {
+        return format!("\"{arg}\"");
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::{CalibrationPoint, CalibrationSlot::*};
+    use crate::metadata::{RecordType, Source, XCondition};
+    use serde_json::Value;
+
+    fn cp(px: f64, py: f64, value: f64) -> CalibrationPoint {
+        CalibrationPoint { px, py, value }
+    }
+
+    /// X linear: pixel 100 -> 0, 500 -> 100; Y log10: pixel 400 -> 0.01, 100 -> 10.
+    fn project() -> Project {
+        let mut p = Project::new("my fig");
+        let c = &mut p.calibration;
+        c.set_y_scale(AxisScale::Log10).unwrap();
+        c.set_point(X1, cp(100.0, 420.0, 0.0)).unwrap();
+        c.set_point(X2, cp(500.0, 420.0, 100.0)).unwrap();
+        c.set_point(Y1, cp(80.0, 400.0, 0.01)).unwrap();
+        c.set_point(Y2, cp(80.0, 100.0, 10.0)).unwrap();
+        let oh = p.add_dataset("OH").unwrap();
+        p.add_point(oh, 300.0, 200.0).unwrap(); // (50, 1)
+        p.add_point(oh, 150.5, 250.25).unwrap();
+        p.add_point(oh, 300.0, 300.0).unwrap(); // tie on x = 50, picked later
+        p.add_dataset("empty").unwrap();
+        let h = p.add_dataset("H2O2 \"q\"").unwrap();
+        p.add_point(h, 420.3, 130.7).unwrap();
+        p
+    }
+
+    #[test]
+    fn rounds_to_six_significant_digits_as_floats() {
+        let cases = [
+            (10.0, "10.0"),
+            (0.0, "0.0"),
+            (-0.0, "0.0"),
+            (1.0, "1.0"),
+            (-3.0, "-3.0"),
+            (0.1234567, "0.123457"),
+            (1.5e-7, "1.5e-07"),
+            (1.23456789e-5, "1.23457e-05"),
+            (0.0001, "0.0001"),
+            (123456.7, "123457.0"),
+            (1234567.0, "1234570.0"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (-2.5e300, "-2.5e+300"),
+            (99.999996, "100.0"),
+            (0.30000000000000004, "0.3"),
+            (5e-324, "5e-324"),
+        ];
+        for (x, want) in cases {
+            assert_eq!(format_value(x), want, "{x:e}");
+            // Always a JSON float, and stable when re-read.
+            let v: Value = serde_json::from_str(want).unwrap();
+            assert!(v.is_f64(), "{want} parses as a float");
+            assert_eq!(format_value(v.as_f64().unwrap()), want);
+        }
+    }
+
+    #[test]
+    fn non_finite_numbers_do_not_panic() {
+        assert_eq!(format_value(f64::NAN), "NaN");
+        assert_eq!(format_value(f64::INFINITY), "inf");
+        assert!(round_significant(f64::NEG_INFINITY).is_infinite());
+    }
+
+    #[test]
+    fn rounding_is_idempotent() {
+        let mut x = 1.234_567_891e-12;
+        while x < 1e14 {
+            let r = round_significant(x);
+            assert_eq!(round_significant(r), r);
+            assert!(((r - x) / x).abs() <= 5e-6, "{x} {r}");
+            x *= 7.3;
+        }
+    }
+
+    #[test]
+    fn export_has_the_wpd_shape() {
+        let text = export_wpd(&project()).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["version"], serde_json::json!([4, 2]));
+        let axes = v["axesColl"].as_array().unwrap();
+        assert_eq!(axes.len(), 1);
+        let a = &axes[0];
+        assert_eq!(a["type"], "XYAxes");
+        assert_eq!(a["name"], "XY");
+        assert_eq!(a["isLogX"], false);
+        assert_eq!(a["isLogY"], true);
+        let cps = a["calibrationPoints"].as_array().unwrap();
+        assert_eq!(cps.len(), 4);
+        for c in cps {
+            for k in ["px", "py", "dx", "dy"] {
+                assert!(c[k].is_f64(), "{k} in {c}");
+            }
+        }
+        assert_eq!(cps[1]["px"].as_f64(), Some(500.0));
+        assert_eq!(cps[1]["dx"].as_f64(), Some(100.0));
+        assert_eq!(cps[3]["py"].as_f64(), Some(100.0));
+        assert_eq!(cps[3]["dy"].as_f64(), Some(10.0));
+
+        let ds = v["datasetColl"].as_array().unwrap();
+        let names: Vec<&str> = ds.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["OH", "H2O2 \"q\""], "the empty dataset is left out");
+        for d in ds {
+            assert_eq!(d["axesName"], "XY");
+            for p in d["data"].as_array().unwrap() {
+                assert!(p["x"].is_f64() && p["y"].is_f64());
+                let value = p["value"].as_array().unwrap();
+                assert_eq!(value.len(), 2);
+                assert!(value.iter().all(Value::is_f64), "floats only: {p}");
+            }
+        }
+        // Sorted by x, the tie at x = 50 in pick order (y = 1 picked before y ~ 0.1).
+        let oh: Vec<(f64, f64)> = ds[0]["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["value"][0].as_f64().unwrap(),
+                    p["value"][1].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(oh.len(), 3);
+        assert_eq!(oh[0].0, 12.625);
+        assert_eq!(oh[1], (50.0, 1.0));
+        assert_eq!(oh[2].0, 50.0);
+        assert_eq!(oh[2].1, round_significant(10f64.powf(-1.0)));
+        assert!(text.contains("\"value\": [50.0, 1.0]"), "{text}");
+        assert!(text.ends_with("}\n") && !text.contains('\r'));
+    }
+
+    #[test]
+    fn export_matches_the_project_values() {
+        let p = project();
+        let v: Value = serde_json::from_str(&export_wpd(&p).unwrap()).unwrap();
+        let first = &v["datasetColl"][0]["data"][0];
+        let (x, y) = p.point_value(0, 1).unwrap();
+        assert_eq!(first["value"][0].as_f64(), Some(round_significant(x)));
+        assert_eq!(first["value"][1].as_f64(), Some(round_significant(y)));
+        assert_eq!(first["x"].as_f64(), Some(150.5));
+        assert_eq!(first["y"].as_f64(), Some(250.25));
+    }
+
+    #[test]
+    fn export_is_byte_identical_and_survives_save_and_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("fig.png");
+        image::RgbImage::new(4, 4).save(&src).unwrap();
+        let (mut p, folder) = Project::create(&src, tmp.path()).unwrap();
+        let q = project();
+        p.calibration = q.calibration.clone();
+        p.datasets = q.datasets.clone();
+        // Awkward pixels: binary fractions and long decimals.
+        p.add_point(0, 0.1 + 0.2, 1.0 / 3.0 + 200.0).unwrap();
+        p.add_point(0, 123.456_789_012_345_6, 333.333_333_333_333_3)
+            .unwrap();
+        let first = export_wpd(&p).unwrap();
+        assert_eq!(export_wpd(&p).unwrap(), first);
+        p.save(&folder).unwrap();
+        let reopened = Project::open(&folder).unwrap();
+        assert_eq!(reopened, p);
+        assert_eq!(export_wpd(&reopened).unwrap(), first);
+        let path = save_export(&reopened, &folder).unwrap();
+        assert_eq!(path, folder.join("fig.json"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn export_needs_a_complete_calibration() {
+        let mut p = project();
+        p.calibration.clear_point(Y2);
+        assert!(matches!(
+            export_wpd(&p),
+            Err(ExportError::Calibration(CalibrationError::Incomplete))
+        ));
+        let mut p = project();
+        p.calibration.x2 = p.calibration.x1; // hand-edited project file
+        assert!(matches!(
+            export_wpd(&p),
+            Err(ExportError::Calibration(CalibrationError::SamePixel))
+        ));
+        let e = export_wpd(&Project::new("x")).unwrap_err();
+        assert!(e.to_string().contains("incomplete"), "{e}");
+    }
+
+    #[test]
+    fn export_without_points_has_an_empty_dataset_list() {
+        let mut p = project();
+        p.datasets.clear();
+        let v: Value = serde_json::from_str(&export_wpd(&p).unwrap()).unwrap();
+        assert_eq!(v["datasetColl"], serde_json::json!([]));
+        assert_eq!(v["axesColl"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn export_refuses_values_it_cannot_write() {
+        let mut p = project();
+        p.add_point(0, 300.0, -1e6).unwrap(); // 10^(3333) overflows on the log axis
+        assert!(matches!(
+            export_wpd(&p),
+            Err(ExportError::NotFinite { ref dataset, point: 3 }) if dataset == "OH"
+        ));
+        let mut p = project();
+        p.datasets[2].name = "OH".into(); // hand-edited duplicate
+        assert!(matches!(export_wpd(&p), Err(ExportError::DatasetName(n)) if n == "OH"));
+        let mut p = project();
+        p.datasets[0].name = " ".into();
+        assert!(matches!(export_wpd(&p), Err(ExportError::DatasetName(_))));
+        // A duplicate name on an empty (left out) dataset does not matter.
+        let mut p = project();
+        p.datasets[1].name = "OH".into();
+        assert!(export_wpd(&p).is_ok());
+    }
+
+    #[test]
+    fn slug_and_export_name() {
+        assert_eq!(slug("Fig. 35"), "fig-35");
+        assert_eq!(slug("  Figure 3(b) – inset "), "figure-3-b-inset");
+        assert_eq!(slug("Fig.S2a"), "fig-s2a");
+        assert_eq!(slug("..."), "");
+        let mut p = Project::new("My Scan 2");
+        assert_eq!(export_name(&p), "my-scan-2");
+        p.metadata.figure = Some("Fig. 35".into());
+        assert_eq!(export_name(&p), "fig-35");
+        assert_eq!(export_file_name(&p), "fig-35.json");
+        p.metadata.figure = Some(" – ".into());
+        assert_eq!(export_name(&p), "my-scan-2");
+        p.name = "图".into();
+        assert_eq!(export_name(&p), "export");
+    }
+
+    #[test]
+    fn digitise_command_uses_the_metadata_that_is_set() {
+        let mut p = Project::new("fig");
+        let path = Path::new("out/fig-35.json");
+        assert_eq!(
+            digitise_command(&p, path),
+            "literarthur digitise '<paper>' out/fig-35.json"
+        );
+        let m = &mut p.metadata;
+        m.paper = Some("Smith_2020".into());
+        m.page = Some(7);
+        m.source = Some(Source::Si);
+        m.figure = Some("Fig. 35".into());
+        m.record_type = Some(RecordType::Gvalue);
+        m.x_condition = Some(XCondition::DoseRate);
+        m.x_unit = Some("Gy/s".into());
+        m.y_unit = Some("molecules/100 eV".into());
+        m.note = Some("read-off ±2 %, Smith's fit".into());
+        m.snap_x = vec![1.0, 0.5, -2.0];
+        assert_eq!(
+            digitise_command(&p, Path::new("D:\\a b\\fig-35.json")),
+            "literarthur digitise Smith_2020 'D:\\a b\\fig-35.json' --page 7 --type gvalue \
+             --x dose_rate --x-unit Gy/s --y-unit 'molecules/100 eV' --figure 'Fig. 35' \
+             --source si --note \"read-off ±2 %, Smith's fit\" --snap-x 1 --snap-x 0.5 \
+             --snap-x=-2"
+        );
+        p.metadata.note = Some("-5 % systematic".into());
+        assert!(
+            digitise_args(&p, path).contains(&"--note=-5 % systematic".to_string()),
+            "a value starting with - is joined to its option"
+        );
+        let m = &mut p.metadata;
+        m.x_unit = Some("  ".into());
+        m.note = None;
+        m.snap_x.clear();
+        let args = digitise_args(&p, path);
+        assert!(!args.contains(&"--x-unit".to_string()) && !args.contains(&"--note".into()));
+        assert_eq!(
+            args[..4],
+            ["literarthur", "digitise", "Smith_2020", "out/fig-35.json"]
+        );
+    }
+
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(shell_quote("Gy/s"), "Gy/s");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("$x"), "'$x'");
+        assert_eq!(shell_quote("it's"), "\"it's\"");
+        assert_eq!(shell_quote("it's $5"), "'it'\\''s $5'");
+        assert_eq!(shell_quote("--snap-x=-2"), "--snap-x=-2");
+        assert_eq!(shell_quote("Smith\u{2019}s fit"), "\"Smith\u{2019}s fit\"");
+        assert_eq!(shell_quote("\u{201C}a\u{201D}"), "'\u{201C}a\u{201D}'");
+    }
+}
