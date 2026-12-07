@@ -77,6 +77,19 @@ pub fn render_overlay(project: &Project, image: &RgbaImage) -> RgbaImage {
     let (ox, oy) = (f64::from(vx), f64::from(vy));
     let to_canvas = |px: f64, py: f64| (px - ox, py - oy);
 
+    draw_marks(&mut area, project, to_canvas);
+
+    compose_with_band(project, &area)
+}
+
+/// Draw the Datasets (polylines in x order, then markers on top) and the Calibration points
+/// (crosses with short tags) of `project` on `img`; `to_canvas` maps full-image pixels to
+/// positions on `img`. Shared by the Overlay and the Agent view.
+pub(crate) fn draw_marks(
+    img: &mut RgbaImage,
+    project: &Project,
+    to_canvas: impl Fn(f64, f64) -> (f64, f64),
+) {
     // Datasets: polyline in x order (stable), then the markers on top of every line.
     for (i, d) in project.datasets.iter().enumerate() {
         let colour = stored_colour(project, i);
@@ -90,7 +103,7 @@ pub fn render_overlay(project: &Project, image: &RgbaImage) -> RgbaImage {
         // on a reversed axis, which draws the same polyline).
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         for w in pts.windows(2) {
-            draw_line(&mut area, w[0], w[1], colour);
+            draw_line(img, w[0], w[1], colour);
         }
     }
     for (i, d) in project.datasets.iter().enumerate() {
@@ -101,7 +114,7 @@ pub fn render_overlay(project: &Project, image: &RgbaImage) -> RgbaImage {
             .filter(|p| p.px.is_finite() && p.py.is_finite())
         {
             let (cx, cy) = to_canvas(p.px, p.py);
-            draw_marker(&mut area, cx, cy, colour);
+            draw_marker(img, cx, cy, colour);
         }
     }
 
@@ -118,17 +131,15 @@ pub fn render_overlay(project: &Project, image: &RgbaImage) -> RgbaImage {
         }
         let (cx, cy) = to_canvas(p.px, p.py);
         let (cx, cy) = (cx.round() as i64, cy.round() as i64);
-        draw_cross(&mut area, cx, cy, cal_colour);
+        draw_cross(img, cx, cy, cal_colour);
         let tw = text_width(tag);
         let gap = CROSS_ARM + 4;
         let (tx, ty) = match slot {
             CalibrationSlot::X1 | CalibrationSlot::X2 => (cx - tw / 2, cy + gap),
             CalibrationSlot::Y1 | CalibrationSlot::Y2 => (cx - gap - tw, cy - th / 2),
         };
-        draw_text(&mut area, tx, ty, tag, cal_colour, true);
+        draw_text(img, tx, ty, tag, cal_colour, true);
     }
-
-    compose_with_band(project, &area)
 }
 
 const CAL_SLOTS: [(CalibrationSlot, &str); 4] = [
@@ -138,8 +149,8 @@ const CAL_SLOTS: [(CalibrationSlot, &str); 4] = [
     (CalibrationSlot::Y2, "Y2"),
 ];
 
-const WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
-const BLACK: Rgba<u8> = Rgba([0, 0, 0, 255]);
+pub(crate) const WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
+pub(crate) const BLACK: Rgba<u8> = Rgba([0, 0, 0, 255]);
 const BAND_PAD: i64 = 6;
 const ROW_H: i64 = 8 * TEXT_SCALE + 4;
 
@@ -230,13 +241,13 @@ pub fn save_overlay(project: &Project, folder: &Path) -> Result<PathBuf, IoError
     Ok(path)
 }
 
-fn put(img: &mut RgbaImage, x: i64, y: i64, c: Rgba<u8>) {
+pub(crate) fn put(img: &mut RgbaImage, x: i64, y: i64, c: Rgba<u8>) {
     if x >= 0 && y >= 0 && x < i64::from(img.width()) && y < i64::from(img.height()) {
         img.put_pixel(x as u32, y as u32, c);
     }
 }
 
-fn fill_rect(img: &mut RgbaImage, x: i64, y: i64, w: i64, h: i64, c: Rgba<u8>) {
+pub(crate) fn fill_rect(img: &mut RgbaImage, x: i64, y: i64, w: i64, h: i64, c: Rgba<u8>) {
     for yy in y..y + h {
         for xx in x..x + w {
             put(img, xx, yy, c);
@@ -340,13 +351,20 @@ fn glyph(ch: char) -> [u8; 8] {
     BASIC_FONTS.get(ch).unwrap_or([0; 8])
 }
 
-fn text_width(text: &str) -> i64 {
+pub(crate) fn text_width(text: &str) -> i64 {
     text.chars().count() as i64 * 8 * TEXT_SCALE
 }
 
 /// Text at [`TEXT_SCALE`], top-left at (x, y); with `outline`, a white 1px outline keeps it
 /// readable on the picture without a box hiding it.
-fn draw_text(img: &mut RgbaImage, x: i64, y: i64, text: &str, c: Rgba<u8>, outline: bool) {
+pub(crate) fn draw_text(
+    img: &mut RgbaImage,
+    x: i64,
+    y: i64,
+    text: &str,
+    c: Rgba<u8>,
+    outline: bool,
+) {
     if outline {
         for (dx, dy) in [
             (-1, 0),

@@ -12,6 +12,7 @@
 //!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
+pub mod agent_view;
 pub mod calibration;
 pub mod colours;
 pub mod export;
@@ -22,6 +23,7 @@ pub mod ops;
 pub mod overlay;
 pub mod project;
 
+pub use agent_view::{AgentViewError, AgentViewInfo, DEFAULT_MAX_SIZE, render_agent_view};
 pub use calibration::{
     AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
 };
