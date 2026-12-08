@@ -210,6 +210,30 @@
         "ticket": "06-tabs",
         "commit": "dac31a0"
       }
+    },
+    {
+      "at": "2026-12-08T10:24:04.724Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-live-mode-by-project.md",
+        "03-implement/07-live-mode-by-project/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-live-mode-by-project"
+      }
+    },
+    {
+      "at": "2026-12-08T10:45:31.888Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-live-mode-by-project/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-live-mode-by-project",
+        "commit": "e6b90f2"
+      }
     }
   ],
   "current_phase": "ship",
