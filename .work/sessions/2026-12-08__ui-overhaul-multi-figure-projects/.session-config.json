@@ -141,6 +141,30 @@
         "ticket": "03-figure-and-shared-metadata-operations",
         "commit": "a1caa0b"
       }
+    },
+    {
+      "at": "2026-12-08T17:40:58.813Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-csv-and-export-all.md",
+        "03-implement/04-csv-and-export-all/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-csv-and-export-all"
+      }
+    },
+    {
+      "at": "2026-12-08T17:45:03.482Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-csv-and-export-all/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-csv-and-export-all",
+        "commit": "95b5805"
+      }
     }
   ],
   "current_phase": "ship",
