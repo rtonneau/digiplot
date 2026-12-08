@@ -826,6 +826,7 @@ export component AppWindow inherits Window {
     callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
     callback canvas-drag-end(button: int, x: float, y: float, alt: bool);
     callback canvas-drag-cancel();
+    callback report-bug();
     callback canvas-moved(x: float, y: float);
     callback canvas-left();
     callback canvas-wheel(x: float, y: float, delta-y: float);
@@ -973,6 +974,10 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "About";
                 activated => { about.show(); }
+            }
+            MenuItem {
+                title: "Report a bug";
+                activated => { root.report-bug(); }
             }
         }
     }
@@ -1172,6 +1177,12 @@ export component AppWindow inherits Window {
                         text: "Fit";
                         enabled: root.has-project;
                         clicked => { root.fit-view(); canvas.take-focus(); }
+                    }
+                    Rectangle { width: 8px; }
+                    Text {
+                        text: root.cursor-info;
+                        vertical-alignment: center;
+                        color: Palette.foreground.transparentize(25%);
                     }
                 }
 
@@ -1850,11 +1861,6 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
-                }
-                Text {
-                    text: root.cursor-info;
-                    vertical-alignment: center;
-                    color: Palette.foreground.transparentize(25%);
                 }
                 Text {
                     text: root.has-project ? "Zoom " + round(root.zoom * 1000) / 10 + " %" : "";

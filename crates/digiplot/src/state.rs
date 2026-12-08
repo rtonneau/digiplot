@@ -1106,11 +1106,145 @@ pub fn point_rows(figure: &Figure, dataset: usize) -> Vec<PointRow> {
     }
 }
 
+/// A data value for the pointer readout: 4 significant digits, in scientific notation when
+/// |v| >= 1e4 or 0 < |v| < 1e-3 (`1.235e4`, `5.000e-4`).
+pub fn readout_value(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let sci = format!("{v:.3e}"); // rounded to 4 digits: the exponent is the final one
+    let exp: i32 = sci
+        .split_once('e')
+        .and_then(|(_, e)| e.parse().ok())
+        .expect("`{:e}` has an integer exponent");
+    if !(-3..4).contains(&exp) {
+        return sci;
+    }
+    let decimals = (3 - exp).max(0) as usize;
+    format!("{v:.decimals$}")
+}
+
+/// The pointer readout beside the mode buttons: `px X, Y` (whole pixels of the full image) and,
+/// with a complete Calibration (its Rotation correction included), `  x … y …`. Empty when the
+/// pointer is not over the image (`image` is None).
+pub fn readout_text(image: Option<(f64, f64)>, calibration: &Calibration) -> String {
+    let Some((x, y)) = image else {
+        return String::new();
+    };
+    let mut text = format!("px {}, {}", x.floor() as i64, y.floor() as i64);
+    if let Ok((vx, vy)) = calibration.to_value(x, y) {
+        text.push_str(&format!(
+            "  x {}  y {}",
+            readout_value(vx),
+            readout_value(vy)
+        ));
+    }
+    text
+}
+
+/// The GitHub page that opens a new issue.
+pub const REPORT_URL: &str = "https://github.com/rtonneau/digiplot/issues/new";
+
+/// Percent-encode `text` for a URL query value (everything but the unreserved characters).
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The URL of Help > Report a bug: an empty title and a body prefilled with the version, the OS
+/// and the last error message, if any.
+pub fn report_url(version: &str, os: &str, last_error: Option<&str>) -> String {
+    let mut body = format!("digiplot version: {version}\nOS: {os}\n");
+    if let Some(e) = last_error {
+        body.push_str(&format!("Last error: {e}\n"));
+    }
+    body.push_str("\nWhat happened:\n");
+    format!("{REPORT_URL}?title=&body={}", url_encode(&body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use CalibrationSlot::*;
     use digiplot_core::{AxisScale, History, Project};
+
+    #[test]
+    fn readout_off_image_is_empty() {
+        assert_eq!(readout_text(None, &Calibration::new()), "");
+    }
+
+    #[test]
+    fn readout_pixels_only_without_calibration() {
+        assert_eq!(
+            readout_text(Some((12.9, 34.2)), &Calibration::new()),
+            "px 12, 34"
+        );
+    }
+
+    fn calibrated() -> Calibration {
+        let mut cal = Calibration::new();
+        for (slot, px, py, v) in [
+            (X1, 0.0, 100.0, 0.0),
+            (X2, 100.0, 100.0, 10.0),
+            (Y1, 0.0, 100.0, 0.0),
+            (Y2, 0.0, 0.0, 1000.0),
+        ] {
+            cal.set_point(slot, CalibrationPoint { px, py, value: v })
+                .unwrap();
+        }
+        cal
+    }
+
+    #[test]
+    fn readout_calibrated_shows_values() {
+        // x = px / 10, y = 1000 - 10 * py
+        assert_eq!(
+            readout_text(Some((50.0, 50.0)), &calibrated()),
+            "px 50, 50  x 5.000  y 500.0"
+        );
+    }
+
+    #[test]
+    fn readout_scientific_both_ways() {
+        assert_eq!(readout_value(12346.0), "1.235e4");
+        assert_eq!(readout_value(-12346.0), "-1.235e4");
+        assert_eq!(readout_value(0.0005), "5.000e-4");
+        assert_eq!(readout_value(0.001), "0.001000");
+        assert_eq!(readout_value(9999.0), "9999");
+        assert_eq!(readout_value(9999.9), "1.000e4");
+        assert_eq!(readout_value(0.0), "0");
+        assert_eq!(readout_value(1.23456), "1.235");
+    }
+
+    #[test]
+    fn report_url_has_empty_title_and_encoded_body() {
+        let url = report_url("1.2.3", "windows x86_64", None);
+        assert!(url.starts_with("https://github.com/rtonneau/digiplot/issues/new?title=&body="));
+        assert!(
+            url.contains("digiplot%20version%3A%201.2.3") || url.contains("version%3A%201.2.3")
+        );
+        assert!(url.contains("OS%3A%20windows%20x86_64"));
+        assert!(!url.contains("Last%20error"));
+        assert!(!url.contains(' ') && !url.contains('\n'));
+    }
+
+    #[test]
+    fn report_url_includes_last_error_encoded() {
+        let url = report_url("1", "linux", Some("bad & worse: 100%"));
+        assert!(url.contains("Last%20error%3A%20bad%20%26%20worse%3A%20100%25"));
+        // Only the separator between title and body is a raw `&`.
+        assert_eq!(url.matches('&').count(), 1);
+    }
 
     fn ticks() -> DetectedAxes {
         let region = digiplot_core::CropRegion::new(0.0, 0.0, 400.0, 300.0).unwrap();

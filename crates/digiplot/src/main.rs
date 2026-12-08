@@ -152,6 +152,8 @@ struct App {
     config_dir: Option<PathBuf>,
     status: String,
     status_error: bool,
+    /// The last error message shown, for Help > Report a bug.
+    last_error: Option<String>,
     /// Texts last pushed to the four Calibration value fields. A field is set only when its text
     /// changes (or `force_cal_values`), so a refresh never overwrites what the user is typing.
     shown_cal_values: Option<[String; 4]>,
@@ -208,6 +210,7 @@ impl App {
             config_dir,
             status: String::new(),
             status_error: false,
+            last_error: None,
             shown_cal_values: None,
             force_cal_values: false,
             focus_cal_value: false,
@@ -376,6 +379,7 @@ impl App {
 
     fn error(&mut self, message: impl Into<String>) {
         self.status = message.into();
+        self.last_error = Some(self.status.clone());
         self.status_error = true;
     }
 
@@ -2030,18 +2034,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_image_info(format!("{} × {} px", p.image_width, p.image_height).into());
     ui.set_crop_info(crop_text(p.crop).into());
     ui.set_has_crop(p.crop.is_some());
-    ui.set_cursor_info(match app.cursor {
-        Some((x, y)) => match p.calibration.to_value(x, y) {
-            Ok((vx, vy)) => format!(
-                "px {x:.1}, py {y:.1} → x {}, y {}",
-                format_value(vx),
-                format_value(vy)
-            )
-            .into(),
-            Err(_) => format!("px {x:.1}, py {y:.1}").into(),
-        },
-        None => "".into(),
-    });
+    ui.set_cursor_info(state::readout_text(app.cursor, &p.calibration).into());
 
     // Canvas.
     let v = &s.view;
@@ -3059,6 +3052,16 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         c.update(move |ui, app| app.drag_start(ui, pan, button, (f64::from(x), f64::from(y))))
     });
     let c = ctx.clone();
+    ui.on_report_bug(move || {
+        c.update(|_, app| {
+            let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+            let url = state::report_url(env!("CARGO_PKG_VERSION"), &os, app.last_error.as_deref());
+            if let Err(e) = open_url(&url) {
+                app.error(format!("Could not open the browser: {e}"));
+            }
+        })
+    });
+    let c = ctx.clone();
     ui.on_canvas_moved(move |x, y| {
         c.update(move |_, app| app.pointer_moved((f64::from(x), f64::from(y))))
     });
@@ -3276,6 +3279,30 @@ fn main() -> Result<(), slint::PlatformError> {
         slint::Timer::single_shot(Duration::ZERO, move || c.open_folder(folder));
     }
     ui.run()
+}
+
+/// Open `url` in the default browser. No shell parses it (a `&` in the URL is safe).
+fn open_url(url: &str) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.spawn().map(|_| ())
 }
 
 #[cfg(test)]
