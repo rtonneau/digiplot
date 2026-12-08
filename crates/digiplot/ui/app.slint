@@ -8,7 +8,7 @@
 import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView, Slider } from "std-widgets.slint";
 
 // What a primary (left-button) press on the canvas does.
-export enum Mode { navigate, crop, calibrate, pick }
+export enum Mode { navigate, crop, calibrate, pick, zone }
 
 // A rectangle in image pixels.
 export struct ImageRect {
@@ -163,6 +163,18 @@ component ImageCanvas inherits Rectangle {
     in property <bool> panning;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // The Trace zones of the active Dataset: a translucent picture (green include, red exclude)
+    // covering `zone-rect` (image pixels).
+    in property <bool> zone-visible;
+    in property <image> zone-image;
+    in property <ImageRect> zone-rect;
+    // Zone mode: a ring of the brush's size under the pointer, in the colour of its mode
+    // (0 include, 1 exclude, 2 eraser); position and diameter in screen pixels.
+    in property <bool> brush-ring-visible;
+    in property <int> brush-index;
+    in property <length> brush-ring-x;
+    in property <length> brush-ring-y;
+    in property <length> brush-ring-size;
     // Marker size factor (Settings): scales the Points and Calibration crosses.
     in property <float> marker-scale: 1;
     // The Loupe: a square of loupe-size at (loupe-x, loupe-y) on the canvas, showing the image at
@@ -248,6 +260,15 @@ component ImageCanvas inherits Rectangle {
             image-fit: fill;
             image-rendering: root.zoom >= 3 ? pixelated : smooth;
         }
+        if root.zone-visible: Image {
+            x: root.len(root.zone-rect.x - root.region.x);
+            y: root.len(root.zone-rect.y - root.region.y);
+            width: root.len(root.zone-rect.width);
+            height: root.len(root.zone-rect.height);
+            source: root.zone-image;
+            image-fit: fill;
+            image-rendering: root.zoom >= 3 ? pixelated : smooth;
+        }
     }
 
     // Crop mode: dim the image outside the Crop region (top, bottom, left, right) and outline it.
@@ -313,6 +334,17 @@ component ImageCanvas inherits Rectangle {
         border-width: 1px;
         border-color: #00a2ff;
         background: #00a2ff30;
+    }
+
+    // The brush: a ring of its size under the pointer.
+    if root.has-image && root.brush-ring-visible: Rectangle {
+        x: root.brush-ring-x - root.brush-ring-size / 2;
+        y: root.brush-ring-y - root.brush-ring-size / 2;
+        width: root.brush-ring-size;
+        height: root.brush-ring-size;
+        border-radius: root.brush-ring-size / 2;
+        border-width: 2px;
+        border-color: root.brush-index == 0 ? #00d040 : root.brush-index == 1 ? #ff3030 : #ffffff;
     }
 
     keys := FocusScope {
@@ -421,6 +453,15 @@ component ImageCanvas inherits Rectangle {
                 width: root.llen(root.image-width);
                 height: root.llen(root.image-height);
                 source: root.source;
+                image-fit: fill;
+                image-rendering: root.loupe-zoom >= 3 ? pixelated : smooth;
+            }
+            if root.zone-visible: Image {
+                x: root.llen(root.zone-rect.x - root.region.x);
+                y: root.llen(root.zone-rect.y - root.region.y);
+                width: root.llen(root.zone-rect.width);
+                height: root.llen(root.zone-rect.height);
+                source: root.zone-image;
                 image-fit: fill;
                 image-rendering: root.loupe-zoom >= 3 ? pixelated : smooth;
             }
@@ -632,6 +673,17 @@ export component AppWindow inherits Window {
     in property <ImageRect> crop;
     in property <bool> rubber-visible;
     in property <ImageRect> rubber;
+    in property <bool> zone-visible;
+    in property <image> zone-image;
+    in property <ImageRect> zone-rect;
+    in property <bool> brush-ring-visible;
+    in property <length> brush-ring-x;
+    in property <length> brush-ring-y;
+    in property <length> brush-ring-size;
+    in property <int> brush-index;
+    in-out property <float> brush-radius: 10;
+    in property <bool> has-zones;
+    in property <string> zone-info;
     in property <bool> panning;
     in property <string> cursor-info;
     in property <[PointMarker]> markers;
@@ -735,6 +787,9 @@ export component AppWindow inherits Window {
     callback redo();
     callback set-mode(Mode);
     callback clear-crop();
+    callback brush-choose(index: int);
+    callback brush-radius-set(value: float);
+    callback clear-zones();
     callback fit-view();
     callback canvas-resized();
     callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
@@ -922,6 +977,12 @@ export component AppWindow inherits Window {
                 enabled: root.has-project;
                 clicked => { root.set-mode(Mode.pick); canvas.take-focus(); }
             }
+            Button {
+                text: "Zone";
+                primary: root.mode == Mode.zone;
+                enabled: root.has-project;
+                clicked => { root.set-mode(Mode.zone); canvas.take-focus(); }
+            }
             Rectangle { width: 8px; }
             Button {
                 text: "Clear crop";
@@ -952,6 +1013,14 @@ export component AppWindow inherits Window {
                 crop: root.crop;
                 rubber-visible: root.rubber-visible;
                 rubber: root.rubber;
+                zone-visible: root.zone-visible;
+                zone-image: root.zone-image;
+                zone-rect: root.zone-rect;
+                brush-ring-visible: root.brush-ring-visible;
+                brush-index: root.brush-index;
+                brush-ring-x: root.brush-ring-x;
+                brush-ring-y: root.brush-ring-y;
+                brush-ring-size: root.brush-ring-size;
                 panning: root.panning;
                 markers: root.markers;
                 crosses: root.crosses;
@@ -1173,6 +1242,62 @@ export component AppWindow inherits Window {
                                 text: Math.round(root.trace-tolerance);
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
+                            }
+                        }
+                        Hint { text: "Trace zone of the active Dataset (paint on the image)"; }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Button {
+                                text: "Include";
+                                primary: root.mode == Mode.zone && root.brush-index == 0;
+                                enabled: root.has-dataset;
+                                clicked => { root.brush-choose(0); canvas.take-focus(); }
+                            }
+                            Button {
+                                text: "Exclude";
+                                primary: root.mode == Mode.zone && root.brush-index == 1;
+                                enabled: root.has-dataset;
+                                clicked => { root.brush-choose(1); canvas.take-focus(); }
+                            }
+                            Button {
+                                text: "Eraser";
+                                primary: root.mode == Mode.zone && root.brush-index == 2;
+                                enabled: root.has-dataset;
+                                clicked => { root.brush-choose(2); canvas.take-focus(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "Radius";
+                                vertical-alignment: center;
+                            }
+                            Slider {
+                                horizontal-stretch: 1;
+                                minimum: 1;
+                                maximum: 100;
+                                value <=> root.brush-radius;
+                                enabled: root.has-dataset;
+                                changed value => { root.brush-radius-set(self.value); }
+                                released(v) => { canvas.take-focus(); }
+                            }
+                            Text {
+                                width: 34px;
+                                text: Math.round(root.brush-radius);
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Hint {
+                                horizontal-stretch: 1;
+                                text: root.zone-info;
+                            }
+                            Button {
+                                text: "Clear zones";
+                                enabled: root.has-dataset && root.has-zones;
+                                clicked => { root.clear-zones(); canvas.take-focus(); }
                             }
                         }
                         Hint { text: "Colour of the active Dataset"; }

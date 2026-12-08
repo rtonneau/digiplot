@@ -6,7 +6,7 @@
 //! `screen = image * zoom + offset`; the Crop region only changes what is shown and what
 //! [`View::fit`] frames, never the mapping's space.
 
-use digiplot_core::CropRegion;
+use digiplot_core::{CropRegion, ZoneCell, ZoneMask};
 
 /// Smallest and largest zoom (screen pixels per image pixel).
 pub const MIN_ZOOM: f64 = 0.01;
@@ -274,9 +274,80 @@ impl View {
     }
 }
 
+/// Translucent colours of the Trace zone overlay (RGBA): green where Auto-trace searches,
+/// red where it never does.
+pub const ZONE_INCLUDE_RGBA: [u8; 4] = [0, 190, 60, 110];
+pub const ZONE_EXCLUDE_RGBA: [u8; 4] = [230, 30, 30, 110];
+
+/// The Trace zones of a [`ZoneMask`] as an RGBA picture of its region, one pixel per image pixel
+/// (open pixels transparent), placed at `region` in image pixels. `None` for an empty region or
+/// one with no included or excluded pixel.
+pub fn zone_overlay(mask: &ZoneMask) -> Option<(Rect, Vec<u8>)> {
+    let (x0, y0, w, h) = mask.region();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut pixels = vec![0u8; w * h * 4];
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            let rgba = match mask.cell(x0 + x, y0 + y) {
+                ZoneCell::Include => ZONE_INCLUDE_RGBA,
+                ZoneCell::Exclude => ZONE_EXCLUDE_RGBA,
+                ZoneCell::Open => continue,
+            };
+            let at = (y * w + x) * 4;
+            pixels[at..at + 4].copy_from_slice(&rgba);
+            any = true;
+        }
+    }
+    any.then(|| (Rect::new(x0 as f64, y0 as f64, w as f64, h as f64), pixels))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_zone_overlay_paints_include_green_and_exclude_red_over_the_crop_region() {
+        use digiplot_core::{Point, ZoneMode, ZoneShape, ZoneStamp, rasterise_zones};
+        let rect = |mode, x| ZoneStamp {
+            mode,
+            shape: ZoneShape::Rect {
+                x,
+                y: 2.0,
+                width: 2.0,
+                height: 2.0,
+            },
+        };
+        let crop = CropRegion::new(2.0, 1.0, 6.0, 5.0).unwrap();
+        let zones = [rect(ZoneMode::Include, 2.0), rect(ZoneMode::Exclude, 5.0)];
+        let mask = rasterise_zones(&zones, Some(crop), 10, 8);
+        let (at, pixels) = zone_overlay(&mask).unwrap();
+        assert_eq!(at, Rect::new(2.0, 1.0, 6.0, 5.0));
+        assert_eq!(pixels.len(), 6 * 5 * 4);
+        let pixel = |x: usize, y: usize| {
+            let i = ((y - 1) * 6 + (x - 2)) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(pixel(2, 2), ZONE_INCLUDE_RGBA);
+        assert_eq!(pixel(3, 3), ZONE_INCLUDE_RGBA);
+        assert_eq!(pixel(5, 2), ZONE_EXCLUDE_RGBA);
+        assert_eq!(pixel(4, 2), [0, 0, 0, 0]);
+        assert_eq!(pixel(7, 5), [0, 0, 0, 0]);
+
+        // An erase over the include leaves it open; with nothing left there is no overlay.
+        let erase = ZoneStamp {
+            mode: ZoneMode::Erase,
+            shape: ZoneShape::Stroke {
+                points: vec![Point { px: 0.0, py: 0.0 }, Point { px: 9.0, py: 7.0 }],
+                radius: 20.0,
+            },
+        };
+        let mask = rasterise_zones(&[zones[0].clone(), erase], Some(crop), 10, 8);
+        assert!(zone_overlay(&mask).is_none());
+        assert!(zone_overlay(&rasterise_zones(&[], None, 10, 8)).is_none());
+    }
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9

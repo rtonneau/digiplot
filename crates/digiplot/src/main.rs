@@ -37,11 +37,14 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
-use digiplot_core::{ColourMetric, TraceKind};
+use digiplot_core::{ColourMetric, TraceKind, ZoneMode, ZoneStamp, rasterise_zones};
 use settings::{MarkerSize, Settings};
-use state::{Action, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name};
+use state::{
+    Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name,
+};
 use view::{
     DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, View, loupe_visible, wheel_factor,
+    zone_overlay,
 };
 
 slint::include_modules!();
@@ -137,10 +140,26 @@ fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     }
 }
 
+/// What the Trace zone overlay shown in the window was drawn from: the active Dataset's stamps
+/// (and the stroke being painted) over the Crop region. The picture is rebuilt only when this
+/// changes.
+#[derive(Debug, Clone, PartialEq)]
+struct ZoneView {
+    dataset: usize,
+    stamps: Vec<ZoneStamp>,
+    crop: Option<CropRegion>,
+}
+
 struct App {
     session: Option<Session>,
     mode: state::Mode,
     drag: Drag,
+    /// The Trace zone brush of Zone mode (not part of the Project).
+    brush: Brush,
+    /// The zone overlay last pushed to the window (`None`: none shown).
+    shown_zones: Option<ZoneView>,
+    /// Brush radius last pushed to the slider: set again only when it changes.
+    shown_brush_radius: Option<f64>,
     /// Alt was held at the last button release: a Calibration click then does not snap.
     alt: bool,
     /// Image pixel under the pointer, if it is over the shown region.
@@ -202,6 +221,9 @@ impl App {
             session: None,
             mode: state::Mode::Navigate,
             drag: Drag::None,
+            brush: Brush::default(),
+            shown_zones: None,
+            shown_brush_radius: None,
             alt: false,
             cursor: None,
             pointer: None,
@@ -604,6 +626,7 @@ impl App {
             active: self.selection.active,
             placing: self.placing(),
             marker_scale: self.settings.marker_size.scale(),
+            brush: self.brush,
         };
         let (drag, action) = Drag::press(&scene, pan, button, at);
         self.drag = drag;
@@ -636,8 +659,9 @@ impl App {
             active: self.selection.active,
             placing: self.placing(),
             marker_scale: self.settings.marker_size.scale(),
+            brush: self.brush,
         };
-        let (drag, action) = self.drag.release(&scene, button, at);
+        let (drag, action) = std::mem::take(&mut self.drag).release(&scene, button, at);
         self.drag = drag;
         self.apply(ui, action);
     }
@@ -678,6 +702,57 @@ impl App {
             Action::MoveCross { slot, to } => self.move_cross(slot, to),
             Action::Crop { start, end } => self.finish_crop(ui, start, end),
             Action::Outside => self.error("Click on the image."),
+            Action::NoDataset => self.error("No active Dataset: add or select one first."),
+            Action::Paint { dataset, stamp } => self.paint_zone(dataset, stamp),
+        }
+    }
+
+    /// A finished stroke: one Trace zone stamp on the Dataset through the shared Operation, so
+    /// it is one undo step.
+    fn paint_zone(&mut self, dataset: usize, stamp: ZoneStamp) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let what = match stamp.mode {
+            ZoneMode::Include => "include",
+            ZoneMode::Exclude => "exclude",
+            ZoneMode::Erase => "erase",
+        };
+        match state::add_zone_stamp(&mut s.history, dataset, stamp) {
+            Ok(outcome) => {
+                self.selection.normalise(s.project());
+                self.info(format!(
+                    "Painted {what} zone: {}. Ctrl+Z undoes it.",
+                    outcome.message
+                ));
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+    }
+
+    /// Choose the brush (`index`: Include, Exclude, Eraser) and paint with it.
+    fn set_brush(&mut self, ui: &AppWindow, index: i32) {
+        self.brush.mode = state::brush_mode(index);
+        self.set_mode(ui, state::Mode::Zone);
+        self.info(mode_hint(state::Mode::Zone));
+    }
+
+    fn set_brush_radius(&mut self, value: f64) {
+        self.brush.radius = state::slider_radius(value);
+    }
+
+    /// Remove every Trace zone of the active Dataset (one undo step).
+    fn clear_zones(&mut self) {
+        let Some(d) = self.selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        match state::clear_zone_stamps(&mut s.history, d) {
+            Ok(outcome) => self.info(format!("{}. Ctrl+Z undoes it.", outcome.message)),
+            Err(e) => self.error(format!("Refused: {e}")),
         }
     }
 
@@ -1244,6 +1319,7 @@ impl App {
         self.force_cal_values = true;
         self.clear_dataset_name = true;
         self.shown_fields = None;
+        self.shown_zones = None;
         self.frame(ui);
         self.info(message);
         self.remember_folder(&remembered);
@@ -1314,6 +1390,9 @@ fn mode_hint(mode: state::Mode) -> &'static str {
         state::Mode::Pick => {
             "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
         }
+        state::Mode::Zone => {
+            "Zone: drag to paint the active Dataset's Trace zone with the brush (green include, red exclude, Eraser removes either). Trace then searches only the included pixels, never the excluded ones."
+        }
     }
 }
 
@@ -1323,6 +1402,7 @@ fn ui_mode(mode: state::Mode) -> Mode {
         state::Mode::Crop => Mode::Crop,
         state::Mode::Calibrate => Mode::Calibrate,
         state::Mode::Pick => Mode::Pick,
+        state::Mode::Zone => Mode::Zone,
     }
 }
 
@@ -1332,6 +1412,7 @@ fn state_mode(mode: Mode) -> state::Mode {
         Mode::Crop => state::Mode::Crop,
         Mode::Calibrate => state::Mode::Calibrate,
         Mode::Pick => state::Mode::Pick,
+        Mode::Zone => state::Mode::Zone,
     }
 }
 
@@ -1499,6 +1580,91 @@ fn port_tag(port: Option<u16>) -> String {
         .unwrap_or_default()
 }
 
+/// The App state the zone overlay and brush depend on.
+struct ZoneInputs<'a> {
+    selection: &'a Selection,
+    drag: &'a Drag,
+    pointer: Option<(f64, f64)>,
+    mode: state::Mode,
+    brush: Brush,
+}
+
+/// The Trace zone overlay and brush of the window: the active Dataset's stamps (other Datasets'
+/// are hidden) plus the stroke being painted, rasterised over the Crop region into a picture
+/// that is rebuilt only when the stamps change.
+fn push_zones(
+    ui: &AppWindow,
+    s: &Session,
+    app: &ZoneInputs,
+    shown_zones: &mut Option<ZoneView>,
+    shown_radius: &mut Option<f64>,
+) {
+    let p = s.project();
+    let active = app.selection.active.filter(|d| *d < p.datasets.len());
+    ui.set_has_zones(active.is_some_and(|d| !p.datasets[d].zones.is_empty()));
+    ui.set_zone_info(
+        match active {
+            Some(d) if !p.datasets[d].zones.is_empty() => format!(
+                "{} zone stamps on {}: Trace uses them.",
+                p.datasets[d].zones.len(),
+                p.datasets[d].name
+            ),
+            Some(d) => format!(
+                "No zone on {}: Trace searches the whole region.",
+                p.datasets[d].name
+            ),
+            None => String::new(),
+        }
+        .into(),
+    );
+    let wanted = active.and_then(|d| {
+        let mut stamps = p.datasets[d].zones.clone();
+        if let Some((_, stroke)) = app.drag.painting().filter(|(g, _)| *g == d) {
+            stamps.push(stroke);
+        }
+        (!stamps.is_empty()).then_some(ZoneView {
+            dataset: d,
+            stamps,
+            crop: p.crop,
+        })
+    });
+    if wanted != *shown_zones {
+        let overlay = wanted.as_ref().and_then(|z| {
+            let (w, h) = s.image.dimensions();
+            zone_overlay(&rasterise_zones(&z.stamps, z.crop, w, h))
+        });
+        match overlay {
+            Some((at, pixels)) => {
+                let (w, h) = (at.width as u32, at.height as u32);
+                let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, w, h);
+                ui.set_zone_image(Image::from_rgba8(buffer));
+                ui.set_zone_rect(image_rect(at));
+                ui.set_zone_visible(true);
+            }
+            None => ui.set_zone_visible(false),
+        }
+        *shown_zones = wanted;
+    }
+
+    // The brush: its colour, radius and a ring of its size under the pointer.
+    ui.set_brush_index(state::brush_index(app.brush.mode));
+    if *shown_radius != Some(app.brush.radius) {
+        ui.set_brush_radius(app.brush.radius as f32);
+        *shown_radius = Some(app.brush.radius);
+    }
+    let v = &s.view;
+    let ring = app
+        .pointer
+        .filter(|&(x, y)| app.mode == state::Mode::Zone && !app.drag.is_panning() && v.shows(x, y))
+        .filter(|_| active.is_some());
+    ui.set_brush_ring_visible(ring.is_some());
+    if let Some((x, y)) = ring {
+        ui.set_brush_ring_x(x as f32);
+        ui.set_brush_ring_y(y as f32);
+        ui.set_brush_ring_size((2.0 * app.brush.radius * v.zoom()) as f32);
+    }
+}
+
 /// Copy the App's state into the window (everything but the image itself).
 fn push(ui: &AppWindow, app: &mut App) {
     ui.set_status(app.status.as_str().into());
@@ -1566,6 +1732,10 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_has_crop(false);
         ui.set_show_crop(false);
         ui.set_rubber_visible(false);
+        ui.set_zone_visible(false);
+        ui.set_has_zones(false);
+        ui.set_brush_ring_visible(false);
+        app.shown_zones = None;
         ui.set_can_undo(false);
         ui.set_can_redo(false);
         ui.set_cursor_info("".into());
@@ -1655,6 +1825,19 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_loupe_ix(l.image_x as f32);
         ui.set_loupe_iy(l.image_y as f32);
     }
+    push_zones(
+        ui,
+        s,
+        &ZoneInputs {
+            selection: &app.selection,
+            drag: &app.drag,
+            pointer: app.pointer,
+            mode: app.mode,
+            brush: app.brush,
+        },
+        &mut app.shown_zones,
+        &mut app.shown_brush_radius,
+    );
     sync(&app.models.markers, markers(p, &app.selection, &app.drag));
     sync(
         &app.models.crosses,
@@ -2170,6 +2353,14 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_set_mode(move |mode| c.update(move |ui, app| app.set_mode(ui, state_mode(mode))));
     let c = ctx.clone();
     ui.on_clear_crop(move || c.update(|ui, app| app.clear_crop(ui)));
+    let c = ctx.clone();
+    ui.on_brush_choose(move |index| c.update(move |ui, app| app.set_brush(ui, index)));
+    let c = ctx.clone();
+    ui.on_brush_radius_set(move |value| {
+        c.update(move |_, app| app.set_brush_radius(f64::from(value)))
+    });
+    let c = ctx.clone();
+    ui.on_clear_zones(move || c.update(|_, app| app.clear_zones()));
     let c = ctx.clone();
     ui.on_fit_view(move || {
         c.update(|ui, app| {

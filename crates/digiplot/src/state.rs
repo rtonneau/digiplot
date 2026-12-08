@@ -8,8 +8,9 @@
 //! image positions are pixels of the full source image (see [`View`]).
 
 use digiplot_core::{
-    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DetectedAxes, Metadata, Project,
-    ProjectError, TraceKind, export_order, format_value,
+    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, DetectedAxes,
+    History, Metadata, OpError, OpOutcome, Operation, Point, Project, ProjectError, TraceKind,
+    ZoneMode, ZoneShape, ZoneStamp, apply, export_order, format_value,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use digiplot_core::{
@@ -44,6 +45,91 @@ pub enum Mode {
     Calibrate,
     /// Left click adds a Point; a drag on a Point moves it; right click on one removes it.
     Pick,
+    /// Left drag paints the active Dataset's Trace zone with the [`Brush`].
+    Zone,
+}
+
+/// The Trace zone brush: what a stroke does (include, exclude, or erase either) and its radius
+/// in image pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Brush {
+    pub mode: ZoneMode,
+    pub radius: f64,
+}
+
+/// Radius of the brush at start, and the range of the slider, in image pixels.
+pub const DEFAULT_BRUSH_RADIUS: f64 = 10.0;
+pub const MIN_BRUSH_RADIUS: f64 = 1.0;
+pub const MAX_BRUSH_RADIUS: f64 = 100.0;
+
+impl Default for Brush {
+    fn default() -> Self {
+        Self {
+            mode: ZoneMode::Include,
+            radius: DEFAULT_BRUSH_RADIUS,
+        }
+    }
+}
+
+/// The brush mode of the panel's button `index` (Include, Exclude, Eraser); out of range reads
+/// as Include.
+pub fn brush_mode(index: i32) -> ZoneMode {
+    match index {
+        1 => ZoneMode::Exclude,
+        2 => ZoneMode::Erase,
+        _ => ZoneMode::Include,
+    }
+}
+
+/// The button index of a brush mode.
+pub fn brush_index(mode: ZoneMode) -> i32 {
+    match mode {
+        ZoneMode::Include => 0,
+        ZoneMode::Exclude => 1,
+        ZoneMode::Erase => 2,
+    }
+}
+
+/// A slider position as a brush radius: a whole number within the range.
+pub fn slider_radius(value: f64) -> f64 {
+    value.round().clamp(MIN_BRUSH_RADIUS, MAX_BRUSH_RADIUS)
+}
+
+/// The stamp of a finished stroke: the brush's mode and radius along `points`.
+pub fn stroke_stamp(brush: Brush, points: Vec<Point>) -> ZoneStamp {
+    ZoneStamp {
+        mode: brush.mode,
+        shape: ZoneShape::Stroke {
+            points,
+            radius: brush.radius,
+        },
+    }
+}
+
+/// Add a Trace zone stamp to a Dataset through the shared Operation: one undo step.
+pub fn add_zone_stamp(
+    history: &mut History,
+    dataset: usize,
+    stamp: ZoneStamp,
+) -> Result<OpOutcome, OpError> {
+    apply(
+        history,
+        Operation::AddZone {
+            dataset: DatasetRef::Index(dataset),
+            mode: stamp.mode,
+            shape: stamp.shape,
+        },
+    )
+}
+
+/// Remove every Trace zone stamp of a Dataset through the shared Operation: one undo step.
+pub fn clear_zone_stamps(history: &mut History, dataset: usize) -> Result<OpOutcome, OpError> {
+    apply(
+        history,
+        Operation::ClearZones {
+            dataset: DatasetRef::Index(dataset),
+        },
+    )
 }
 
 /// The Calibration points in the order they are set.
@@ -515,8 +601,9 @@ pub fn hit_cross(
 }
 
 /// The pointer drag in progress on the canvas.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum Drag {
+    #[default]
     None,
     /// Moving the image. It starts panning only once the pointer has moved more than
     /// [`CLICK_SLOP`] from `start`, so a right click (delete) does not nudge the view.
@@ -528,9 +615,7 @@ pub enum Drag {
     },
     /// A left press on empty canvas in Navigate, Pick or Calibrate mode: a click (deselect, add a
     /// Point, place the next point of a Calibration run) on release, or a pan once it moves.
-    Click {
-        start: (f64, f64),
-    },
+    Click { start: (f64, f64) },
     /// Dragging a Crop region from `start` to `current`, in image pixels so a wheel zoom during
     /// the drag keeps both corners on the image.
     Crop {
@@ -554,10 +639,20 @@ pub enum Drag {
         current: (f64, f64),
         moved: bool,
     },
+    /// Painting a Trace zone stroke on the Dataset `dataset`: the image positions the pointer
+    /// went through (on the shown region), added to the Dataset as one stamp on release.
+    Paint {
+        dataset: usize,
+        brush: Brush,
+        points: Vec<Point>,
+    },
 }
 
+/// A painted stroke adds a point once the pointer is this far (screen pixels) from the last.
+pub const PAINT_STEP: f64 = 2.0;
+
 /// What a press or release asks the App to do. Positions named `at`/`to` are image pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     None,
     SelectPoint {
@@ -593,6 +688,13 @@ pub enum Action {
     },
     /// A click (Pick or Calibrate) off the shown image.
     Outside,
+    /// A press in Zone mode with no active Dataset to paint on.
+    NoDataset,
+    /// A finished stroke: add it to the Dataset as one Trace zone stamp.
+    Paint {
+        dataset: usize,
+        stamp: ZoneStamp,
+    },
 }
 
 /// What the canvas needs to know at a press.
@@ -606,6 +708,8 @@ pub struct Scene<'a> {
     pub placing: bool,
     /// Marker size factor (Settings): the hit radius grows with the drawn markers.
     pub marker_scale: f64,
+    /// The Trace zone brush, for Zone mode.
+    pub brush: Brush,
 }
 
 impl Drag {
@@ -666,6 +770,27 @@ impl Drag {
                     None => (Drag::Click { start: at }, Action::None),
                 }
             }
+            Mode::Zone => match scene.active {
+                Some(dataset) => {
+                    let points = if view.shows(at.0, at.1) {
+                        vec![Point {
+                            px: image_at.0,
+                            py: image_at.1,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        Drag::Paint {
+                            dataset,
+                            brush: scene.brush,
+                            points,
+                        },
+                        Action::None,
+                    )
+                }
+                None => (Drag::None, Action::NoDataset),
+            },
             Mode::Calibrate if scene.placing => (Drag::Click { start: at }, Action::None),
             Mode::Calibrate => {
                 match hit_cross(&scene.project.calibration, view, at, scene.marker_scale) {
@@ -727,6 +852,10 @@ impl Drag {
                 *current = image_at;
                 false
             }
+            Drag::Paint { points, .. } => {
+                extend_stroke(points, view, at);
+                false
+            }
             Drag::MovePoint {
                 start,
                 grab,
@@ -752,9 +881,9 @@ impl Drag {
     /// the release is not the drag's button) and what to do.
     pub fn release(self, scene: &Scene, button: i32, at: (f64, f64)) -> (Drag, Action) {
         let view = scene.view;
-        let ends = match self {
+        let ends = match &self {
             Drag::None => false,
-            Drag::Pan { button: b, .. } => b == button,
+            Drag::Pan { button: b, .. } => *b == button,
             _ => button == BUTTON_LEFT,
         };
         if !ends {
@@ -762,6 +891,21 @@ impl Drag {
         }
         let action = match self {
             Drag::None => Action::None,
+            Drag::Paint {
+                dataset,
+                brush,
+                mut points,
+            } => {
+                extend_stroke(&mut points, view, at);
+                if points.is_empty() {
+                    Action::None
+                } else {
+                    Action::Paint {
+                        dataset,
+                        stamp: stroke_stamp(brush, points),
+                    }
+                }
+            }
             Drag::Pan { start, moved, .. } => {
                 match (scene.mode, button, moved) {
                     // A right click on a Point (any Dataset) deletes it.
@@ -845,6 +989,33 @@ impl Drag {
 
     pub fn is_panning(&self) -> bool {
         matches!(self, Drag::Pan { moved: true, .. })
+    }
+
+    /// The Dataset being painted and the stroke so far as a stamp, once it has a point.
+    pub fn painting(&self) -> Option<(usize, ZoneStamp)> {
+        match self {
+            Drag::Paint {
+                dataset,
+                brush,
+                points,
+            } if !points.is_empty() => Some((*dataset, stroke_stamp(*brush, points.clone()))),
+            _ => None,
+        }
+    }
+}
+
+/// Extend a stroke to screen position `at` if it is on the shown region and [`PAINT_STEP`] away
+/// from the last point.
+fn extend_stroke(points: &mut Vec<Point>, view: &View, at: (f64, f64)) {
+    if !view.shows(at.0, at.1) {
+        return;
+    }
+    let (px, py) = view.screen_to_image(at.0, at.1);
+    let far = points
+        .last()
+        .is_none_or(|last| (last.px - px).hypot(last.py - py) * view.zoom() >= PAINT_STEP);
+    if far {
+        points.push(Point { px, py });
     }
 }
 
@@ -1137,7 +1308,210 @@ mod tests {
             active: Some(0),
             placing: false,
             marker_scale: 1.0,
+            brush: Brush::default(),
         }
+    }
+
+    /// Drag from `from` to `to` (image pixels, at zoom 1 and no offset: screen = image) in Zone
+    /// mode with `brush`, returning what the release asks for.
+    fn paint(
+        project: &Project,
+        active: Option<usize>,
+        brush: Brush,
+        path: &[(f64, f64)],
+    ) -> (Drag, Action) {
+        let mut v = View::new(60.0, 60.0);
+        let shown = v.clone();
+        let s = Scene {
+            active,
+            brush,
+            ..scene(Mode::Zone, &shown, project)
+        };
+        let (mut d, action) = Drag::press(&s, false, BUTTON_LEFT, path[0]);
+        assert_eq!(action, Action::None);
+        for at in &path[1..] {
+            assert!(!d.moved(&mut v, *at), "painting never pans");
+        }
+        d.release(&s, BUTTON_LEFT, *path.last().unwrap())
+    }
+
+    #[test]
+    fn a_painted_stroke_becomes_one_undoable_stamp_that_trace_honours() {
+        use digiplot_core::{DatasetRef, Operation, RgbaImage, apply_with_image};
+
+        // Two 10 px markers of the Dataset colour, at (20..30, 20..30) and (40..50, 40..50).
+        let mut img = RgbaImage::from_pixel(60, 60, [255, 255, 255, 255].into());
+        for o in [20, 40] {
+            for y in o..o + 10 {
+                for x in o..o + 10 {
+                    img.put_pixel(x, y, [0, 200, 200, 255].into());
+                }
+            }
+        }
+        let mut h = History::new(Project::new("fig"));
+        h.edit(|p| {
+            let d = p.add_dataset("OH")?;
+            p.set_dataset_colour(d, [0, 200, 200])
+        })
+        .unwrap();
+        let trace = |h: &mut History| {
+            apply_with_image(
+                h,
+                Operation::AutoTrace {
+                    dataset: DatasetRef::Index(0),
+                    kind: TraceKind::Markers,
+                    n: Some(20),
+                    metric: None,
+                    tolerance: None,
+                    replace: true,
+                },
+                Some(&img),
+            )
+            .unwrap()
+        };
+        assert_eq!(trace(&mut h).new_points.len(), 2);
+
+        // Dragging with the Include brush: a press, two moves and a release are one stamp, the
+        // points in image pixels, the brush's radius.
+        let brush = Brush {
+            mode: ZoneMode::Include,
+            radius: 8.0,
+        };
+        let path = [(42.0, 45.0), (45.0, 45.0), (48.0, 45.0)];
+        let (d, action) = paint(h.project(), Some(0), brush, &path);
+        assert_eq!(d, Drag::None);
+        let Action::Paint { dataset, stamp } = action else {
+            panic!("a stroke was expected: {action:?}");
+        };
+        assert_eq!(dataset, 0);
+        assert_eq!(stamp.mode, ZoneMode::Include);
+        assert_eq!(
+            stamp.shape,
+            ZoneShape::Stroke {
+                points: path.iter().map(|&(px, py)| Point { px, py }).collect(),
+                radius: 8.0,
+            }
+        );
+        let o = add_zone_stamp(&mut h, dataset, stamp.clone()).unwrap();
+        assert!(o.changed && o.message.contains("include"), "{o:?}");
+        assert_eq!(h.project().datasets[0].zones, [stamp]);
+
+        // Trace now searches only the painted marker.
+        let o = trace(&mut h);
+        assert_eq!(o.new_points.len(), 1);
+        let p = h.project().datasets[0].points[0];
+        assert!(
+            (40.0..50.0).contains(&p.px) && (40.0..50.0).contains(&p.py),
+            "{p:?}"
+        );
+
+        // The stroke was one step: undoing the trace and then the stamp restores the whole line.
+        assert!(h.undo());
+        assert!(h.undo());
+        assert!(h.project().datasets[0].zones.is_empty());
+        assert_eq!(trace(&mut h).new_points.len(), 2);
+        assert!(h.undo());
+        assert!(h.redo());
+        assert!(h.redo());
+        assert_eq!(h.project().datasets[0].zones.len(), 1);
+
+        // An Exclude stroke over the include replaces it: the other marker is the one found.
+        let click = |h: &History, mode, at: (f64, f64)| {
+            let brush = Brush { mode, radius: 12.0 };
+            match paint(h.project(), Some(0), brush, &[at]) {
+                (_, Action::Paint { dataset: 0, stamp }) => stamp,
+                other => panic!("a click paints a disc: {other:?}"),
+            }
+        };
+        let stamp = click(&h, ZoneMode::Exclude, (45.0, 45.0));
+        assert_eq!(
+            stamp.shape,
+            ZoneShape::Stroke {
+                points: vec![Point { px: 45.0, py: 45.0 }],
+                radius: 12.0,
+            }
+        );
+        add_zone_stamp(&mut h, 0, stamp).unwrap();
+        assert_eq!(trace(&mut h).new_points.len(), 1);
+        let p = h.project().datasets[0].points[0];
+        assert!(
+            (20.0..30.0).contains(&p.px) && (20.0..30.0).contains(&p.py),
+            "{p:?}"
+        );
+
+        // Painting the include back over the exclude replaces it again.
+        let stamp = click(&h, ZoneMode::Include, (45.0, 45.0));
+        add_zone_stamp(&mut h, 0, stamp).unwrap();
+        assert_eq!(trace(&mut h).new_points.len(), 1);
+        let p = h.project().datasets[0].points[0];
+        assert!((40.0..50.0).contains(&p.px), "{p:?}");
+
+        // The Eraser removes either colour: with the zones erased the whole line is traced.
+        let stamp = click(&h, ZoneMode::Erase, (45.0, 45.0));
+        add_zone_stamp(&mut h, 0, stamp).unwrap();
+        assert_eq!(h.project().datasets[0].zones.len(), 4);
+        assert_eq!(trace(&mut h).new_points.len(), 2);
+
+        // Clear zones empties the list in one undo step.
+        let o = clear_zone_stamps(&mut h, 0).unwrap();
+        assert!(o.message.contains("4 zone stamps"), "{o:?}");
+        assert!(h.project().datasets[0].zones.is_empty());
+        assert!(h.undo());
+        assert_eq!(h.project().datasets[0].zones.len(), 4);
+    }
+
+    #[test]
+    fn painting_needs_an_active_dataset_and_a_point_on_the_image() {
+        let p = project();
+        let v = View::new(60.0, 60.0);
+        let none = Scene {
+            active: None,
+            ..scene(Mode::Zone, &v, &p)
+        };
+        assert_eq!(
+            Drag::press(&none, false, BUTTON_LEFT, (5.0, 5.0)),
+            (Drag::None, Action::NoDataset)
+        );
+
+        // A press and release off the shown region paints nothing; a stroke leaving the image
+        // keeps only the points on it.
+        let brush = Brush::default();
+        let (_, action) = paint(&p, Some(0), brush, &[(-30.0, 5.0), (-20.0, 5.0)]);
+        assert_eq!(action, Action::None);
+        let (_, action) = paint(&p, Some(0), brush, &[(50.0, 30.0), (80.0, 30.0)]);
+        let Action::Paint { stamp, .. } = action else {
+            panic!("the part on the image paints");
+        };
+        let ZoneShape::Stroke { points, .. } = stamp.shape else {
+            panic!("a stroke");
+        };
+        assert_eq!(points, [Point { px: 50.0, py: 30.0 }]);
+
+        // The stroke so far is visible while dragging; Space or a right button pans instead.
+        let s = scene(Mode::Zone, &v, &p);
+        let (d, _) = Drag::press(&s, false, BUTTON_LEFT, (10.0, 10.0));
+        let (dataset, stamp) = d.painting().unwrap();
+        assert_eq!((dataset, stamp.mode), (0, ZoneMode::Include));
+        assert!(!d.is_panning());
+        let (d, _) = Drag::press(&s, true, BUTTON_LEFT, (10.0, 10.0));
+        assert!(matches!(d, Drag::Pan { .. }) && d.painting().is_none());
+        let (d, _) = Drag::press(&s, false, BUTTON_RIGHT, (10.0, 10.0));
+        assert!(matches!(d, Drag::Pan { .. }));
+
+        // The brush buttons and the radius slider.
+        assert_eq!(
+            [0, 1, 2, 9].map(brush_mode),
+            [
+                ZoneMode::Include,
+                ZoneMode::Exclude,
+                ZoneMode::Erase,
+                ZoneMode::Include
+            ]
+        );
+        assert_eq!(brush_index(brush_mode(2)), 2);
+        assert_eq!(slider_radius(0.2), MIN_BRUSH_RADIUS);
+        assert_eq!(slider_radius(12.4), 12.0);
+        assert_eq!(slider_radius(500.0), MAX_BRUSH_RADIUS);
     }
 
     #[test]
@@ -1714,10 +2088,17 @@ mod tests {
         let v = view();
         let at = (50.0, 50.0);
         let (d, _) = Drag::press(&scene(Mode::Navigate, &v, &p), true, 1, at);
-        let (kept, action) = d.release(&scene(Mode::Navigate, &v, &p), BUTTON_LEFT, at);
+        let (kept, action) = d
+            .clone()
+            .release(&scene(Mode::Navigate, &v, &p), BUTTON_LEFT, at);
         assert_eq!((kept, action), (d, Action::None));
         let (d, _) = Drag::press(&scene(Mode::Pick, &v, &p), false, BUTTON_LEFT, at);
-        assert_eq!(d.release(&scene(Mode::Pick, &v, &p), BUTTON_RIGHT, at).0, d);
+        assert_eq!(
+            d.clone()
+                .release(&scene(Mode::Pick, &v, &p), BUTTON_RIGHT, at)
+                .0,
+            d
+        );
     }
 
     #[test]
@@ -1739,7 +2120,7 @@ mod tests {
         let (mut d, action) = Drag::press(&s, false, BUTTON_LEFT, on_x2);
         assert_eq!(action, Action::SelectSlot(X2));
         // A click on a cross only selects its slot.
-        assert_eq!(d.release(&s, BUTTON_LEFT, on_x2).1, Action::None);
+        assert_eq!(d.clone().release(&s, BUTTON_LEFT, on_x2).1, Action::None);
         let to = screen(&v, 520.0, 400.0);
         d.moved(&mut v, to);
         assert_eq!(d.moving_cross().map(|(s, _)| s), Some(X2));
@@ -1793,7 +2174,7 @@ mod tests {
         let (d, action) = Drag::press(&s, false, BUTTON_LEFT, on_x2);
         assert_eq!(action, Action::SelectSlot(X2));
         assert!(matches!(d, Drag::Pan { .. }));
-        assert_eq!(d.release(&s, BUTTON_LEFT, on_x2).1, Action::None);
+        assert_eq!(d.clone().release(&s, BUTTON_LEFT, on_x2).1, Action::None);
 
         // A click on empty canvas deselects; off the image too. Nothing is added.
         let empty = screen(&v, 250.0, 250.0);
