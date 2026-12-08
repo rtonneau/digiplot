@@ -28,7 +28,7 @@ use std::time::Duration;
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, History,
-    IoError, Operation, Project, ProjectError, ProjectFile, apply_with_image, detect_axes,
+    IoError, Operation, Project, ProjectError, ProjectFile, apply, apply_with_image, detect_axes,
     digitise_command, export_file_name, format_value, overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -37,7 +37,7 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
-use digiplot_core::TraceKind;
+use digiplot_core::{ColourMetric, TraceKind};
 use settings::{MarkerSize, Settings};
 use state::{Action, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name};
 use view::{
@@ -165,6 +165,14 @@ struct App {
     focus_cal_value: bool,
     focus_canvas: bool,
     clear_dataset_name: bool,
+    /// Set the Trace control's kind and N from the Settings defaults (a new Dataset, or a
+    /// changed default).
+    apply_trace_defaults: bool,
+    /// Trace metric and tolerance last pushed for the active Dataset, and the Settings
+    /// Auto-trace defaults last pushed: set again only when they change, so a refresh never
+    /// moves a slider the user is dragging.
+    shown_trace: Option<(i32, f64)>,
+    shown_default_trace: Option<(i32, f64, i32, usize)>,
     /// Text last pushed to each metadata text field ([`MetaField::TEXT`] order). A field is set
     /// only when its text changes, so a refresh never overwrites what the user is typing in
     /// another field; `None` sets them all.
@@ -210,6 +218,9 @@ impl App {
             focus_cal_value: false,
             focus_canvas: false,
             clear_dataset_name: false,
+            apply_trace_defaults: true,
+            shown_trace: None,
+            shown_default_trace: None,
             shown_fields: None,
             refresh_field: None,
             eyedropper: false,
@@ -272,6 +283,80 @@ impl App {
     fn set_marker_size(&mut self, size: MarkerSize) {
         self.settings.marker_size = size;
         self.save_settings();
+    }
+
+    /// Settings ▸ Auto-trace: the default colour metric (another metric resets the tolerance).
+    fn set_default_trace_metric(&mut self, metric: ColourMetric) {
+        self.settings.set_trace_metric(metric);
+        self.save_settings();
+    }
+
+    fn set_default_trace_tolerance(&mut self, tolerance: f64) {
+        self.settings.trace_tolerance =
+            state::slider_tolerance(self.settings.trace_metric, tolerance);
+        self.save_settings();
+    }
+
+    fn set_default_trace_kind(&mut self, kind: TraceKind) {
+        self.settings.trace_kind = kind;
+        self.apply_trace_defaults = true;
+        self.save_settings();
+    }
+
+    fn set_default_trace_n(&mut self, text: &str) {
+        match state::parse_trace_n(text) {
+            Ok(n) => {
+                self.settings.trace_n = n;
+                self.apply_trace_defaults = true;
+                self.save_settings();
+            }
+            Err(message) => self.error(message),
+        }
+        // Show the saved value again (also when the text was refused or left empty).
+        self.shown_default_trace = None;
+    }
+
+    /// The Trace control's colour metric for the active Dataset, through the same Operation as
+    /// the agent tool (one undo step). Another metric resets the tolerance to its default.
+    fn set_trace_metric(&mut self, metric: ColourMetric) {
+        self.set_trace_settings(Some(metric), None);
+    }
+
+    /// The Trace control's tolerance for the active Dataset (one undo step).
+    fn set_trace_tolerance(&mut self, tolerance: f64) {
+        let metric = self
+            .selection
+            .active
+            .and_then(|d| self.project()?.datasets.get(d))
+            .map(|d| d.effective_metric());
+        let Some(metric) = metric else {
+            return;
+        };
+        self.set_trace_settings(None, Some(state::slider_tolerance(metric, tolerance)));
+    }
+
+    fn set_trace_settings(&mut self, metric: Option<ColourMetric>, tolerance: Option<f64>) {
+        let Some(d) = self.selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let op = Operation::SetTraceSettings {
+            dataset: DatasetRef::Index(d),
+            metric,
+            tolerance,
+        };
+        match apply(&mut s.history, op) {
+            Ok(outcome) if outcome.changed => {
+                self.info(format!("{}. Ctrl+Z undoes it.", outcome.message))
+            }
+            Ok(_) => {}
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+        // Show the Dataset's value again, also when nothing changed.
+        self.shown_trace = None;
     }
 
     fn save_settings(&mut self) {
@@ -862,9 +947,13 @@ impl App {
 
     fn add_dataset(&mut self, name: &str) {
         let colours = self.image_colours();
-        if let Some(i) = self.edit(|p| p.add_dataset_with_image_colours(name, &colours)) {
+        let trace = self.settings.new_dataset_trace();
+        if let Some(i) =
+            self.edit(|p| state::add_dataset_with_trace_defaults(p, name, &colours, trace))
+        {
             self.selection.select_dataset(i);
             self.clear_dataset_name = true;
+            self.apply_trace_defaults = true;
             let name = self.project().map(|p| p.datasets[i].name.clone());
             self.info(format!(
                 "Added Dataset `{}`; it is the active one.",
@@ -1446,6 +1535,30 @@ fn push(ui: &AppWindow, app: &mut App) {
     if std::mem::take(&mut app.clear_dataset_name) {
         ui.set_dataset_name("".into());
     }
+    if std::mem::take(&mut app.apply_trace_defaults) {
+        ui.set_trace_kind(match app.settings.trace_kind {
+            TraceKind::Line => 0,
+            TraceKind::Markers => 1,
+        });
+        ui.set_trace_n(app.settings.trace_n.to_string().into());
+    }
+    let default_trace = (
+        state::metric_index(app.settings.trace_metric),
+        app.settings.new_dataset_trace().1,
+        match app.settings.trace_kind {
+            TraceKind::Line => 0,
+            TraceKind::Markers => 1,
+        },
+        app.settings.trace_n,
+    );
+    ui.set_settings_trace_max(state::tolerance_max(app.settings.trace_metric) as f32);
+    if app.shown_default_trace != Some(default_trace) {
+        ui.set_settings_trace_metric(default_trace.0);
+        ui.set_settings_trace_tolerance(default_trace.1 as f32);
+        ui.set_settings_trace_kind(default_trace.2);
+        ui.set_settings_trace_n(default_trace.3.to_string().into());
+        app.shown_default_trace = Some(default_trace);
+    }
 
     let Some(s) = &app.session else {
         ui.set_window_title(format!("digiplot{}", port_tag(app.control_port)).into());
@@ -1476,6 +1589,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_dataset_colour(Color::from_rgb_u8(0, 0, 0));
         ui.set_colour_hex("".into());
         app.shown_hex = None;
+        app.shown_trace = None;
         push_metadata(ui, app, None);
         return;
     };
@@ -1616,6 +1730,20 @@ fn push(ui: &AppWindow, app: &mut App) {
     }
     app.shown_hex = Some(hex);
     ui.set_has_dataset(app.selection.active.is_some());
+    let trace = app
+        .selection
+        .active
+        .map(|d| &p.datasets[d])
+        .map_or(app.settings.new_dataset_trace(), |d| {
+            (d.effective_metric(), d.effective_tolerance())
+        });
+    ui.set_trace_tolerance_max(state::tolerance_max(trace.0) as f32);
+    let trace = (state::metric_index(trace.0), trace.1);
+    if app.shown_trace != Some(trace) {
+        ui.set_trace_metric(trace.0);
+        ui.set_trace_tolerance(trace.1 as f32);
+        app.shown_trace = Some(trace);
+    }
     ui.set_has_selection(app.selection.point.is_some());
     let (title, rows) = match app.selection.active {
         Some(d) => (
@@ -2149,6 +2277,28 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_dataset_add(move |name| c.update(move |_, app| app.add_dataset(&name)));
     let c = ctx.clone();
     ui.on_dataset_rename(move |name| c.update(move |_, app| app.rename_dataset(&name)));
+    let c = ctx.clone();
+    ui.on_trace_metric_set(move |index| {
+        c.update(move |_, app| app.set_trace_metric(state::metric_from_index(index)))
+    });
+    let c = ctx.clone();
+    ui.on_trace_tolerance_set(move |value| {
+        c.update(move |_, app| app.set_trace_tolerance(f64::from(value)))
+    });
+    let c = ctx.clone();
+    ui.on_settings_set_trace_metric(move |index| {
+        c.update(move |_, app| app.set_default_trace_metric(state::metric_from_index(index)))
+    });
+    let c = ctx.clone();
+    ui.on_settings_set_trace_tolerance(move |value| {
+        c.update(move |_, app| app.set_default_trace_tolerance(f64::from(value)))
+    });
+    let c = ctx.clone();
+    ui.on_settings_set_trace_kind(move |index| {
+        c.update(move |_, app| app.set_default_trace_kind(state::trace_kind(index)))
+    });
+    let c = ctx.clone();
+    ui.on_settings_set_trace_n(move |text| c.update(move |_, app| app.set_default_trace_n(&text)));
     let c = ctx.clone();
     ui.on_trace(move |kind, n| c.trace(state::trace_kind(kind), &n));
     let c = ctx.clone();

@@ -5,7 +5,7 @@
 // image sits at screen (offset-x + ix * zoom, offset-y + iy * zoom), in logical pixels from the
 // canvas's top-left corner.
 
-import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView } from "std-widgets.slint";
+import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView, Slider } from "std-widgets.slint";
 
 // What a primary (left-button) press on the canvas does.
 export enum Mode { navigate, crop, calibrate, pick }
@@ -679,6 +679,18 @@ export component AppWindow inherits Window {
     in-out property <int> trace-kind;
     in-out property <string> trace-n: "20";
     in property <[string]> trace-kinds: ["Line", "Markers"];
+    // Colour metric of the active Dataset (0 ΔE, 1 RGB) and its tolerance, whose slider range
+    // follows the metric. Stored on the Dataset.
+    in-out property <int> trace-metric;
+    in-out property <float> trace-tolerance: 10;
+    in property <float> trace-tolerance-max: 100;
+    in property <[string]> trace-metrics: ["ΔE", "RGB"];
+    // Settings ▸ Auto-trace: the defaults for new Datasets.
+    in-out property <int> settings-trace-metric;
+    in-out property <float> settings-trace-tolerance: 10;
+    in property <float> settings-trace-max: 100;
+    in-out property <int> settings-trace-kind;
+    in-out property <string> settings-trace-n;
     in property <string> points-title;
     in property <[PointItem]> points;
     in property <bool> has-selection;
@@ -751,6 +763,12 @@ export component AppWindow inherits Window {
     callback colour-hex-commit(text: string);
     callback eyedropper();
     callback trace(kind: int, n: string);
+    callback trace-metric-set(index: int);
+    callback trace-tolerance-set(value: float);
+    callback settings-set-trace-metric(index: int);
+    callback settings-set-trace-tolerance(value: float);
+    callback settings-set-trace-kind(index: int);
+    callback settings-set-trace-n(text: string);
     callback point-select(pick: int);
     callback point-delete();
     callback meta-commit(field: string, text: string);
@@ -1133,6 +1151,30 @@ export component AppWindow inherits Window {
                                 clicked => { root.trace(root.trace-kind, root.trace-n); canvas.take-focus(); }
                             }
                         }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ComboBox {
+                                width: 72px;
+                                model: root.trace-metrics;
+                                current-index <=> root.trace-metric;
+                                enabled: root.has-dataset;
+                                selected => { root.trace-metric-set(self.current-index); }
+                            }
+                            Slider {
+                                horizontal-stretch: 1;
+                                minimum: 0;
+                                maximum: root.trace-tolerance-max;
+                                value <=> root.trace-tolerance;
+                                enabled: root.has-dataset;
+                                released(v) => { root.trace-tolerance-set(v); canvas.take-focus(); }
+                            }
+                            Text {
+                                width: 34px;
+                                text: Math.round(root.trace-tolerance);
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
                         Hint { text: "Colour of the active Dataset"; }
                         HorizontalLayout {
                             spacing: 4px;
@@ -1495,6 +1537,49 @@ export component AppWindow inherits Window {
                         text: "Clear";
                         enabled: root.default-folder != "";
                         clicked => { root.settings-clear-folder(); }
+                    }
+                }
+                Text {
+                    text: "Auto-trace defaults (new Datasets)";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in ["ΔE", "RGB"]: Button {
+                        text: label;
+                        primary: root.settings-trace-metric == index;
+                        clicked => { root.settings-set-trace-metric(index); }
+                    }
+                    Slider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: root.settings-trace-max;
+                        value <=> root.settings-trace-tolerance;
+                        released(v) => { root.settings-set-trace-tolerance(v); }
+                    }
+                    Text {
+                        width: 34px;
+                        text: Math.round(root.settings-trace-tolerance);
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in root.trace-kinds: Button {
+                        text: label;
+                        primary: root.settings-trace-kind == index;
+                        clicked => { root.settings-set-trace-kind(index); }
+                    }
+                    Text {
+                        text: "N";
+                        vertical-alignment: center;
+                    }
+                    LineEdit {
+                        width: 56px;
+                        text <=> root.settings-trace-n;
+                        placeholder-text: "N";
+                        accepted(t) => { root.settings-set-trace-n(t); }
                     }
                 }
                 Text {

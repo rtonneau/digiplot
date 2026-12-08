@@ -8,8 +8,8 @@
 //! image positions are pixels of the full source image (see [`View`]).
 
 use digiplot_core::{
-    Calibration, CalibrationPoint, CalibrationSlot, DetectedAxes, Metadata, Project, TraceKind,
-    export_order, format_value,
+    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DetectedAxes, Metadata, Project,
+    ProjectError, TraceKind, export_order, format_value,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use digiplot_core::{
@@ -275,6 +275,49 @@ pub fn parse_trace_n(text: &str) -> Result<usize, String> {
             "N must be a whole number of 1 or more, not `{text}`."
         )),
     }
+}
+
+/// The Trace control's metric choices, in the order of the window's list: ΔE, RGB.
+pub fn metric_from_index(index: i32) -> ColourMetric {
+    if index == 1 {
+        ColourMetric::Rgb
+    } else {
+        ColourMetric::DeltaE
+    }
+}
+
+pub fn metric_index(metric: ColourMetric) -> i32 {
+    match metric {
+        ColourMetric::DeltaE => 0,
+        ColourMetric::Rgb => 1,
+    }
+}
+
+/// The top of the tolerance slider: it follows the metric (ΔE between black and white is 100,
+/// the RGB distance goes to 441.7).
+pub fn tolerance_max(metric: ColourMetric) -> f64 {
+    match metric {
+        ColourMetric::DeltaE => 100.0,
+        ColourMetric::Rgb => 442.0,
+    }
+}
+
+/// A slider position as a tolerance: a whole number, within the metric's range.
+pub fn slider_tolerance(metric: ColourMetric, value: f64) -> f64 {
+    value.round().clamp(0.0, tolerance_max(metric))
+}
+
+/// Add a Dataset that starts with the Auto-trace defaults of the Settings (`trace` is
+/// `Settings::new_dataset_trace`), in one Project edit, so one undo step removes it.
+pub fn add_dataset_with_trace_defaults(
+    p: &mut Project,
+    name: &str,
+    image_colours: &[[u8; 3]],
+    trace: (ColourMetric, f64),
+) -> Result<usize, ProjectError> {
+    let i = p.add_dataset_with_image_colours(name, image_colours)?;
+    p.set_trace_settings(i, Some(trace.0), Some(trace.1))?;
+    Ok(i)
 }
 
 /// One line of the Calibration panel: `px 60.0, py 360.0`, or `not set`.
@@ -916,6 +959,100 @@ mod tests {
         assert_eq!(snap_calibration(Y1, at, 1.0, true, Some(&axes)), at);
         assert_eq!(snap_calibration(X1, at, 1.0, false, None), at);
         assert_eq!(snap_calibration(X1, at, 0.0, false, Some(&axes)), at);
+    }
+
+    #[test]
+    fn a_new_dataset_takes_the_settings_defaults_and_traces_with_them() {
+        use crate::settings::Settings;
+        use digiplot_core::{DatasetRef, History, Operation, RgbaImage, apply, apply_with_image};
+
+        assert_eq!(
+            metric_from_index(metric_index(ColourMetric::Rgb)),
+            ColourMetric::Rgb
+        );
+        assert_eq!(
+            metric_from_index(metric_index(ColourMetric::DeltaE)),
+            ColourMetric::DeltaE
+        );
+        assert!(tolerance_max(ColourMetric::Rgb) > tolerance_max(ColourMetric::DeltaE));
+        assert_eq!(slider_tolerance(ColourMetric::DeltaE, 12.4), 12.0);
+        assert_eq!(slider_tolerance(ColourMetric::DeltaE, 250.0), 100.0);
+        assert_eq!(slider_tolerance(ColourMetric::Rgb, 250.0), 250.0);
+        assert_eq!(slider_tolerance(ColourMetric::Rgb, -3.0), 0.0);
+
+        // The defaults chosen in the Settings reach a new Dataset, in one undo step.
+        let mut settings = Settings::default();
+        settings.set_trace_metric(ColourMetric::Rgb);
+        settings.trace_tolerance = 90.0;
+        let mut h = History::new(Project::new("fig"));
+        h.edit(|p| add_dataset_with_trace_defaults(p, "OH", &[], settings.new_dataset_trace()))
+            .unwrap();
+        let d = &h.project().datasets[0];
+        assert_eq!(
+            (d.effective_metric(), d.effective_tolerance()),
+            (ColourMetric::Rgb, 90.0)
+        );
+        assert!(h.undo());
+        assert!(h.project().datasets.is_empty());
+        assert!(h.redo());
+
+        // The Trace control's operation (no metric, no tolerance) reads the Dataset's values;
+        // the slider and metric choice store them through the shared Operation.
+        let set = |h: &mut History, metric, tolerance| {
+            apply(
+                h,
+                Operation::SetTraceSettings {
+                    dataset: DatasetRef::Index(0),
+                    metric,
+                    tolerance,
+                },
+            )
+            .unwrap()
+        };
+        let o = set(&mut h, Some(ColourMetric::DeltaE), None);
+        assert!(o.changed);
+        assert_eq!(h.project().datasets[0].effective_tolerance(), 10.0);
+        set(
+            &mut h,
+            None,
+            Some(slider_tolerance(ColourMetric::DeltaE, 4.4)),
+        );
+        assert_eq!(h.project().datasets[0].effective_tolerance(), 4.0);
+        assert!(h.undo());
+        assert_eq!(h.project().datasets[0].effective_tolerance(), 10.0);
+
+        // A pale marker 9 delta E from the Dataset colour is found with tolerance 12 only.
+        let mut img = RgbaImage::from_pixel(60, 60, [255, 255, 255, 255].into());
+        for y in 20..30 {
+            for x in 20..30 {
+                img.put_pixel(x, y, [90, 215, 215, 255].into());
+            }
+        }
+        h.edit(|p| p.set_dataset_colour(0, [0, 200, 200])).unwrap();
+        let trace = |h: &mut History| {
+            apply_with_image(
+                h,
+                Operation::AutoTrace {
+                    dataset: DatasetRef::Index(0),
+                    kind: TraceKind::Markers,
+                    n: Some(20),
+                    metric: None,
+                    tolerance: None,
+                    replace: true,
+                },
+                Some(&img),
+            )
+        };
+        set(&mut h, None, Some(4.0));
+        assert!(trace(&mut h).is_err());
+        set(&mut h, None, Some(12.0));
+        let o = trace(&mut h).unwrap();
+        assert!(
+            o.message.contains("delta_e") && o.message.contains("tolerance 12"),
+            "{}",
+            o.message
+        );
+        assert_eq!(h.project().datasets[0].points.len(), 1);
     }
 
     #[test]

@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use digiplot_core::trace::DEFAULT_POINTS;
+use digiplot_core::{ColourMetric, TraceKind};
+
 use crate::view::DEFAULT_LOUPE_FACTOR;
 
 /// Most Project folders kept in the Recent Projects list.
@@ -62,6 +65,12 @@ pub struct Settings {
     pub marker_size: MarkerSize,
     /// Metadata panel shown in the side panel (View menu).
     pub show_metadata: bool,
+    /// Auto-trace defaults for new Datasets (Settings ▸ Auto-trace): the colour metric and its
+    /// tolerance (in that metric's unit), the kind and the number of points N.
+    pub trace_metric: ColourMetric,
+    pub trace_tolerance: f64,
+    pub trace_kind: TraceKind,
+    pub trace_n: usize,
     /// Recent Project folders, newest first.
     pub recent: Vec<PathBuf>,
 }
@@ -74,6 +83,10 @@ impl Default for Settings {
             default_folder: None,
             marker_size: MarkerSize::default(),
             show_metadata: false,
+            trace_metric: ColourMetric::default(),
+            trace_tolerance: ColourMetric::default().default_tolerance(),
+            trace_kind: TraceKind::Line,
+            trace_n: DEFAULT_POINTS,
             recent: Vec::new(),
         }
     }
@@ -91,6 +104,27 @@ fn normalised(path: &Path) -> Vec<String> {
 }
 
 impl Settings {
+    /// Set the default colour metric. Another metric resets the tolerance to that metric's
+    /// default, as on a Dataset.
+    pub fn set_trace_metric(&mut self, metric: ColourMetric) {
+        if metric != self.trace_metric {
+            self.trace_metric = metric;
+            self.trace_tolerance = metric.default_tolerance();
+        }
+    }
+
+    /// The metric and tolerance a new Dataset starts with. A tolerance that a hand-edited
+    /// file made unusable gives the metric's default.
+    pub fn new_dataset_trace(&self) -> (ColourMetric, f64) {
+        let t = self.trace_tolerance;
+        let t = if t.is_finite() && t >= 0.0 {
+            t
+        } else {
+            self.trace_metric.default_tolerance()
+        };
+        (self.trace_metric, t)
+    }
+
     /// Put `folder` first in the Recent Projects (once), keeping at most [`MAX_RECENT`].
     pub fn push_recent(&mut self, folder: &Path) {
         let key = normalised(folder);
@@ -164,7 +198,45 @@ mod tests {
         assert_eq!(s.default_folder, None);
         assert_eq!(s.marker_size, MarkerSize::M);
         assert!(!s.show_metadata);
+        assert_eq!(
+            s.new_dataset_trace(),
+            (ColourMetric::DeltaE, 10.0),
+            "the Auto-trace defaults are the core defaults"
+        );
+        assert_eq!((s.trace_kind, s.trace_n), (TraceKind::Line, DEFAULT_POINTS));
         assert!(s.recent.is_empty());
+    }
+
+    #[test]
+    fn the_auto_trace_defaults_follow_the_metric_and_survive_a_save() {
+        let mut s = Settings {
+            trace_tolerance: 14.0,
+            ..Settings::default()
+        };
+        s.set_trace_metric(ColourMetric::DeltaE);
+        assert_eq!(
+            s.trace_tolerance, 14.0,
+            "the same metric keeps the tolerance"
+        );
+        s.set_trace_metric(ColourMetric::Rgb);
+        assert_eq!(s.new_dataset_trace(), (ColourMetric::Rgb, 60.0));
+        s.trace_tolerance = 75.0;
+        s.trace_kind = TraceKind::Markers;
+        s.trace_n = 35;
+        let dir = tempfile::tempdir().unwrap();
+        s.save(dir.path()).unwrap();
+        let back = Settings::load(dir.path());
+        assert_eq!(back, s);
+        assert_eq!(back.new_dataset_trace(), (ColourMetric::Rgb, 75.0));
+        // A settings file from before these existed reads as the defaults.
+        let old: Settings = serde_json::from_str(r#"{"loupe_factor": 4}"#).unwrap();
+        assert_eq!(old.new_dataset_trace(), (ColourMetric::DeltaE, 10.0));
+        // A hand-edited tolerance that cannot be used falls back to the metric's default.
+        let bad = Settings {
+            trace_tolerance: -2.0,
+            ..Settings::default()
+        };
+        assert_eq!(bad.new_dataset_trace(), (ColourMetric::DeltaE, 10.0));
     }
 
     #[test]
@@ -226,6 +298,10 @@ mod tests {
             loupe_always: true,
             default_folder: Some(p("data")),
             marker_size: MarkerSize::L,
+            trace_metric: ColourMetric::Rgb,
+            trace_tolerance: 80.0,
+            trace_kind: TraceKind::Markers,
+            trace_n: 30,
             show_metadata: true,
             recent: vec![p("x"), p("y")],
         };
