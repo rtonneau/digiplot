@@ -48,7 +48,7 @@ use slint::{
 };
 
 use digiplot_core::{ColourMetric, Metadata, TraceKind, ZoneMode, ZoneStamp, rasterise_zones};
-use settings::{CsvLayoutSetting, MarkerSize, Settings};
+use settings::{CsvLayoutSetting, MarkerSize, Settings, ThemeSetting};
 use state::{
     Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, SidePanel,
     run_slot_name, slot_name,
@@ -353,6 +353,11 @@ impl App {
 
     fn set_marker_size(&mut self, size: MarkerSize) {
         self.settings.marker_size = size;
+        self.save_settings();
+    }
+
+    fn set_theme(&mut self, theme: ThemeSetting) {
+        self.settings.theme = theme;
         self.save_settings();
     }
 
@@ -2552,6 +2557,13 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_side_panel(state::side_panel_index(app.side_panel));
     ui.set_csv_layout(app.settings.csv_layout.index());
     ui.set_marker_size(app.settings.marker_size.index());
+    ui.set_theme(app.settings.theme.index());
+    ui.global::<Palette>()
+        .set_color_scheme(match app.settings.theme {
+            ThemeSetting::System => slint::language::ColorScheme::Unknown,
+            ThemeSetting::Light => slint::language::ColorScheme::Light,
+            ThemeSetting::Dark => slint::language::ColorScheme::Dark,
+        });
     ui.set_marker_scale(app.settings.marker_size.scale() as f32);
     ui.set_panning(app.tab().drag.is_panning());
     if app.shown_recent.as_ref() != Some(&app.settings.recent) {
@@ -3024,6 +3036,9 @@ impl Ctx {
     /// the next start reopens it); Discard deletes the Draft and closes the tab; Cancel (and a
     /// Save that did not happen) ends the asking and keeps everything open.
     fn draft_answer(&self, answer: DraftAnswer) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.invoke_hide_draft_dialog();
+        }
         let (id, quit) = {
             let app = self.app.borrow();
             match app
@@ -4062,6 +4077,12 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_settings_marker_size(move |index| {
         if let Some(size) = MarkerSize::from_index(index) {
             c.update(move |_, app| app.set_marker_size(size));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_settings_theme(move |index| {
+        if let Some(theme) = ThemeSetting::from_index(index) {
+            c.update(move |_, app| app.set_theme(theme));
         }
     });
     let c = ctx.clone();

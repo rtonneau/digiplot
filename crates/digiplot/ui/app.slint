@@ -6,6 +6,8 @@
 // canvas's top-left corner.
 
 import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView, Slider, ScrollView } from "std-widgets.slint";
+// Exported so the Rust side can set the colour scheme (Settings ▸ Theme).
+export { Palette }
 
 // What a primary (left-button) press on the canvas does.
 export enum Mode { navigate, crop, calibrate, pick, zone }
@@ -83,7 +85,8 @@ export struct PointItem {
 // their native Fluent colours, which Slint does not let an app override. The light scheme keeps the
 // neutral colours digiplot has always had.
 global Brand {
-    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // From the background the widgets actually use, so it also follows Settings ▸ Theme.
+    out property <bool> dark: Palette.background.to-hsv().value < 0.5;
     // Window background, and the surface of panels, bars and popups.
     out property <color> bg: root.dark ? #0b1822 : Palette.background;
     out property <color> surface: root.dark ? #10242e : Palette.background;
@@ -766,6 +769,8 @@ export component AppWindow inherits Window {
     // none (collapsed). Kept per window.
     in property <int> side-panel: 1;
     in property <int> marker-size: 1;
+    // The colour scheme: 0 the OS's, 1 light, 2 dark.
+    in property <int> theme: 0;
     in property <float> marker-scale: 1;
 
     // View state (see ImageCanvas).
@@ -926,6 +931,7 @@ export component AppWindow inherits Window {
     callback settings-choose-folder();
     callback settings-clear-folder();
     callback settings-marker-size(index: int);
+    callback settings-theme(index: int);
     callback quit();
     callback undo();
     callback redo();
@@ -1017,6 +1023,12 @@ export component AppWindow inherits Window {
     // Ask what to do with a Draft that is being closed (the Rust side calls this).
     public function show-draft-dialog() {
         draft-dialog.show();
+    }
+
+    // The Rust side hides the question when it is answered, before it asks about the next Draft.
+    // (A button that closed the popup itself lost the rest of its handler, the answer included.)
+    public function hide-draft-dialog() {
+        draft-dialog.close();
     }
 
     // The canvas, or the Start page while the active tab is empty (the canvas is hidden then).
@@ -1254,7 +1266,7 @@ export component AppWindow inherits Window {
                                 font-weight: tab.active ? 700 : 400;
                             }
                             TouchArea {
-                                clicked => { tab-menu.close(); root.tab-select(i); root.focus-canvas(); }
+                                clicked => { root.tab-select(i); tab-menu.close(); root.focus-canvas(); }
                             }
                         }
                     }
@@ -2356,20 +2368,20 @@ export component AppWindow inherits Window {
                     alignment: end;
                     Button {
                         text: "Cancel";
-                        clicked => { draft-dialog.close(); root.draft-answer(3); root.focus-canvas(); }
+                        clicked => { root.draft-answer(3); root.focus-canvas(); }
                     }
                     if !root.draft-unwritten : Button {
                         text: "Discard";
-                        clicked => { draft-dialog.close(); root.draft-answer(2); root.focus-canvas(); }
+                        clicked => { root.draft-answer(2); root.focus-canvas(); }
                     }
                     if !root.draft-unwritten : Button {
                         text: "Keep draft";
-                        clicked => { draft-dialog.close(); root.draft-answer(1); root.focus-canvas(); }
+                        clicked => { root.draft-answer(1); root.focus-canvas(); }
                     }
                     Button {
                         text: "Save…";
                         primary: true;
-                        clicked => { draft-dialog.close(); root.draft-answer(0); root.focus-canvas(); }
+                        clicked => { root.draft-answer(0); root.focus-canvas(); }
                     }
                 }
             }
@@ -2496,6 +2508,18 @@ export component AppWindow inherits Window {
                         text: label;
                         primary: root.marker-size == index;
                         clicked => { root.settings-marker-size(index); }
+                    }
+                }
+                Text {
+                    text: "Theme";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in ["System", "Light", "Dark"]: Button {
+                        text: label;
+                        primary: root.theme == index;
+                        clicked => { root.settings-theme(index); }
                     }
                 }
                 Button {

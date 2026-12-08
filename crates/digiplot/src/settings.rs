@@ -56,6 +56,35 @@ impl MarkerSize {
     }
 }
 
+/// The colour scheme of the window: the OS's, or forced light or dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeSetting {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeSetting {
+    /// Position in the System/Light/Dark choice shown in the Settings dialog.
+    pub fn index(self) -> i32 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::System),
+            1 => Some(Self::Light),
+            2 => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
 /// Column layout of Export CSV (Export panel), saved: core's [`CsvLayout`] in the form the
 /// Settings file keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -103,6 +132,8 @@ pub struct Settings {
     /// start). New Projects are Drafts in the drafts directory, not created here (ADR 0009).
     pub default_folder: Option<PathBuf>,
     pub marker_size: MarkerSize,
+    /// Colour scheme: the OS's (default), light or dark.
+    pub theme: ThemeSetting,
     /// Column layout of Export CSV in the Export panel.
     pub csv_layout: CsvLayoutSetting,
     /// Auto-trace defaults for new Datasets (Settings ▸ Auto-trace): the colour metric and its
@@ -129,6 +160,7 @@ impl Default for Settings {
             loupe_always: false,
             default_folder: None,
             marker_size: MarkerSize::default(),
+            theme: ThemeSetting::default(),
             csv_layout: CsvLayoutSetting::default(),
             trace_metric: ColourMetric::default(),
             trace_tolerance: ColourMetric::default().default_tolerance(),
@@ -258,6 +290,19 @@ mod tests {
     }
 
     #[test]
+    fn theme_maps_to_its_index_and_defaults_to_the_system() {
+        assert_eq!(ThemeSetting::default(), ThemeSetting::System);
+        for t in [
+            ThemeSetting::System,
+            ThemeSetting::Light,
+            ThemeSetting::Dark,
+        ] {
+            assert_eq!(ThemeSetting::from_index(t.index()), Some(t));
+        }
+        assert_eq!(ThemeSetting::from_index(3), None);
+    }
+
+    #[test]
     fn marker_size_maps_to_the_scale_factor() {
         assert_eq!(MarkerSize::S.scale(), 0.7);
         assert_eq!(MarkerSize::M.scale(), 1.0);
@@ -383,6 +428,7 @@ mod tests {
             loupe_always: true,
             default_folder: Some(p("data")),
             marker_size: MarkerSize::L,
+            theme: ThemeSetting::Dark,
             trace_metric: ColourMetric::Rgb,
             trace_tolerance: 80.0,
             trace_kind: TraceKind::Markers,
