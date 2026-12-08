@@ -32,9 +32,10 @@ use std::time::Duration;
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
-    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, apply,
-    apply_with_image, classify_dropped, detect_axes, digitise_command, export_all, export_csv,
-    export_file_name, export_name, format_value, overlay_file_name, save_export, save_overlay,
+    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, add_figure, apply,
+    apply_shared_field, apply_with_image, classify_dropped, detect_axes, digitise_command,
+    export_all, export_csv, export_file_name, export_name, format_value, overlay_file_name,
+    pasted_name, remove_figure, rename_figure, save_export, save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -43,7 +44,7 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
-use digiplot_core::{ColourMetric, TraceKind, ZoneMode, ZoneStamp, rasterise_zones};
+use digiplot_core::{ColourMetric, Metadata, TraceKind, ZoneMode, ZoneStamp, rasterise_zones};
 use settings::{CsvLayoutSetting, MarkerSize, Settings};
 use state::{
     Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, SidePanel,
@@ -110,6 +111,13 @@ struct ZoneView {
     dataset: usize,
     stamps: Vec<ZoneStamp>,
     crop: Option<CropRegion>,
+}
+
+/// A Figure just added to a Project (see `App::try_add_figure`): its name, and whether the tab
+/// shows it (it does not if its image cannot be read: the reason).
+struct Added {
+    name: String,
+    shown: Result<(), String>,
 }
 
 /// An edit that came to nothing, as the status line says it (see `App::edit`): the refusal of
@@ -183,6 +191,10 @@ struct App {
     shown_fields: Option<Vec<String>>,
     /// A field to set again even if its text did not change (after the user edited it).
     refresh_field: Option<MetaField>,
+    /// The same two for the Shared metadata text fields of the Project panel ([`SHARED_TEXT`]
+    /// order).
+    shown_shared: Option<Vec<String>>,
+    refresh_shared: Option<MetaField>,
     /// Hex text last pushed to the colour field; set again only when it changes (or after a
     /// refused entry), so a refresh never overwrites what the user is typing.
     shown_hex: Option<String>,
@@ -228,6 +240,8 @@ impl App {
             shown_default_trace: None,
             shown_fields: None,
             refresh_field: None,
+            shown_shared: None,
+            refresh_shared: None,
             shown_hex: None,
             shown_recent: None,
             refresh_hex: false,
@@ -507,37 +521,33 @@ impl App {
         }
     }
 
-    /// Undo (`back`) or redo one step.
+    /// Undo (`back`) or redo one step. A step that changed another Figure shows that Figure
+    /// first, so the change is seen where it happened.
     fn history_step(&mut self, ui: &AppWindow, back: bool) {
-        if self.tab().drag != Drag::None {
+        if self.tab().drag != Drag::None || self.session().is_none() {
             return;
         }
-        let tab = self.tabs.active_mut();
-        let Some(s) = tab.session.as_mut() else {
-            return;
-        };
-        let crop = s.figure().crop;
-        let done = if back {
-            s.history.undo()
-        } else {
-            s.history.redo()
-        };
-        let crop_changed = s.figure().crop != crop;
-        // Indexes may now name other Points: drop the selected one.
-        tab.selection.point = None;
-        tab.selection.normalise(s.figure());
-        // A run's pending crosses are dropped (the value fields follow the Calibration again).
-        tab.calibrate.typed = None;
-        if tab.mode == state::Mode::Calibrate {
-            tab.calibrate.after_history(&s.figure().calibration);
-        }
+        let stepped = self.tab_mut().step_history(back);
         self.force_cal_values = true;
-        if crop_changed {
+        if stepped.figure_switched {
+            self.show_active(ui);
+            self.focus_canvas = true;
+        } else if stepped.crop_changed {
             self.frame(ui);
         }
-        match (back, done) {
-            (true, true) => self.info("Undone."),
-            (false, true) => self.info("Redone."),
+        if let Some(e) = stepped.error {
+            self.error(format!("Cannot show that Figure: {e}"));
+            return;
+        }
+        let figure = match self.session() {
+            Some(s) if stepped.figure_switched => {
+                format!(" (Figure {})", state::figure_label(s.figure()))
+            }
+            _ => String::new(),
+        };
+        match (back, stepped.done) {
+            (true, true) => self.info(format!("Undone{figure}.")),
+            (false, true) => self.info(format!("Redone{figure}.")),
             (true, false) => self.info("Nothing to undo."),
             (false, false) => self.info("Nothing to redo."),
         }
@@ -1063,31 +1073,237 @@ impl App {
     fn select_figure(&mut self, ui: &AppWindow, index: usize) -> bool {
         self.end_nudge_run();
         let tab = self.tabs.active_mut();
-        let Some(s) = tab.session.as_mut() else {
-            return false;
-        };
-        match s.set_active_figure(index) {
-            Ok(false) => return s.shows_figure(index),
+        match tab.show_figure(index) {
+            Ok(false) => return tab.session.as_ref().is_some_and(|s| s.shows_figure(index)),
             Ok(true) => {}
             Err(e) => {
                 self.error(format!("Cannot show that Figure: {e}"));
                 return false;
             }
         }
-        tab.drag = Drag::None;
-        tab.eyedropper = false;
-        tab.calibrate = if tab.mode == state::Mode::Calibrate {
-            Calibrate::start(&s.figure().calibration)
-        } else {
-            Calibrate::default()
-        };
-        tab.selection = Selection::default();
-        tab.selection.normalise(s.figure());
-        let message = format!("Figure: {}.", state::figure_label(s.figure()),);
+        let message = tab
+            .session
+            .as_ref()
+            .map(|s| format!("Figure: {}.", state::figure_label(s.figure())))
+            .unwrap_or_default();
         self.show_active(ui);
         self.focus_canvas = true;
         self.info(message);
         true
+    }
+
+    /// Add a Figure to the active tab's Project and show it: `make` copies the image into a new
+    /// Figure folder and gives the Figure (see [`ProjectFile::new_figure_from_file`]), the
+    /// History records the add as one undo step, and the Shared metadata is copied into the
+    /// Figure. Returns the Figure's name, or what went wrong.
+    fn add_figure(
+        &mut self,
+        ui: &AppWindow,
+        make: impl FnOnce(&mut ProjectFile, &Project) -> Result<Figure, IoError>,
+    ) -> Result<String, String> {
+        let added = self.try_add_figure(make)?;
+        match added.shown {
+            Ok(()) => {
+                self.show_active(ui);
+                self.focus_canvas = true;
+                Ok(added.name)
+            }
+            // The Figure is in the Project (Ctrl+Z takes it back), but its image cannot be read.
+            Err(e) => Err(format!(
+                "Figure {} was added but cannot be shown: {e}",
+                added.name
+            )),
+        }
+    }
+
+    /// [`App::add_figure`] without the window: the Figure is added and the tab shows it.
+    fn try_add_figure(
+        &mut self,
+        make: impl FnOnce(&mut ProjectFile, &Project) -> Result<Figure, IoError>,
+    ) -> Result<Added, String> {
+        self.end_nudge_run();
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_mut() else {
+            return Err("Open an image or a Project first.".into());
+        };
+        let figure = make(&mut s.file, s.history.project()).map_err(|e| e.to_string())?;
+        let index = add_figure(&mut s.history, figure).map_err(|e| format!("Refused: {e}"))?;
+        let name = state::figure_label(&s.project().figures[index]);
+        let shown = tab
+            .show_figure(index)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        Ok(Added { name, shown })
+    }
+
+    /// Project ▸ Add Figure from image…: each PNG or JPEG becomes a Figure of the Project, the
+    /// last one shown. What could not be added is reported once, after all were tried.
+    fn add_figures_from_files(&mut self, ui: &AppWindow, paths: &[PathBuf]) {
+        let mut added = Vec::new();
+        let mut problems = Vec::new();
+        for path in paths {
+            let result = match classify_dropped(path) {
+                Dropped::Image(image) => self.add_figure(ui, |file, project| {
+                    file.new_figure_from_file(project, &image)
+                }),
+                Dropped::Project(_) => Err("a Project folder is not an image".into()),
+                Dropped::Unsupported(_) => Err("not a PNG or JPEG image".into()),
+            };
+            match result {
+                Ok(name) => added.push(name),
+                Err(reason) => problems.push(format!("{} ({reason})", file_name(path))),
+            }
+        }
+        match (added.as_slice(), problems.is_empty()) {
+            ([name], true) => self.info(format!("Added Figure {name}. Ctrl+Z undoes it.")),
+            _ => {
+                if let Some((message, error)) = count_summary(added.len(), "added", &problems) {
+                    if error {
+                        self.error(message)
+                    } else {
+                        self.info(message)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Project ▸ Add Figure from clipboard: the image on the clipboard becomes a Figure named
+    /// `pasted-<timestamp>`.
+    fn add_figure_from_image(&mut self, ui: &AppWindow, image: &RgbaImage) {
+        let name = pasted_name(unix_now());
+        match self.add_figure(ui, |file, project| {
+            file.new_figure_from_image(project, image, &name)
+        }) {
+            Ok(name) => self.info(format!("Added Figure {name}. Ctrl+Z undoes it.")),
+            Err(reason) => self.error(format!("Could not add the pasted image: {reason}")),
+        }
+    }
+
+    /// Rename the shown Figure (its metadata `figure`; its folder keeps its name). One undo step.
+    fn rename_figure(&mut self, name: &str) {
+        let Some(s) = self.session_mut() else {
+            return;
+        };
+        let before = state::figure_label(s.figure());
+        if state::rename_is_noop(s.figure(), name) {
+            // OK with the name it shows (the prefilled one): no undo step for nothing.
+            return;
+        }
+        match rename_figure(&mut s.history, s.active_figure, name) {
+            Ok(()) => {
+                let after = state::figure_label(s.figure());
+                if after != before {
+                    self.info(format!(
+                        "Figure {before} renamed {after}. Ctrl+Z undoes it."
+                    ));
+                }
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+        self.refresh_field = Some(MetaField::Figure);
+    }
+
+    /// Remove the Figure `slug` of tab `id` (the one the user confirmed; the tab or the Figure
+    /// may have changed while the question was open). If it is the one shown, the next one is
+    /// shown first (so a Figure that cannot be read refuses the removal rather than leaving the
+    /// tab on a Figure that is gone). One undo step; the folder goes at the next Save.
+    fn remove_figure(&mut self, ui: &AppWindow, id: u64, slug: &str) {
+        match self.try_remove_figure(id, slug) {
+            Ok(message) => {
+                if self.tabs.is_active_id(id) {
+                    self.show_active(ui);
+                    self.focus_canvas = true;
+                }
+                self.info(message);
+            }
+            Err(message) => self.error(message),
+        }
+    }
+
+    fn try_remove_figure(&mut self, id: u64, slug: &str) -> Result<String, String> {
+        let tab = self
+            .tabs
+            .by_id_mut(id)
+            .ok_or("The tab was closed: nothing removed.")?;
+        let s = tab
+            .session
+            .as_ref()
+            .ok_or("The tab holds no Project: nothing removed.")?;
+        let figures = &s.project().figures;
+        let index = figures
+            .iter()
+            .position(|f| f.slug == slug)
+            .ok_or_else(|| format!("Figure {slug} is already gone: nothing removed."))?;
+        let name = state::figure_label(&figures[index]);
+        if !state::can_remove_figure(s.project()) {
+            return Err(ProjectError::LastFigure.to_string());
+        }
+        if s.shows_figure(index) {
+            let next = if index + 1 < figures.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            tab.show_figure(next).map_err(|e| {
+                format!("Not removed: the Figure to show instead cannot be read: {e}")
+            })?;
+        }
+        let s = tab.session.as_mut().ok_or("The tab holds no Project.")?;
+        remove_figure(&mut s.history, index).map_err(|e| format!("Refused: {e}"))?;
+        // Nothing is kept for it; the index of the Figure shown may have moved.
+        s.forget_figure(slug);
+        if s.resync(None).changed {
+            tab.figure_switched();
+        }
+        Ok(format!(
+            "Removed Figure {name}. Ctrl+Z brings it back until the next Save."
+        ))
+    }
+
+    /// A Shared metadata field was committed (see [`App::fields_owner`] for `owner`). Sets it
+    /// (one undo step) and returns the offer to apply the new value to the Figures that still
+    /// hold the old one, if there are some.
+    fn commit_shared(&mut self, owner: u64, key: &str, text: &str) -> Option<state::SharedOffer> {
+        if !self.tabs.is_active_id(owner) {
+            return None;
+        }
+        let field = MetaField::from_key(key).filter(|f| f.is_shared())?;
+        let old = self.session()?.project().shared.field_text(field)?;
+        if old == text {
+            // Nothing typed: the field already shows what the Project has.
+            return None;
+        }
+        self.refresh_shared = Some(field);
+        let s = self.session_mut()?;
+        if let Err(e) = set_shared_field(&mut s.history, field, text) {
+            self.error(format!("Refused: {e}"));
+            return None;
+        }
+        let project = self.session()?.project();
+        let offer = state::shared_offer(project, field, &old);
+        if project.shared.field_text(field).as_deref() != Some(old.as_str()) {
+            self.info(format!(
+                "Shared {} set. New Figures start with it. Ctrl+Z undoes it.",
+                state::shared_field_label(field)
+            ));
+        }
+        offer
+    }
+
+    /// The user agreed to give the Figures of tab `id` that hold `old` the Shared value of `field`.
+    fn apply_shared(&mut self, id: u64, field: MetaField, old: &str) {
+        let Some(s) = self.tabs.by_id_mut(id).and_then(|tab| tab.session.as_mut()) else {
+            self.error("The tab was closed: nothing applied.");
+            return;
+        };
+        match apply_shared_field(&mut s.history, field, old) {
+            Ok(n) => self.info(format!(
+                "Shared {} applied to {n} Figure(s). Ctrl+Z undoes it.",
+                state::shared_field_label(field)
+            )),
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
     }
 
     /// The Trace control: Auto-trace the Dataset `dataset` (the active one when the button was
@@ -1457,7 +1673,8 @@ impl App {
         };
         match result {
             Ok(()) => {
-                s.saved = project;
+                // The Save deleted the folders of removed Figures: no undo brings one back.
+                s.saved_as(project);
                 self.info(format!("Saved {folder}."));
             }
             Err(IoError::ChangedOnDisk(_)) => self.error(format!(
@@ -1629,6 +1846,16 @@ impl App {
             control::Change::Switched => {
                 self.show_active(ui);
                 self.focus_canvas = true;
+            }
+            control::Change::FigureSwitched { tab: id } => {
+                if let Some(tab) = self.tabs.by_id_mut(id) {
+                    tab.figure_switched();
+                }
+                if self.tabs.is_active_id(id) {
+                    self.force_cal_values = true;
+                    self.show_active(ui);
+                    self.focus_canvas = true;
+                }
             }
             control::Change::Loaded => {
                 self.show_active(ui);
@@ -1896,6 +2123,40 @@ fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Figure>) {
     ui.set_meta_x(state::choice_index(&meta, MetaField::XCondition));
 }
 
+/// The Shared metadata fields of the Project panel that are text fields (the others are combo
+/// boxes).
+const SHARED_TEXT: [MetaField; 3] = [MetaField::Paper, MetaField::XUnit, MetaField::YUnit];
+
+fn set_shared_text(ui: &AppWindow, field: MetaField, text: SharedString) {
+    match field {
+        MetaField::Paper => ui.set_shared_paper(text),
+        MetaField::XUnit => ui.set_shared_x_unit(text),
+        MetaField::YUnit => ui.set_shared_y_unit(text),
+        _ => {}
+    }
+}
+
+/// Set the Shared metadata fields of the Project panel from the Project, as [`push_metadata`]
+/// does for a Figure's own: text fields only where their text changed (or the user just edited
+/// them), combo boxes always.
+fn push_shared(ui: &AppWindow, app: &mut App, meta: &Metadata) {
+    let texts: Vec<String> = SHARED_TEXT
+        .iter()
+        .map(|f| state::field_text(meta, *f))
+        .collect();
+    for (i, f) in SHARED_TEXT.iter().enumerate() {
+        let shown = app.shown_shared.as_ref().map(|s| &s[i]);
+        if shown != Some(&texts[i]) || app.refresh_shared == Some(*f) {
+            set_shared_text(ui, *f, texts[i].as_str().into());
+        }
+    }
+    app.shown_shared = Some(texts);
+    app.refresh_shared = None;
+    ui.set_shared_source(state::choice_index(meta, MetaField::Source));
+    ui.set_shared_type(state::choice_index(meta, MetaField::RecordType));
+    ui.set_shared_x(state::choice_index(meta, MetaField::XCondition));
+}
+
 /// The window title's note that an agent can drive the window.
 fn port_tag(port: Option<u16>) -> String {
     port.map(|p| format!(" (control port {p})"))
@@ -2130,6 +2391,10 @@ fn push(ui: &AppWindow, app: &mut App) {
         app.shown_hex = None;
         app.shown_trace = None;
         push_metadata(ui, app, None);
+        push_shared(ui, app, &Metadata::default());
+        ui.set_figure_count(0);
+        ui.set_can_remove_figure(false);
+        ui.set_figure_name("".into());
         return;
     };
     let tab = app.tabs.active();
@@ -2278,6 +2543,9 @@ fn push(ui: &AppWindow, app: &mut App) {
         .collect();
     sync(&app.models.tree, tree);
     ui.set_figure_status(state::status_figure(project, s.active_figure).into());
+    ui.set_figure_count(project.figures.len() as i32);
+    ui.set_can_remove_figure(state::can_remove_figure(project));
+    ui.set_figure_name(state::figure_label(p).into());
     sync(
         &app.models.image_colours,
         s.image_colours.iter().copied().map(rgb_color).collect(),
@@ -2348,7 +2616,9 @@ fn push(ui: &AppWindow, app: &mut App) {
     );
 
     let p = p.clone();
+    let shared = state::shared_metadata(project);
     push_metadata(ui, app, Some(&p));
+    push_shared(ui, app, &shared);
 
     if std::mem::take(&mut app.focus_cal_value) {
         ui.invoke_focus_cal_value();
@@ -2589,6 +2859,128 @@ impl Ctx {
             return;
         };
         self.update(move |_, app| app.export_all(&out));
+    }
+
+    /// Edit ▸ Undo, Redo, Ctrl+Z and Ctrl+Y. A field typed in is committed first, to the Figure it
+    /// was typed under: the step may show another one.
+    fn history_step(&self, back: bool) {
+        self.commit_fields();
+        self.update(move |ui, app| app.history_step(ui, back));
+    }
+
+    /// Project ▸ Add Figure from image…: pick PNG or JPEG files to add as Figures.
+    fn add_figure_from_image(&self) {
+        if self.app.borrow().session().is_none() {
+            return;
+        }
+        self.commit_fields();
+        let Some(images) = self
+            .file_dialog("Add a figure image to the Project")
+            .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
+            .pick_files()
+        else {
+            return;
+        };
+        self.update(move |ui, app| app.add_figures_from_files(ui, &images));
+    }
+
+    /// Project ▸ Add Figure from clipboard: the image on the clipboard, or the image files copied
+    /// in the file manager, as Figures of the Project.
+    fn add_figure_from_clipboard(&self) {
+        if self.app.borrow().session().is_none() {
+            return;
+        }
+        self.commit_fields();
+        match clipboard_content() {
+            Ok(Pasted::Image(image)) => {
+                self.update(move |ui, app| app.add_figure_from_image(ui, &image))
+            }
+            Ok(Pasted::Files(files)) => {
+                self.update(move |ui, app| app.add_figures_from_files(ui, &files))
+            }
+            Err(message) => self.update(move |_, app| app.error(message)),
+        }
+    }
+
+    /// The Rename dialog's OK: the shown Figure gets this name.
+    fn rename_figure(&self, name: String) {
+        self.commit_fields();
+        self.update(move |_, app| app.rename_figure(&name));
+    }
+
+    /// The Remove Figure button: ask, then remove the Figure that was shown when it was pressed
+    /// (never the last one).
+    fn remove_figure(&self) {
+        self.commit_fields();
+        let target = {
+            let app = self.app.borrow();
+            let tab = app.tab();
+            tab.session.as_ref().and_then(|s| {
+                state::can_remove_figure(s.project()).then(|| {
+                    (
+                        tab.id,
+                        s.figure().slug.clone(),
+                        state::remove_figure_message(s.figure()),
+                    )
+                })
+            })
+        };
+        let Some((id, slug, question)) = target else {
+            self.update(|_, app| app.error(ProjectError::LastFigure.to_string()));
+            return;
+        };
+        let mut dialog = MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title("Remove the Figure?")
+            .set_description(question)
+            .set_buttons(MessageButtons::YesNo);
+        if let Some(ui) = self.ui.upgrade() {
+            dialog = dialog.set_parent(&ui.window().window_handle());
+        }
+        if dialog.show() != MessageDialogResult::Yes {
+            return;
+        }
+        self.update(move |ui, app| app.remove_figure(ui, id, &slug));
+    }
+
+    /// A Shared metadata field was committed in the Project panel. If it changed and Figures
+    /// still hold the old value, ask whether to apply the new one to them.
+    fn commit_shared(&self, owner: u64, key: String, text: String) {
+        let ctx = self.clone();
+        self.update(move |_, app| {
+            if let Some(offer) = app.commit_shared(owner, &key, &text) {
+                // The question is a modal dialog: ask once this update has ended.
+                slint::Timer::single_shot(Duration::ZERO, move || ctx.offer_shared(owner, offer));
+            }
+        });
+    }
+
+    /// Ask whether to apply a changed Shared value to the Figures of tab `id` that hold the old
+    /// one, and do so on Yes.
+    fn offer_shared(&self, id: u64, offer: state::SharedOffer) {
+        let question = {
+            let app = self.app.borrow();
+            let Some(s) = app
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.session.as_ref())
+            else {
+                return;
+            };
+            state::shared_offer_message(&offer, s.project())
+        };
+        let mut dialog = MessageDialog::new()
+            .set_level(MessageLevel::Info)
+            .set_title("Apply the Shared value to the Figures?")
+            .set_description(question)
+            .set_buttons(MessageButtons::YesNo);
+        if let Some(ui) = self.ui.upgrade() {
+            dialog = dialog.set_parent(&ui.window().window_handle());
+        }
+        if dialog.show() == MessageDialogResult::Yes {
+            self.update(move |_, app| app.apply_shared(id, offer.field, &offer.old));
+        }
     }
 
     /// Open Project…: pick a `<name>.digiplot` folder.
@@ -2989,18 +3381,20 @@ fn file_name(path: &Path) -> String {
 /// nothing failed and at most one Project was opened (that one's own message stands). The flag is
 /// true for an error. For example "2 opened; not opened: a.png (...); notes.txt (...)."
 fn import_summary(opened: usize, problems: &[String]) -> Option<(String, bool)> {
+    count_summary(opened, "opened", problems)
+}
+
+/// [`import_summary`] for any verb: "2 added; not added: a.png (...)."
+fn count_summary(done: usize, verb: &str, problems: &[String]) -> Option<(String, bool)> {
     if problems.is_empty() {
-        return (opened > 1).then(|| (format!("{opened} opened."), false));
+        return (done > 1).then(|| (format!("{done} {verb}."), false));
     }
-    let opened = if opened > 0 {
-        format!("{opened} opened; ")
+    let done = if done > 0 {
+        format!("{done} {verb}; ")
     } else {
         String::new()
     };
-    Some((
-        format!("{opened}not opened: {}.", problems.join("; ")),
-        true,
-    ))
+    Some((format!("{done}not {verb}: {}.", problems.join("; ")), true))
 }
 
 /// What the clipboard holds that digiplot can use.
@@ -3172,9 +3566,9 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_save_project(move || c.save());
     let c = ctx.clone();
-    ui.on_undo(move || c.update(|ui, app| app.history_step(ui, true)));
+    ui.on_undo(move || c.history_step(true));
     let c = ctx.clone();
-    ui.on_redo(move || c.update(|ui, app| app.history_step(ui, false)));
+    ui.on_redo(move || c.history_step(false));
     let c = ctx.clone();
     ui.on_set_mode(move |mode| c.update(move |ui, app| app.set_mode(ui, state_mode(mode))));
     let c = ctx.clone();
@@ -3265,8 +3659,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
             Command::NewTab => c.new_tab(),
             Command::CloseTab => c.close_active_tab(),
             Command::Paste => c.paste_image(),
-            Command::Undo => c.update(|ui, app| app.history_step(ui, true)),
-            Command::Redo => c.update(|ui, app| app.history_step(ui, false)),
+            Command::Undo => c.history_step(true),
+            Command::Redo => c.history_step(false),
             Command::Delete => c.update(|_, app| app.delete_selected()),
         }
         true
@@ -3400,6 +3794,20 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_export_all(move || c.export_all());
     let c = ctx.clone();
+    ui.on_add_figure_image(move || c.add_figure_from_image());
+    let c = ctx.clone();
+    ui.on_add_figure_clipboard(move || c.add_figure_from_clipboard());
+    let c = ctx.clone();
+    ui.on_figure_rename(move |name| c.rename_figure(name.to_string()));
+    let c = ctx.clone();
+    ui.on_figure_remove(move || c.remove_figure());
+    let c = ctx.clone();
+    let owner = ctx.app.borrow().fields_owner.clone();
+    ui.on_shared_commit(move |field, text| {
+        // The tab the fields showed when this was typed: read now, not when the update runs.
+        c.commit_shared(owner.get(), field.to_string(), text.to_string())
+    });
+    let c = ctx.clone();
     ui.on_command_copied(move || {
         c.update(|_, app| app.info("The literarthur digitise command is in the clipboard."))
     });
@@ -3490,6 +3898,7 @@ fn open_url(url: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use digiplot_core::ProjectError;
 
     #[test]
     fn an_import_reports_its_failures_once() {
@@ -3571,6 +3980,12 @@ mod tests {
             let call = format!("root.meta-commit(\"{key}\", root.meta-{key});");
             assert!(body.contains(&call), "commit-fields lacks {call}");
         }
+        // The Shared metadata text fields of the Project panel, too.
+        for field in SHARED_TEXT {
+            let key = field.key();
+            let call = format!("root.shared-commit(\"{key}\", root.shared-{key});");
+            assert!(body.contains(&call), "commit-fields lacks {call}");
+        }
         // The Dataset colour field commits on focus loss too.
         assert!(body.contains("root.colour-hex-commit(root.colour-hex);"));
         // And no Metadata row that commits text on focus loss is missing from the list: each
@@ -3583,5 +3998,187 @@ mod tests {
             .collect();
         let text_keys: Vec<&str> = MetaField::TEXT.iter().map(|f| f.key()).collect();
         assert_eq!(rows, text_keys, "FieldRows and MetaField::TEXT differ");
+        let shared_rows: Vec<&str> = slint
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("commit(t) => { root.shared-commit(\"")
+            })
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        let shared_keys: Vec<&str> = SHARED_TEXT.iter().map(|f| f.key()).collect();
+        assert_eq!(shared_rows, shared_keys, "FieldRows and SHARED_TEXT differ");
+    }
+
+    /// An App with one tab on a Project of one Figure, `a` (an 8 x 6 image).
+    fn app_with_project(dir: &Path) -> App {
+        let image = dir.join("a.png");
+        image_file(&image, 8, 6);
+        let (file, project) = ProjectFile::create(&image, dir).unwrap();
+        let mut app = App::new(Settings::default(), None);
+        app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
+        app
+    }
+
+    fn image_file(path: &Path, width: u32, height: u32) {
+        RgbaImage::from_raw(width, height, vec![255u8; (width * height * 4) as usize])
+            .unwrap()
+            .save(path)
+            .unwrap();
+    }
+
+    /// Add the image `name` (a `width` x `height` PNG in `dir`) as a Figure, as the menu does.
+    fn add_image(app: &mut App, dir: &Path, name: &str, width: u32, height: u32) -> Added {
+        let path = dir.join(name);
+        image_file(&path, width, height);
+        app.try_add_figure(|file, project| file.new_figure_from_file(project, &path))
+            .unwrap()
+    }
+
+    fn paper_of(app: &App, figure: usize) -> Option<String> {
+        app.session().unwrap().project().figures[figure]
+            .metadata
+            .paper
+            .clone()
+    }
+
+    #[test]
+    fn a_new_figure_is_selected_and_starts_with_the_shared_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let owner = app.tab().id;
+        // Nothing holds a value yet but the first Figure, with no paper: it is offered the value.
+        assert!(app.commit_shared(owner, "paper", "Doe2020").is_some());
+
+        let added = add_image(&mut app, dir.path(), "second.png", 20, 10);
+        assert_eq!(added.name, "second");
+        assert!(added.shown.is_ok());
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 2);
+        assert!(s.shows_figure(1));
+        assert_eq!(s.image.dimensions(), (20, 10));
+        assert_eq!(paper_of(&app, 1).as_deref(), Some("Doe2020"));
+        // The first Figure kept its own (empty) value.
+        assert_eq!(paper_of(&app, 0), None);
+
+        // One undo step: the Figure is gone again and the first one is shown.
+        let stepped = app.tab_mut().step_history(true);
+        assert!(stepped.done && stepped.figure_switched);
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 1);
+        assert!(s.shows_figure(0));
+    }
+
+    #[test]
+    fn a_shared_change_offers_only_the_figures_holding_the_old_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let owner = app.tab().id;
+        add_image(&mut app, dir.path(), "second.png", 20, 10);
+        add_image(&mut app, dir.path(), "third.png", 12, 12);
+        // The second Figure has its own paper; the first and the third follow the (empty) Shared.
+        app.session_mut()
+            .unwrap()
+            .history
+            .edit_figure(1, |f| {
+                f.metadata.paper = Some("Own2019".into());
+                Ok::<_, ProjectError>(())
+            })
+            .unwrap();
+
+        let offer = app.commit_shared(owner, "paper", "Doe2020").unwrap();
+        assert_eq!(offer.field, MetaField::Paper);
+        assert_eq!((offer.old.as_str(), offer.new.as_str()), ("", "Doe2020"));
+        assert_eq!(offer.figures, [0, 2]);
+        // Nothing is applied until the user agrees.
+        assert_eq!(paper_of(&app, 0), None);
+        assert_eq!(
+            app.session().unwrap().project().shared.paper.as_deref(),
+            Some("Doe2020")
+        );
+
+        app.apply_shared(owner, offer.field, &offer.old);
+        assert_eq!(paper_of(&app, 0).as_deref(), Some("Doe2020"));
+        assert_eq!(paper_of(&app, 1).as_deref(), Some("Own2019"));
+        assert_eq!(paper_of(&app, 2).as_deref(), Some("Doe2020"));
+
+        // Typing the value the field already has is no change and offers nothing; a change when
+        // every Figure follows the value already offers nothing either.
+        assert!(app.commit_shared(owner, "paper", "Doe2020").is_none());
+        // A commit for a tab that is not the active one is dropped.
+        assert!(app.commit_shared(owner + 1, "paper", "Roe2021").is_none());
+        // Only the Shared fields are Shared: the page is the Figure's own.
+        assert!(app.commit_shared(owner, "page", "3").is_none());
+        assert_eq!(
+            app.session().unwrap().project().shared.paper.as_deref(),
+            Some("Doe2020")
+        );
+    }
+
+    #[test]
+    fn the_last_figure_cannot_be_removed_and_removing_the_shown_one_shows_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let id = app.tab().id;
+        assert!(!state::can_remove_figure(app.session().unwrap().project()));
+        let err = app.try_remove_figure(id, "a").unwrap_err();
+        assert!(err.contains("at least one figure"), "{err}");
+        assert_eq!(app.session().unwrap().project().figures.len(), 1);
+        assert!(!app.session().unwrap().history.can_undo());
+
+        add_image(&mut app, dir.path(), "second.png", 20, 10);
+        assert!(state::can_remove_figure(app.session().unwrap().project()));
+        // The second Figure is shown; removing it shows the first (the index stays in range).
+        app.tab_mut().selection.active = Some(0);
+        let message = app.try_remove_figure(id, "second").unwrap();
+        assert!(message.contains("Removed Figure second"), "{message}");
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 1);
+        assert!(s.shows_figure(0));
+        assert_eq!(s.image.dimensions(), (8, 6));
+        assert_eq!(app.tab().selection.active, None);
+
+        // The folder stays until a Save: the undo brings the Figure back, shown.
+        let stepped = app.tab_mut().step_history(true);
+        assert!(stepped.done && stepped.figure_switched && stepped.error.is_none());
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 2);
+        assert!(s.shows_figure(1));
+        assert_eq!(s.image.dimensions(), (20, 10));
+
+        // A Figure that is not there (the tab changed under the question) is not removed.
+        let err = app.try_remove_figure(id, "nowhere").unwrap_err();
+        assert!(err.contains("already gone"), "{err}");
+    }
+
+    #[test]
+    fn removing_a_figure_that_is_not_shown_keeps_the_one_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let id = app.tab().id;
+        add_image(&mut app, dir.path(), "second.png", 20, 10);
+        add_image(&mut app, dir.path(), "third.png", 12, 12);
+        // Third is shown; removing the first one moves its index, not the Figure.
+        app.try_remove_figure(id, "a").unwrap();
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 2);
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (1, "third"));
+        assert!(s.shows_figure(1));
+    }
+
+    #[test]
+    fn a_figure_is_renamed_without_moving_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        // OK on the prefilled label (the slug) records nothing.
+        app.rename_figure("a");
+        assert!(!app.session().unwrap().history.can_undo());
+        assert_eq!(app.session().unwrap().figure().metadata.figure, None);
+        app.rename_figure("Fig. 35");
+        let s = app.session().unwrap();
+        assert_eq!(state::figure_label(s.figure()), "Fig. 35");
+        assert_eq!(s.figure().slug, "a");
+        assert!(app.tab_mut().step_history(true).done);
+        assert_eq!(state::figure_label(app.session().unwrap().figure()), "a");
     }
 }

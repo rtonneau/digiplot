@@ -10,7 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use digiplot_core::{CropRegion, DetectedAxes, Figure, History, IoError, Project, ProjectFile};
+use digiplot_core::{
+    CropRegion, DetectedAxes, Figure, History, IoError, Project, ProjectFile, StepReport,
+};
 
 use crate::state::{Calibrate, Drag, Mode, Selection};
 use crate::view::View;
@@ -47,6 +49,16 @@ pub struct Session {
     parked: Vec<(FigureKey, FigureState)>,
 }
 
+/// What [`Session::resync`] did.
+#[derive(Debug)]
+pub struct Resynced {
+    /// Another Figure is shown than before: its image is in the Session, and what belongs to the
+    /// Figure shown (selection, Calibration run) starts afresh (see [`Tab::figure_switched`]).
+    pub changed: bool,
+    /// Why the Figure asked for could not be shown (its image cannot be read), if it could not.
+    pub error: Option<IoError>,
+}
+
 /// What a parked [`FigureState`] was read for: the Figure's slug and image (its file name and
 /// pixel size, and the length and modification time of the image copy on disk). A Figure that
 /// takes the slug of one removed has another key unless its image is the same file, so it never
@@ -62,6 +74,15 @@ struct FigureKey {
 }
 
 impl FigureKey {
+    /// True if `figure` is the Figure this key was read for, by slug, image file and pixel size
+    /// (not the stamp of the copy on disk, which a Save may change under a Figure that is shown).
+    fn is_figure_of(&self, figure: &Figure) -> bool {
+        self.slug == figure.slug
+            && self.image_file == figure.image_file
+            && self.width == figure.image_width
+            && self.height == figure.image_height
+    }
+
     fn of(figure: &Figure, folder: &Path) -> Self {
         let stamp = std::fs::metadata(figure.image_path(folder))
             .ok()
@@ -113,17 +134,19 @@ impl Session {
 
     /// True if Figure `index` of the Project is the one shown.
     pub fn shows_figure(&self, index: usize) -> bool {
-        self.active_figure == index && index < self.history.project().figures.len()
+        self.active_figure == index
+            && self
+                .history
+                .project()
+                .figures
+                .get(index)
+                .is_some_and(|f| self.shown.is_figure_of(f))
     }
 
     /// Drop what is kept for the Figure with `slug` while it is not shown (its view and image):
     /// to call when that Figure is removed, or its add undone, so a Figure that later takes the
     /// slug starts afresh. (A kept entry is checked against the Figure's image before it is
     /// reused, so this is a release of memory and a second guard, not the only one.)
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Figure add and remove of ticket 08 call it")
-    )]
     pub fn forget_figure(&mut self, slug: &str) {
         self.parked.retain(|(key, _)| key.slug != slug);
     }
@@ -131,14 +154,18 @@ impl Session {
     /// Show and edit the Figure at `index`: the shown Figure's view (zoom, pan, framing) and
     /// image are kept for when it is shown again, and the Figure's own come back (a Figure not
     /// shown before is read from its folder and framed). True if the Figure changed; false for
-    /// the Figure already shown and for an index that names none. On an error (its image cannot
+    /// the Figure already shown (the index it has now becomes the active one, as after a Figure
+    /// before it was removed) and for an index that names none. On an error (its image cannot
     /// be read) nothing changes.
     pub fn set_active_figure(&mut self, index: usize) -> Result<bool, IoError> {
         let project = self.history.project();
-        if index == self.active_figure || index >= project.figures.len() {
+        let Some(target) = project.figures.get(index) else {
+            return Ok(false);
+        };
+        if self.shown.is_figure_of(target) {
+            self.active_figure = index;
             return Ok(false);
         }
-        let target = &project.figures[index];
         let folder = self.file.figure_folder(target);
         let target_key = FigureKey::of(target, &folder);
         let incoming = match self.parked.iter().position(|(key, _)| *key == target_key) {
@@ -171,7 +198,83 @@ impl Session {
         self.parked.push((left, outgoing));
         self.active_figure = index;
         self.history.end_run();
+        self.forget_gone_figures();
         Ok(true)
+    }
+
+    /// Drop what is kept for Figures the Project no longer has (a removed one, an add that was
+    /// undone), through [`Session::forget_figure`].
+    fn forget_gone_figures(&mut self) {
+        let gone: Vec<String> = self
+            .parked
+            .iter()
+            .map(|(key, _)| key.slug.as_str())
+            .filter(|slug| {
+                self.history
+                    .project()
+                    .figures
+                    .iter()
+                    .all(|f| f.slug != *slug)
+            })
+            .map(str::to_string)
+            .collect();
+        for slug in gone {
+            self.forget_figure(&slug);
+        }
+    }
+
+    /// After a change that may have changed the list of Figures (a Figure added or removed, an
+    /// undo or a redo of either): put the Session on the Figure it should show, and keep
+    /// `active_figure` inside the Project. `prefer` is the Figure to show (an undo's changed
+    /// Figure, clamped to the Figures there are); without it the Figure shown stays shown (at the
+    /// index it has now), or, if it is gone, the one at the same place. A Figure whose image
+    /// cannot be read is skipped for the next one, with the reason in the result.
+    pub fn resync(&mut self, prefer: Option<usize>) -> Resynced {
+        let project = self.history.project();
+        let last = project.figures.len().saturating_sub(1);
+        let here = project
+            .figures
+            .iter()
+            .position(|f| self.shown.is_figure_of(f));
+        let target = prefer
+            .map(|i| i.min(last))
+            .or(here)
+            .unwrap_or(self.active_figure.min(last));
+        let mut error = None;
+        for index in std::iter::once(target).chain(here).chain(0..=last) {
+            match self.set_active_figure(index) {
+                Ok(changed) => {
+                    // The Figure shown may be one that was parked: nothing kept for what is gone.
+                    self.forget_gone_figures();
+                    return Resynced { changed, error };
+                }
+                Err(e) => error = error.or(Some(e)),
+            }
+        }
+        // No Figure could be shown: keep what is shown, but inside the Project.
+        self.active_figure = self.active_figure.min(last);
+        Resynced {
+            changed: false,
+            error,
+        }
+    }
+
+    /// [`Session::resync`] after an undo or a redo that reported `report`, when the Project had
+    /// `figures_before` Figures before the step. A step that left fewer Figures (an add undone, a
+    /// remove redone) changed a Figure that is gone: its index would only be clamped onto
+    /// another Figure, so the Figure shown stays shown when it is still there.
+    pub fn follow_step(&mut self, report: StepReport, figures_before: usize) -> Resynced {
+        let gone = self.history.project().figures.len() < figures_before;
+        self.resync(report.figure.filter(|_| !gone))
+    }
+
+    /// The Project was saved as `project`: it is the state last saved. The Save deleted the
+    /// folders of the Figures it no longer lists, so the History forgets the steps that would
+    /// bring one back (see [`History::prune`]).
+    pub fn saved_as(&mut self, project: Project) {
+        let file = &self.file;
+        self.history.prune(|p| file.has_images(p));
+        self.saved = project;
     }
 
     pub fn folder(&self) -> &Path {
@@ -293,6 +396,75 @@ impl Tab {
         })
     }
 
+    /// Another Figure is shown: the selection and the Calibration run belong to the Figure that
+    /// was shown, so they start afresh (a run starts in Calibrate mode when the new Figure has no
+    /// Calibration), and a drag or the eyedropper is dropped.
+    pub fn figure_switched(&mut self) {
+        self.drag = Drag::None;
+        self.eyedropper = false;
+        let Some(s) = &self.session else {
+            return;
+        };
+        self.calibrate = if self.mode == Mode::Calibrate {
+            Calibrate::start(&s.figure().calibration)
+        } else {
+            Calibrate::default()
+        };
+        self.selection = Selection::default();
+        self.selection.normalise(s.figure());
+    }
+
+    /// Show Figure `index` of the Project (see [`Session::set_active_figure`]), with the state
+    /// that belongs to the Figure starting afresh when it changed.
+    pub fn show_figure(&mut self, index: usize) -> Result<bool, IoError> {
+        let Some(s) = self.session.as_mut() else {
+            return Ok(false);
+        };
+        let changed = s.set_active_figure(index)?;
+        if changed {
+            self.figure_switched();
+        }
+        Ok(changed)
+    }
+
+    /// Undo (`back`) or redo one step of the Project's History. A step that changed another
+    /// Figure switches to that Figure first (and one that added or removed a Figure keeps the
+    /// active one in range), so the change is seen where it happened.
+    pub fn step_history(&mut self, back: bool) -> Stepped {
+        let mut out = Stepped::default();
+        let Some(s) = self.session.as_mut() else {
+            return out;
+        };
+        let crop = s.figure().crop;
+        let figures_before = s.project().figures.len();
+        let report = if back {
+            s.history.undo_step()
+        } else {
+            s.history.redo_step()
+        };
+        let Some(report) = report else {
+            return out;
+        };
+        out.done = true;
+        let resynced = s.follow_step(report, figures_before);
+        out.error = resynced.error.map(|e| e.to_string());
+        out.figure_switched = resynced.changed;
+        if resynced.changed {
+            self.figure_switched();
+        } else {
+            out.crop_changed = s.figure().crop != crop;
+            // Indexes may now name other Points: drop the selected one.
+            self.selection.point = None;
+            self.selection.normalise(s.figure());
+            // A run's pending crosses are dropped (the value fields follow the Calibration again).
+            self.calibrate.typed = None;
+            if self.mode == Mode::Calibrate {
+                self.calibrate.after_history(&s.figure().calibration);
+            }
+        }
+        out
+    }
+
     /// The window moves to another tab: drop what only makes sense under the pointer (a drag, the
     /// armed eyedropper) and end the run of arrow-key nudges.
     fn leave(&mut self) {
@@ -302,6 +474,20 @@ impl Tab {
             s.history.end_run();
         }
     }
+}
+
+/// What [`Tab::step_history`] did.
+#[derive(Debug, Default)]
+pub struct Stepped {
+    /// There was a step to take.
+    pub done: bool,
+    /// The step changed another Figure than the one shown (or removed the one shown): the tab
+    /// shows that Figure now.
+    pub figure_switched: bool,
+    /// The Crop region of the Figure shown changed (when the Figure is the same one).
+    pub crop_changed: bool,
+    /// Why the Figure the step changed could not be shown, if it could not.
+    pub error: Option<String>,
 }
 
 /// Where [`Tabs::open`] put a Project.
@@ -1310,5 +1496,194 @@ mod tests {
         // The Figure shown is not forgotten by this: it stays where it is.
         session.forget_figure("second");
         assert_eq!(session.image.dimensions(), (20, 10));
+    }
+
+    #[test]
+    fn undoing_an_add_keeps_the_figure_shown_when_it_is_still_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = two_figure_tab(dir.path());
+        // A third Figure, C, added last; then the first one, A, is shown.
+        let third = dir.path().join("third.png");
+        RgbaImage::from_raw(12, 12, vec![7u8; 12 * 12 * 4])
+            .unwrap()
+            .save(&third)
+            .unwrap();
+        let s = tabs.session_mut().unwrap();
+        let figure = s
+            .file
+            .new_figure_from_file(s.history.project(), &third)
+            .unwrap();
+        digiplot_core::add_figure(&mut s.history, figure).unwrap();
+        assert_eq!(s.project().figures.len(), 3);
+        // A is shown (the first Figure never left).
+        assert_eq!(tabs.session().unwrap().active_figure, 0);
+
+        // Undoing the add of C leaves A shown, not the clamped B.
+        let stepped = tabs.active_mut().step_history(true);
+        assert!(stepped.done && !stepped.figure_switched && stepped.error.is_none());
+        let s = tabs.session().unwrap();
+        assert_eq!(s.project().figures.len(), 2);
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (0, "a"));
+        assert_eq!(s.image.dimensions(), (8, 6));
+
+        // Redoing it shows C again (it is the Figure the step changed and it is back).
+        let stepped = tabs.active_mut().step_history(false);
+        assert!(stepped.figure_switched);
+        let s = tabs.session().unwrap();
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (2, "third"));
+        // With B shown, an undo of the add of C leaves B shown too (not the last Figure).
+        assert!(tabs.active_mut().show_figure(1).unwrap());
+        let stepped = tabs.active_mut().step_history(true);
+        assert!(stepped.done && !stepped.figure_switched);
+        let s = tabs.session().unwrap();
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (1, "second"));
+    }
+
+    /// A tab on two Figures, the first one shown.
+    fn two_figure_tab(parent: &Path) -> Tabs {
+        Tabs::from_sessions(vec![two_figures(parent)], None)
+    }
+
+    fn add_dataset(tabs: &mut Tabs, figure: usize, name: &str) {
+        tabs.session_mut()
+            .unwrap()
+            .history
+            .edit_figure(figure, |f| f.add_dataset(name).map(|_| ()))
+            .unwrap();
+    }
+
+    #[test]
+    fn undo_switches_to_the_figure_the_step_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = two_figure_tab(dir.path());
+        // The second Figure was edited while the first one is shown (an agent, or an earlier
+        // visit): undoing that step shows the second Figure, with a fresh selection.
+        add_dataset(&mut tabs, 1, "OH");
+        add_dataset(&mut tabs, 0, "H2");
+        tabs.active_mut().selection.active = Some(0);
+        assert_eq!(tabs.session().unwrap().active_figure, 0);
+
+        // The last step changed Figure 0, which is the one shown: no switch.
+        let stepped = tabs.active_mut().step_history(true);
+        assert!(stepped.done && !stepped.figure_switched && stepped.error.is_none());
+        assert_eq!(tabs.session().unwrap().active_figure, 0);
+        assert!(tabs.session().unwrap().figure().datasets.is_empty());
+
+        // The step before changed Figure 1: it is shown first.
+        let stepped = tabs.active_mut().step_history(true);
+        assert!(stepped.done && stepped.figure_switched);
+        let s = tabs.session().unwrap();
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (1, "second"));
+        assert_eq!(s.image.dimensions(), (20, 10));
+        assert!(s.figure().datasets.is_empty());
+        assert_eq!(tabs.active().selection.active, None);
+
+        // Redo goes back to Figure 1's step (already shown), then to Figure 0's, switching back.
+        let stepped = tabs.active_mut().step_history(false);
+        assert!(stepped.done && !stepped.figure_switched);
+        assert_eq!(tabs.session().unwrap().figure().datasets.len(), 1);
+        let stepped = tabs.active_mut().step_history(false);
+        assert!(stepped.done && stepped.figure_switched);
+        let s = tabs.session().unwrap();
+        assert_eq!((s.active_figure, s.image.dimensions()), (0, (8, 6)));
+        assert_eq!(s.figure().datasets.len(), 1);
+
+        // Nothing more to redo: nothing changes.
+        let stepped = tabs.active_mut().step_history(false);
+        assert!(!stepped.done && !stepped.figure_switched);
+        assert_eq!(tabs.session().unwrap().active_figure, 0);
+    }
+
+    #[test]
+    fn an_undone_add_and_a_removed_figure_keep_the_active_figure_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = two_figure_tab(dir.path());
+        // The added Figure is shown; undoing its add leaves the first one, not a gone index.
+        assert!(tabs.active_mut().show_figure(1).unwrap());
+        let stepped = tabs.active_mut().step_history(true);
+        assert!(stepped.done && stepped.figure_switched && stepped.error.is_none());
+        let s = tabs.session().unwrap();
+        assert_eq!(s.project().figures.len(), 1);
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (0, "a"));
+        assert_eq!(s.image.dimensions(), (8, 6));
+        assert!(s.shows_figure(0));
+
+        // Redoing the add shows the Figure again.
+        let stepped = tabs.active_mut().step_history(false);
+        assert!(stepped.done && stepped.figure_switched);
+        let s = tabs.session().unwrap();
+        assert_eq!((s.active_figure, s.image.dimensions()), (1, (20, 10)));
+
+        // Removing the Figure shown (what the Remove button does: show another one first) and
+        // undoing the removal brings it back, shown.
+        let tab = tabs.active_mut();
+        assert!(tab.show_figure(0).unwrap());
+        let s = tab.session.as_mut().unwrap();
+        digiplot_core::remove_figure(&mut s.history, 1).unwrap();
+        s.forget_figure("second");
+        assert!(!s.resync(None).changed);
+        assert_eq!(s.active_figure, 0);
+        let stepped = tab.step_history(true);
+        assert!(stepped.done && stepped.figure_switched);
+        let s = tabs.session().unwrap();
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (1, "second"));
+        assert_eq!(s.image.dimensions(), (20, 10));
+    }
+
+    #[test]
+    fn removing_a_figure_before_the_shown_one_moves_its_index_not_the_figure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = two_figure_tab(dir.path());
+        let tab = tabs.active_mut();
+        assert!(tab.show_figure(1).unwrap());
+        // Zoom the second Figure; removing the first one makes it Figure 0 of the Project.
+        let s = tab.session.as_mut().unwrap();
+        s.view.set_viewport(400.0, 300.0);
+        s.view.zoom_at(50.0, 50.0, 3.0);
+        s.auto_fit = false;
+        let zoom = s.view.zoom();
+        digiplot_core::remove_figure(&mut s.history, 0).unwrap();
+        s.forget_figure("a");
+        let resynced = s.resync(None);
+        assert!(!resynced.changed && resynced.error.is_none());
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (0, "second"));
+        assert_eq!(s.view.zoom(), zoom);
+        assert!(s.shows_figure(0));
+    }
+
+    #[test]
+    fn a_figure_that_cannot_be_read_is_skipped_for_the_next_and_the_index_stays_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = two_figure_tab(dir.path());
+        let tab = tabs.active_mut();
+        assert!(tab.show_figure(1).unwrap());
+        let s = tab.session.as_mut().unwrap();
+        // Undo the add while the second Figure is shown, with the first one's image gone: no
+        // Figure can be shown, but the index is inside the Project.
+        let first = s.project().figures[0].clone();
+        std::fs::remove_file(s.file.figure_folder(&first).join(&first.image_file)).unwrap();
+        assert!(s.history.undo());
+        let resynced = s.resync(Some(0));
+        assert!(!resynced.changed && resynced.error.is_some());
+        assert_eq!(s.project().figures.len(), 1);
+        assert_eq!(s.active_figure, 0);
+        let _ = s.figure();
+    }
+
+    #[test]
+    fn a_save_makes_the_history_forget_the_steps_that_need_a_deleted_figure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = two_figures(dir.path());
+        digiplot_core::remove_figure(&mut session.history, 1).unwrap();
+        session.forget_figure("second");
+        session.resync(None);
+        let project = session.project().clone();
+        session.file.save_checked(&project).unwrap();
+        session.saved_as(project);
+        assert!(!session.is_dirty());
+        // The folder of the removed Figure is gone: nothing can bring it back.
+        assert!(!session.history.can_undo());
+        assert_eq!(session.project().figures.len(), 1);
+        assert!(session.file.has_images(session.project()));
     }
 }

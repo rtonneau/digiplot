@@ -1346,6 +1346,125 @@ pub fn export_all_message(
     message
 }
 
+/// The label of a Shared metadata field in the Project panel (the Metadata panel's names).
+pub fn shared_field_label(field: MetaField) -> &'static str {
+    match field {
+        MetaField::Paper => "Paper",
+        MetaField::Source => "Source",
+        MetaField::RecordType => "Type",
+        MetaField::XCondition => "x is",
+        MetaField::XUnit => "x unit",
+        MetaField::YUnit => "y unit",
+        MetaField::Page => "Page",
+        MetaField::Figure => "Figure",
+        MetaField::Note => "Note",
+        MetaField::SnapX => "Snap x",
+    }
+}
+
+/// The Shared metadata of a Project as the window's fields show it: the Metadata a Figure would
+/// copy it into (so the field texts and choice indexes are those of the Metadata panel).
+pub fn shared_metadata(project: &digiplot_core::Project) -> Metadata {
+    project.shared.to_metadata()
+}
+
+/// Renaming `figure` to `name` changes nothing: the name typed is the label it shows already
+/// (the prefilled one, which is the slug while it has no name of its own).
+pub fn rename_is_noop(figure: &Figure, name: &str) -> bool {
+    name.trim() == figure_label(figure)
+}
+
+/// A Figure can be removed unless it is the last one of the Project.
+pub fn can_remove_figure(project: &digiplot_core::Project) -> bool {
+    project.figures.len() > 1
+}
+
+/// What the user is asked after a Shared metadata field changed: the Figures that still hold the
+/// value it had before, which the new value could be applied to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedOffer {
+    pub field: MetaField,
+    /// The text of the Shared field before and after the change.
+    pub old: String,
+    pub new: String,
+    /// The Figures (indexes) whose own copy of the field reads `old`.
+    pub figures: Vec<usize>,
+}
+
+/// The offer to apply the Shared value of `field`, just changed from `old`, to the Figures that
+/// still hold `old`; `None` when no Figure does (or the value did not change).
+pub fn shared_offer(
+    project: &digiplot_core::Project,
+    field: MetaField,
+    old: &str,
+) -> Option<SharedOffer> {
+    let new = project.shared.field_text(field)?;
+    if new == old {
+        return None;
+    }
+    let figures: Vec<usize> = project
+        .figures
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| field_text(&f.metadata, field) == old)
+        .map(|(i, _)| i)
+        .collect();
+    (!figures.is_empty()).then_some(SharedOffer {
+        field,
+        old: old.to_string(),
+        new,
+        figures,
+    })
+}
+
+/// A field text as a sentence shows it: an empty one reads `(empty)`.
+fn quoted_value(text: &str) -> String {
+    if text.is_empty() {
+        "(empty)".to_string()
+    } else {
+        format!("`{text}`")
+    }
+}
+
+/// The question of the apply offer: which field changed, from what to what, and the Figures
+/// that still hold the old value (named by their labels).
+pub fn shared_offer_message(offer: &SharedOffer, project: &digiplot_core::Project) -> String {
+    let names: Vec<String> = offer
+        .figures
+        .iter()
+        .filter_map(|i| project.figures.get(*i))
+        .map(figure_label)
+        .collect();
+    let (noun, verb) = if names.len() == 1 {
+        ("Figure", "holds")
+    } else {
+        ("Figures", "hold")
+    };
+    format!(
+        "{} of the Shared metadata is now {} (it was {}). New Figures start with it.
+
+{} {noun} still {verb} the old value: {}.
+
+Apply the new value to {} too? (Ctrl+Z undoes it.)",
+        shared_field_label(offer.field),
+        quoted_value(&offer.new),
+        quoted_value(&offer.old),
+        names.len(),
+        names.join(", "),
+        if names.len() == 1 { "it" } else { "them" },
+    )
+}
+
+/// The question before a Figure is removed.
+pub fn remove_figure_message(figure: &Figure) -> String {
+    let points: usize = figure.datasets.iter().map(|d| d.points.len()).sum();
+    format!(
+        "Remove the Figure `{}` ({} Dataset(s), {points} Point(s))? Its folder is deleted at the next Save; Ctrl+Z brings it back until then.",
+        figure_label(figure),
+        figure.datasets.len(),
+    )
+}
+
 /// The window's `side-panel` value for the panel shown (-1: collapsed).
 pub fn side_panel_index(shown: Option<SidePanel>) -> i32 {
     shown.map_or(-1, SidePanel::index)
@@ -2870,6 +2989,97 @@ mod tests {
             rows.iter().map(|r| r.active).collect::<Vec<_>>(),
             [false, true, false, true, false, false]
         );
+    }
+
+    #[test]
+    fn the_apply_offer_lists_only_the_figures_holding_the_old_value() {
+        let mut project = two_figure_project();
+        let c = project.add_figure(Figure::new("fig-c")).unwrap();
+        // The second Figure has its own paper; the first and the third have none.
+        project.figures[1].metadata.paper = Some("Own2019".into());
+        let old = project.shared.field_text(MetaField::Paper).unwrap();
+        assert_eq!(old, "");
+        project
+            .set_shared_field(MetaField::Paper, "Doe2020")
+            .unwrap();
+
+        let offer = shared_offer(&project, MetaField::Paper, &old).unwrap();
+        assert_eq!(offer.figures, [0, c]);
+        assert_eq!((offer.old.as_str(), offer.new.as_str()), ("", "Doe2020"));
+        let message = shared_offer_message(&offer, &project);
+        assert!(
+            message.contains("Paper") && message.contains("`Doe2020`"),
+            "{message}"
+        );
+        assert!(message.contains("(empty)"), "{message}");
+        // The Figures are named by label, the one with its own value is not listed.
+        assert!(message.contains("fig-a, fig-c"), "{message}");
+        assert!(!message.contains("Second"), "{message}");
+
+        // Once they follow the value, or when the value did not change, there is nothing to offer.
+        project.apply_shared_field(MetaField::Paper, &old).unwrap();
+        assert_eq!(shared_offer(&project, MetaField::Paper, &old), None);
+        assert_eq!(shared_offer(&project, MetaField::Paper, "Doe2020"), None);
+        // A field that is not Shared has no offer.
+        assert_eq!(shared_offer(&project, MetaField::Page, ""), None);
+    }
+
+    #[test]
+    fn the_apply_offer_works_for_a_choice_field_and_names_one_figure_in_the_singular() {
+        let mut project = two_figure_project();
+        project.figures[0].metadata.source = Some("si".parse().unwrap());
+        let old = project.shared.field_text(MetaField::Source).unwrap();
+        assert_eq!(old, UNSET);
+        project.set_shared_field(MetaField::Source, "si").unwrap();
+        let offer = shared_offer(&project, MetaField::Source, &old).unwrap();
+        // Only the second Figure still holds the old (unset) value.
+        assert_eq!(offer.figures, [1]);
+        let message = shared_offer_message(&offer, &project);
+        assert!(message.contains("1 Figure still holds"), "{message}");
+        assert!(
+            message.contains("Apply the new value to it too"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn renaming_a_figure_to_the_name_it_shows_is_no_rename() {
+        let project = two_figure_project();
+        // The first Figure shows its slug, the second its own name.
+        assert!(rename_is_noop(&project.figures[0], "fig-a"));
+        assert!(rename_is_noop(&project.figures[0], "  fig-a "));
+        assert!(rename_is_noop(&project.figures[1], "Second"));
+        assert!(!rename_is_noop(&project.figures[0], "Fig. 35"));
+        assert!(!rename_is_noop(&project.figures[1], ""));
+    }
+
+    #[test]
+    fn a_figure_can_be_removed_unless_it_is_the_last_one() {
+        let mut project = digiplot_core::Project::new("solo");
+        assert!(!can_remove_figure(&project));
+        project.add_figure(Figure::new("two")).unwrap();
+        assert!(can_remove_figure(&project));
+        let message = remove_figure_message(&two_figure_project().figures[0]);
+        assert!(message.contains("`fig-a`") && message.contains("2 Dataset(s), 2 Point(s)"));
+    }
+
+    #[test]
+    fn the_shared_fields_show_as_the_metadata_panel_shows_them() {
+        let mut project = two_figure_project();
+        project
+            .set_shared_field(MetaField::XCondition, "dose_rate")
+            .unwrap();
+        project.set_shared_field(MetaField::XUnit, "Gy/s").unwrap();
+        let meta = shared_metadata(&project);
+        assert_eq!(field_text(&meta, MetaField::XUnit), "Gy/s");
+        assert_eq!(
+            MetaField::XCondition.choices()[choice_index(&meta, MetaField::XCondition) as usize],
+            "dose_rate"
+        );
+        assert_eq!(choice_index(&meta, MetaField::Source), 0);
+        for field in digiplot_core::SHARED_FIELDS {
+            assert!(!shared_field_label(field).is_empty());
+        }
     }
 
     #[test]

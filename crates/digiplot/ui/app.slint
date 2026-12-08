@@ -5,7 +5,7 @@
 // image sits at screen (offset-x + ix * zoom, offset-y + iy * zoom), in logical pixels from the
 // canvas's top-left corner.
 
-import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView, Slider } from "std-widgets.slint";
+import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView, Slider, ScrollView } from "std-widgets.slint";
 
 // What a primary (left-button) press on the canvas does.
 export enum Mode { navigate, crop, calibrate, pick, zone }
@@ -805,6 +805,12 @@ export component AppWindow inherits Window {
     in property <[TreeItem]> tree;
     // The status line's name of the shown Figure, empty unless the Project has several.
     in property <string> figure-status;
+    // The Figures of the Project, the shown one's name, and whether one can be removed (never the
+    // last). `rename-text` is the Rename dialog's field.
+    in property <int> figure-count;
+    in property <string> figure-name;
+    in property <bool> can-remove-figure;
+    in-out property <string> rename-text;
     in-out property <string> dataset-name;
     in property <bool> has-dataset;
     // Colour editor of the active Dataset.
@@ -851,6 +857,13 @@ export component AppWindow inherits Window {
     in-out property <int> meta-type;
     in-out property <int> meta-x;
     in property <string> digitise-command;
+    // Shared metadata of the Project (Project panel): the six fields new Figures start with.
+    in-out property <string> shared-paper;
+    in-out property <string> shared-x-unit;
+    in-out property <string> shared-y-unit;
+    in-out property <int> shared-source;
+    in-out property <int> shared-type;
+    in-out property <int> shared-x;
     // CSV export layout (0 Long, 1 WPD), a saved setting.
     in-out property <int> csv-layout;
     in property <[string]> csv-layouts: ["Long", "WPD"];
@@ -934,6 +947,11 @@ export component AppWindow inherits Window {
     callback export-overlay();
     callback export-csv();
     callback export-all();
+    callback add-figure-image();
+    callback add-figure-clipboard();
+    callback figure-rename(name: string);
+    callback figure-remove();
+    callback shared-commit(field: string, text: string);
     callback csv-layout-set(index: int);
     callback command-copied();
 
@@ -956,6 +974,9 @@ export component AppWindow inherits Window {
         root.meta-commit("y-unit", root.meta-y-unit);
         root.meta-commit("note", root.meta-note);
         root.meta-commit("snap-x", root.meta-snap-x);
+        root.shared-commit("paper", root.shared-paper);
+        root.shared-commit("x-unit", root.shared-x-unit);
+        root.shared-commit("y-unit", root.shared-y-unit);
         root.colour-hex-commit(root.colour-hex);
     }
 
@@ -1018,6 +1039,25 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Quit";
                 activated => { root.quit(); }
+            }
+        }
+        Menu {
+            title: "Project";
+            MenuItem {
+                title: "Add Figure from image…";
+                enabled: root.has-project;
+                activated => { root.add-figure-image(); root.focus-canvas(); }
+            }
+            MenuItem {
+                title: "Add Figure from clipboard";
+                enabled: root.has-project;
+                activated => { root.add-figure-clipboard(); root.focus-canvas(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Export all…";
+                enabled: root.has-project;
+                activated => { root.export-all(); root.focus-canvas(); }
             }
         }
         Menu {
@@ -1310,46 +1350,123 @@ export component AppWindow inherits Window {
                                 Rectangle {
                                     visible: root.side-panel == 0;
                                     width: 310px;
-                                    VerticalBox {
-                                        alignment: start;
-                                        GroupBox {
-                                            title: "Project";
-                                            VerticalLayout {
-                                                spacing: 4px;
-                                                ListView {
-                                                    height: 240px;
-                                                    for row[i] in root.tree: Rectangle {
-                                                        height: 24px;
-                                                        background: row.active ? Palette.selection-background.transparentize(40%) : transparent;
-                                                        HorizontalLayout {
-                                                            padding-left: 4px + row.depth * 14px;
-                                                            padding-right: 4px;
-                                                            spacing: 6px;
-                                                            Text {
-                                                                text: row.label;
-                                                                vertical-alignment: center;
-                                                                horizontal-stretch: 1;
-                                                                overflow: elide;
-                                                                font-weight: (row.kind == 0 || row.active) ? 700 : 400;
+                                    // Scrolls when the panel is taller than the window (600 px minimum).
+                                    ScrollView {
+                                        content-width: self.visible-width;
+                                        VerticalBox {
+                                            alignment: start;
+                                            GroupBox {
+                                                title: "Project";
+                                                VerticalLayout {
+                                                    spacing: 4px;
+                                                    ListView {
+                                                        height: 240px;
+                                                        for row[i] in root.tree: Rectangle {
+                                                            height: 24px;
+                                                            background: row.active ? Palette.selection-background.transparentize(40%) : transparent;
+                                                            HorizontalLayout {
+                                                                padding-left: 4px + row.depth * 14px;
+                                                                padding-right: 4px;
+                                                                spacing: 6px;
+                                                                Text {
+                                                                    text: row.label;
+                                                                    vertical-alignment: center;
+                                                                    horizontal-stretch: 1;
+                                                                    overflow: elide;
+                                                                    font-weight: (row.kind == 0 || row.active) ? 700 : 400;
+                                                                }
+                                                                if row.count >= 0: Text {
+                                                                    text: row.count;
+                                                                    vertical-alignment: center;
+                                                                    color: Palette.foreground.transparentize(35%);
+                                                                }
                                                             }
-                                                            if row.count >= 0: Text {
-                                                                text: row.count;
-                                                                vertical-alignment: center;
-                                                                color: Palette.foreground.transparentize(35%);
+                                                            TouchArea {
+                                                                clicked => { root.tree-select(i); canvas.take-focus(); }
                                                             }
                                                         }
-                                                        TouchArea {
-                                                            clicked => { root.tree-select(i); canvas.take-focus(); }
+                                                    }
+                                                    InfoRow {
+                                                        label: "Folder";
+                                                        value: root.has-project ? root.project-folder : "(no Project open)";
+                                                    }
+                                                    InfoRow {
+                                                        label: "Image";
+                                                        value: root.has-project ? root.image-info + ", crop: " + root.crop-info : "";
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 4px;
+                                                        Button {
+                                                            text: "Add image…";
+                                                            enabled: root.has-project;
+                                                            clicked => { root.add-figure-image(); canvas.take-focus(); }
+                                                        }
+                                                        Button {
+                                                            text: "Add from clipboard";
+                                                            enabled: root.has-project;
+                                                            clicked => { root.add-figure-clipboard(); canvas.take-focus(); }
+                                                        }
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 4px;
+                                                        Button {
+                                                            text: "Rename Figure…";
+                                                            enabled: root.has-project;
+                                                            clicked => {
+                                                                root.rename-text = root.figure-name;
+                                                                rename-dialog.show();
+                                                            }
+                                                        }
+                                                        Button {
+                                                            text: "Remove Figure";
+                                                            enabled: root.has-project && root.can-remove-figure;
+                                                            clicked => { root.figure-remove(); canvas.take-focus(); }
                                                         }
                                                     }
                                                 }
-                                                InfoRow {
-                                                    label: "Folder";
-                                                    value: root.has-project ? root.project-folder : "(no Project open)";
-                                                }
-                                                InfoRow {
-                                                    label: "Image";
-                                                    value: root.has-project ? root.image-info + ", crop: " + root.crop-info : "";
+                                            }
+                                            GroupBox {
+                                                title: "Shared metadata";
+                                                enabled: root.has-project;
+                                                VerticalLayout {
+                                                    spacing: 4px;
+                                                    Hint {
+                                                        text: "New Figures start with these values; changing one offers to update the Figures that still hold the old value.";
+                                                    }
+                                                    FieldRow {
+                                                        label: "Paper";
+                                                        placeholder: "key or folder";
+                                                        text <=> root.shared-paper;
+                                                        commit(t) => { root.shared-commit("paper", t); }
+                                                    }
+                                                    ChoiceRow {
+                                                        label: "Source";
+                                                        choices: root.source-choices;
+                                                        index <=> root.shared-source;
+                                                        chosen(v) => { root.shared-commit("source", v); }
+                                                    }
+                                                    ChoiceRow {
+                                                        label: "Type";
+                                                        choices: root.type-choices;
+                                                        index <=> root.shared-type;
+                                                        chosen(v) => { root.shared-commit("type", v); }
+                                                    }
+                                                    ChoiceRow {
+                                                        label: "x is";
+                                                        choices: root.x-choices;
+                                                        index <=> root.shared-x;
+                                                        chosen(v) => { root.shared-commit("x", v); }
+                                                    }
+                                                    FieldRow {
+                                                        label: "x unit";
+                                                        text <=> root.shared-x-unit;
+                                                        commit(t) => { root.shared-commit("x-unit", t); }
+                                                    }
+                                                    FieldRow {
+                                                        label: "y unit";
+                                                        text <=> root.shared-y-unit;
+                                                        commit(t) => { root.shared-commit("y-unit", t); }
+                                                    }
                                                 }
                                             }
                                         }
@@ -2100,6 +2217,58 @@ export component AppWindow inherits Window {
                 Button {
                     text: "Close";
                     clicked => { about.close(); }
+                }
+            }
+        }
+    }
+
+    // Rename the shown Figure: its name is its metadata Figure (its folder keeps its name).
+    rename-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 380px) / 2;
+        y: 120px;
+        width: 380px;
+        Rectangle {
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Rename Figure";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                rename-edit := LineEdit {
+                    text <=> root.rename-text;
+                    placeholder-text: "e.g. Fig. 35";
+                    init => {
+                        self.focus();
+                        self.select-all();
+                    }
+                    accepted(t) => {
+                        root.figure-rename(t);
+                        rename-dialog.close();
+                        root.focus-canvas();
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { rename-dialog.close(); root.focus-canvas(); }
+                    }
+                    Button {
+                        text: "OK";
+                        primary: true;
+                        clicked => {
+                            root.figure-rename(root.rename-text);
+                            rename-dialog.close();
+                            root.focus-canvas();
+                        }
+                    }
                 }
             }
         }

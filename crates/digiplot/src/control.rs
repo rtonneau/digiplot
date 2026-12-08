@@ -39,6 +39,9 @@ pub enum Change {
         crop: bool,
         calibration: bool,
     },
+    /// An undo or a redo of the tab with this id changed another Figure than the one it showed
+    /// (or removed that one): the tab shows that Figure now, as when the user picks it.
+    FigureSwitched { tab: u64 },
     /// Another tab is the active one now (a Project that was open already): show it as the user
     /// does when switching to it.
     Switched,
@@ -205,18 +208,21 @@ fn apply(s: &mut Session, at: Place, op: Operation) -> Handled {
 /// Undo (`back`) or redo one step of the tab's History, whoever made it.
 fn step(s: &mut Session, at: Place, back: bool) -> Handled {
     let (crop, calibration) = (s.figure().crop, s.figure().calibration.clone());
-    let done = if back {
-        s.history.undo()
+    let figures_before = s.project().figures.len();
+    let report = if back {
+        s.history.undo_step()
     } else {
-        s.history.redo()
+        s.history.redo_step()
     };
-    if !done {
+    let Some(report) = report else {
         return Handled::error(if back {
             "nothing to undo"
         } else {
             "nothing to redo"
         });
-    }
+    };
+    // A step may have added or removed a Figure, or changed another one: the tab follows it.
+    let resynced = s.follow_step(report, figures_before);
     let what = if back {
         "undid the last change in the window, as Ctrl+Z does"
     } else {
@@ -233,20 +239,31 @@ fn step(s: &mut Session, at: Place, back: bool) -> Handled {
             can_undo: s.history.can_undo(),
             can_redo: s.history.can_redo(),
         }),
-        change: Change::Edited {
-            tab: at.id,
-            crop: s.figure().crop != crop,
-            calibration: s.figure().calibration != calibration,
+        change: if resynced.changed {
+            Change::FigureSwitched { tab: at.id }
+        } else {
+            Change::Edited {
+                tab: at.id,
+                crop: s.figure().crop != crop,
+                calibration: s.figure().calibration != calibration,
+            }
         },
-        status: Some(match (back, at.active) {
-            (true, true) => "Agent: undone. Ctrl+Y redoes it.".into(),
-            (false, true) => "Agent: redone. Ctrl+Z undoes it.".into(),
-            (back, false) => format!(
-                "Agent: {} in the background tab {}.",
-                if back { "undone" } else { "redone" },
-                s.project().name
-            ),
-        }),
+        status: Some(format!(
+            "{}{}",
+            match (back, at.active) {
+                (true, true) => "Agent: undone. Ctrl+Y redoes it.".to_string(),
+                (false, true) => "Agent: redone. Ctrl+Z undoes it.".to_string(),
+                (back, false) => format!(
+                    "Agent: {} in the background tab {}.",
+                    if back { "undone" } else { "redone" },
+                    s.project().name
+                ),
+            },
+            resynced
+                .error
+                .map(|e| format!(" Cannot show that Figure: {e}"))
+                .unwrap_or_default()
+        )),
     }
 }
 
@@ -257,7 +274,7 @@ fn save(s: &mut Session) -> Handled {
     let project = s.project().clone();
     match s.file.save_checked(&project) {
         Ok(()) => {
-            s.saved = project;
+            s.saved_as(project);
             Handled {
                 reply: Reply::Saved(Saved {
                     message: "project.json saved, as the user's Save does".into(),
@@ -672,6 +689,56 @@ mod tests {
             "nothing to redo"
         );
         assert_eq!(s(&mut session).figure().datasets.len(), 1);
+    }
+
+    #[test]
+    fn an_undo_that_changes_another_figure_or_removes_the_shown_one_moves_the_tab_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = window(dir.path());
+        let id = tabs.active().id;
+        // A second Figure, as the window's Add Figure makes it, then an edit of the first one.
+        let second = dir.path().join("second.png");
+        RgbaImage::from_raw(20, 10, vec![9u8; 20 * 10 * 4])
+            .unwrap()
+            .save(&second)
+            .unwrap();
+        let session = s(&mut tabs);
+        let figure = session
+            .file
+            .new_figure_from_file(session.history.project(), &second)
+            .unwrap();
+        digiplot_core::add_figure(&mut session.history, figure).unwrap();
+        session
+            .history
+            .edit_figure(0, |f| f.add_dataset("OH").map(|_| ()))
+            .unwrap();
+        session.set_active_figure(1).unwrap();
+
+        // The edit of Figure 0 is undone: the tab shows Figure 0, and the window is told.
+        let handled = dispatch(&mut tabs, Request::Undo { project: None });
+        assert_eq!(handled.change, Change::FigureSwitched { tab: id });
+        assert_eq!(s(&mut tabs).active_figure, 0);
+        assert_eq!(s(&mut tabs).image.dimensions(), (120, 80));
+        // Undoing the add while the second Figure is shown leaves the first one, in range.
+        s(&mut tabs).set_active_figure(1).unwrap();
+        let handled = dispatch(&mut tabs, Request::Undo { project: None });
+        assert_eq!(handled.change, Change::FigureSwitched { tab: id });
+        assert_eq!(s(&mut tabs).project().figures.len(), 1);
+        assert_eq!(s(&mut tabs).active_figure, 0);
+        // Redoing the add shows the added Figure, redoing the edit of Figure 0 shows Figure 0.
+        let handled = dispatch(&mut tabs, Request::Redo { project: None });
+        assert_eq!(handled.change, Change::FigureSwitched { tab: id });
+        assert_eq!(s(&mut tabs).active_figure, 1);
+        let handled = dispatch(&mut tabs, Request::Redo { project: None });
+        assert_eq!(handled.change, Change::FigureSwitched { tab: id });
+        assert_eq!(s(&mut tabs).active_figure, 0);
+        // A step on the Figure that is shown is an ordinary edit.
+        let handled = dispatch(&mut tabs, Request::Undo { project: None });
+        assert!(
+            matches!(handled.change, Change::Edited { .. }),
+            "{:?}",
+            handled.change
+        );
     }
 
     #[test]
