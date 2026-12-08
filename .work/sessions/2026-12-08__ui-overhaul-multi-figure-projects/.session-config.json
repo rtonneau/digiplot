@@ -117,6 +117,30 @@
         "ticket": "02-project-format-2-and-migration",
         "commit": "5d85cbb"
       }
+    },
+    {
+      "at": "2026-12-08T17:22:12.012Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-figure-and-shared-metadata-operations.md",
+        "03-implement/03-figure-and-shared-metadata-operations/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-figure-and-shared-metadata-operations"
+      }
+    },
+    {
+      "at": "2026-12-08T17:40:54.675Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-figure-and-shared-metadata-operations/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-figure-and-shared-metadata-operations",
+        "commit": "a1caa0b"
+      }
     }
   ],
   "current_phase": "ship",
