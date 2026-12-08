@@ -1,7 +1,7 @@
 //! Per-user settings, kept in `settings.json` in the config directory (on Windows
 //! `%LOCALAPPDATA%\digiplot`). Not part of any Project and not LiterArthur-facing.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,9 @@ use crate::view::DEFAULT_LOUPE_FACTOR;
 pub const MAX_RECENT: usize = 10;
 
 const FILE_NAME: &str = "settings.json";
+
+/// The folder of the Drafts, inside the config directory.
+const DRAFTS_DIR: &str = "drafts";
 
 /// Size of the point markers on the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -96,7 +99,8 @@ pub struct Settings {
     pub loupe_factor: u8,
     /// Loupe "Always show".
     pub loupe_always: bool,
-    /// Folder where Open image… creates new Projects (none: ask each time).
+    /// The folder the Save dialog starts in when a Draft is first saved (none: the dialog's own
+    /// start). New Projects are Drafts in the drafts directory, not created here (ADR 0009).
     pub default_folder: Option<PathBuf>,
     pub marker_size: MarkerSize,
     /// Column layout of Export CSV in the Export panel.
@@ -222,6 +226,27 @@ pub fn config_dir() -> Option<PathBuf> {
         PathBuf::from(var("HOME")?).join(".config")
     };
     Some(base.join("digiplot"))
+}
+
+/// Where the Drafts live (ADR 0009): `drafts` in the config directory, so
+/// `%LOCALAPPDATA%\digiplot\drafts` on Windows. A Project is a Draft when its folder is under it
+/// (see [`is_under`]); nothing on disk marks one.
+pub fn drafts_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(DRAFTS_DIR)
+}
+
+/// True if `folder` is strictly inside `dir`, comparing the paths as written (made absolute,
+/// separators and a trailing one ignored, case on Windows) without looking at the disk: it is
+/// asked on every refresh of the window. A path with a `..` in it is under nothing: it names
+/// another place than it reads like (the paths are not resolved here).
+pub fn is_under(folder: &Path, dir: &Path) -> bool {
+    let has_parent_dir = |path: &Path| path.components().any(|c| c == Component::ParentDir);
+    if has_parent_dir(folder) || has_parent_dir(dir) {
+        return false;
+    }
+    let key = |path: &Path| normalised(&std::path::absolute(path).unwrap_or(path.to_path_buf()));
+    let (folder, dir) = (key(folder), key(dir));
+    folder.len() > dir.len() && folder.starts_with(&dir)
 }
 
 #[cfg(test)]
@@ -476,5 +501,50 @@ mod tests {
         assert_eq!(back.active_tab, Some(p("a")));
         // The tabs are not in the Recent Projects, and the other way round.
         assert!(back.recent.is_empty());
+    }
+
+    #[test]
+    fn draft_the_drafts_directory_is_in_the_config_directory_and_holds_the_folders_under_it() {
+        let config = p("cfg").join("digiplot");
+        let drafts = drafts_dir(&config);
+        assert_eq!(drafts, config.join("drafts"));
+        assert!(is_under(&drafts.join("fig.digiplot"), &drafts));
+        // A trailing separator is the same folder.
+        assert!(is_under(&p("cfg/digiplot/drafts/fig.digiplot/"), &drafts));
+        // The directory itself, a sibling and a folder only named alike are not under it.
+        assert!(!is_under(&drafts, &drafts));
+        assert!(!is_under(&config.join("fig.digiplot"), &drafts));
+        assert!(!is_under(
+            &p("cfg/digiplot/drafts-old/fig.digiplot"),
+            &drafts
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn draft_is_under_ignores_case_and_separators_on_windows() {
+        assert!(is_under(
+            &p(r"C:\Users\Me\AppData\Local\digiplot\drafts\a.digiplot"),
+            &p("c:/users/me/appdata/local/digiplot/drafts"),
+        ));
+    }
+
+    #[test]
+    fn draft_a_path_with_a_parent_component_is_under_nothing() {
+        let drafts = drafts_dir(&p("cfg").join("digiplot"));
+        // It reads as under the drafts directory, and names a Project outside it.
+        assert!(!is_under(
+            &drafts
+                .join("sub")
+                .join("..")
+                .join("..")
+                .join("real.digiplot"),
+            &drafts
+        ));
+        assert!(!is_under(&p("cfg/digiplot/drafts/../x.digiplot"), &drafts));
+        assert!(!is_under(
+            &drafts.join("a.digiplot"),
+            &p("cfg/digiplot/x/../drafts")
+        ));
     }
 }

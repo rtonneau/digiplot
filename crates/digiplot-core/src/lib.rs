@@ -50,7 +50,8 @@ pub use export::{
 pub use history::{History, StepReport};
 pub use image::RgbaImage;
 pub use io::{
-    Dropped, FORMAT_VERSION, IoError, ProjectFile, ProjectStamp, classify_dropped, pasted_name,
+    Dropped, FORMAT_VERSION, IoError, Moved, ProjectFile, ProjectStamp, classify_dropped,
+    move_project_folder, pasted_name,
 };
 pub use metadata::{
     MetaField, Metadata, RecordType, SHARED_FIELDS, Source, UNSET, XCondition, field_text,

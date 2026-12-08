@@ -11,9 +11,10 @@
 use std::path::{Path, PathBuf};
 
 use digiplot_core::{
-    CropRegion, DetectedAxes, Figure, History, IoError, Project, ProjectFile, StepReport,
+    CropRegion, DetectedAxes, Figure, History, IoError, Moved, Project, ProjectFile, StepReport,
 };
 
+use crate::settings::is_under;
 use crate::state::{Calibrate, Drag, Mode, Selection};
 use crate::view::View;
 
@@ -40,6 +41,9 @@ pub struct Session {
     /// Axis detection of the image within the Crop region it was run for: computed at the first
     /// Calibration click, and again only when the Crop region changed (see `App::axes`).
     pub axes: Option<(Option<CropRegion>, DetectedAxes)>,
+    /// The Project as it was when the last autosave of a Draft failed (the files changed on disk,
+    /// say): not tried again until the Project changes (see [`Session::autosave_due`]).
+    autosave_failed: Option<Project>,
     /// What identifies the Figure whose state the fields above hold (see [`FigureKey`]).
     shown: FigureKey,
     /// What the Figures that are not the shown one keep of the fields above (their view, so its
@@ -127,6 +131,7 @@ impl Session {
             image_colours: Vec::new(),
             colours_for: None,
             axes: None,
+            autosave_failed: None,
             shown,
             parked: Vec::new(),
         })
@@ -277,6 +282,61 @@ impl Session {
         self.saved = project;
     }
 
+    /// The Project has changes not written to its folder, and writing them has not just failed:
+    /// what a Draft is autosaved for (see [`Session::autosave`]).
+    pub fn autosave_due(&self) -> bool {
+        self.is_dirty() && self.autosave_failed.as_ref() != Some(self.history.project())
+    }
+
+    /// Write a Draft after a change (see [`ProjectFile::autosave`]: the two-writer guard applies,
+    /// and nothing is deleted, so no undo step is lost). On an error the Project is not tried
+    /// again until it changes.
+    pub fn autosave(&mut self) -> Result<(), IoError> {
+        let project = self.history.project().clone();
+        match self.file.autosave(&project) {
+            Ok(()) => {
+                self.saved = project;
+                self.autosave_failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.autosave_failed = Some(project);
+                Err(e)
+            }
+        }
+    }
+
+    /// The first Save of a Draft: move its folder to `target` (the new `<name>.digiplot` folder
+    /// itself), name the Project `name`, and save it there through the two-writer guard
+    /// (`overwrite`: over files changed on disk, which only the user may agree to). `Err`: the
+    /// folder did not move and nothing changed. After a move that is not saved (`saved` is an
+    /// error), the Project is at its new place, unsaved like any other.
+    pub fn save_draft_as(
+        &mut self,
+        target: &Path,
+        name: &str,
+        overwrite: bool,
+    ) -> Result<DraftSaved, IoError> {
+        let moved = self.file.move_to(target)?;
+        // The Project is called what its folder is; an undo step like any rename.
+        let _ = self.history.edit(|p| {
+            p.name = name.to_string();
+            Ok::<(), std::convert::Infallible>(())
+        });
+        let project = self.history.project().clone();
+        let saved = if overwrite {
+            self.file.save_overwriting(&project)
+        } else {
+            self.file.save_checked(&project)
+        };
+        if saved.is_ok() {
+            // The Save deleted the folders of removed Figures: no undo brings one back.
+            self.saved_as(project);
+            self.autosave_failed = None;
+        }
+        Ok(DraftSaved { moved, saved })
+    }
+
     pub fn folder(&self) -> &Path {
         self.file.folder()
     }
@@ -306,6 +366,14 @@ impl Session {
     pub fn is_stale(&self) -> Result<bool, IoError> {
         Ok(!self.is_dirty() && self.file.changed_on_disk()?)
     }
+}
+
+/// What [`Session::save_draft_as`] did once the folder had moved.
+#[derive(Debug)]
+pub struct DraftSaved {
+    pub moved: Moved,
+    /// Whether the Project was then saved in its new folder.
+    pub saved: Result<(), IoError>,
 }
 
 /// A path as an absolute one (the working directory is not the user's, nor an agent's).
@@ -388,7 +456,13 @@ impl Tab {
 
     /// What closing this tab must ask about, if its Project has unsaved changes.
     pub fn unsaved(&self) -> Option<Unsaved> {
-        let s = self.session.as_ref().filter(|s| s.is_dirty())?;
+        self.session.as_ref().filter(|s| s.is_dirty())?;
+        self.as_unsaved()
+    }
+
+    /// This tab's Project as something to ask about, changed or not.
+    fn as_unsaved(&self) -> Option<Unsaved> {
+        let s = self.session.as_ref()?;
         Some(Unsaved {
             id: self.id,
             name: s.project().name.clone(),
@@ -518,6 +592,9 @@ pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    /// Where the Drafts live (ADR 0009), if known: a Project whose folder is under it is a Draft
+    /// (see [`Tabs::is_draft`]).
+    drafts: Option<PathBuf>,
 }
 
 impl Default for Tabs {
@@ -539,6 +616,7 @@ impl Tabs {
             tabs: Vec::new(),
             active: 0,
             next_id: 0,
+            drafts: None,
         };
         for session in sessions {
             let tab = tabs.fresh(Some(session));
@@ -720,9 +798,62 @@ impl Tabs {
         Some(closed)
     }
 
-    /// The tabs with unsaved changes, in tab order.
+    /// Where the Drafts live: a Project in a folder under it is a Draft.
+    pub fn set_drafts_dir(&mut self, dir: Option<PathBuf>) {
+        self.drafts = dir;
+    }
+
+    /// True if `folder` is a Draft: under the drafts directory. Nothing on disk says so (ADR 0009).
+    pub fn is_draft(&self, folder: &Path) -> bool {
+        is_draft(folder, self.drafts.as_deref())
+    }
+
+    /// True if the Project of tab `tab` is a Draft.
+    fn tab_is_draft(&self, tab: &Tab) -> bool {
+        tab.folder().is_some_and(|f| self.is_draft(f))
+    }
+
+    /// The tabs with unsaved changes, in tab order. A Draft is not among them: it is written
+    /// after every change, and closing it asks something else (see [`Tabs::drafts`]).
     pub fn unsaved(&self) -> Vec<Unsaved> {
-        self.tabs.iter().filter_map(Tab::unsaved).collect()
+        self.tabs
+            .iter()
+            .filter(|t| !self.tab_is_draft(t))
+            .filter_map(Tab::unsaved)
+            .collect()
+    }
+
+    /// The tabs that hold a Draft, in tab order: closing one, or quitting, asks Save, Keep draft
+    /// or Discard, even when it has no change since the last autosave.
+    pub fn drafts(&self) -> Vec<Unsaved> {
+        self.tabs
+            .iter()
+            .filter(|t| self.tab_is_draft(t))
+            .filter_map(Tab::as_unsaved)
+            .collect()
+    }
+
+    /// What closing tab `index` must ask (see [`CloseAsk`]).
+    pub fn close_ask(&self, index: usize) -> CloseAsk {
+        let Some(tab) = self.tabs.get(index) else {
+            return CloseAsk::Nothing;
+        };
+        if self.tab_is_draft(tab) {
+            return tab.as_unsaved().map_or(CloseAsk::Nothing, CloseAsk::Draft);
+        }
+        tab.unsaved().map_or(CloseAsk::Nothing, CloseAsk::Discard)
+    }
+
+    /// The ids of the tabs whose Draft has a change not written yet, which a drag in progress
+    /// delays (it is written when the drag ends): autosave these after every step of the History.
+    /// A Project that is not a Draft is never listed.
+    pub fn drafts_to_write(&self) -> Vec<u64> {
+        self.tabs
+            .iter()
+            .filter(|t| t.drag == Drag::None && self.tab_is_draft(t))
+            .filter(|t| t.session.as_ref().is_some_and(Session::autosave_due))
+            .map(|t| t.id)
+            .collect()
     }
 
     /// What the Settings keep to reopen the tabs at the next start: the folder of every tab with a
@@ -735,6 +866,76 @@ impl Tabs {
             .collect();
         (folders, self.active().folder().map(absolute))
     }
+}
+
+/// Open a Project folder for the window: [`ProjectFile::open`], and for a Draft (see
+/// [`is_draft`]) also the opt-in that makes the folders of Figures an autosave kept after their
+/// removal the Draft's to delete ([`ProjectFile::own_unlisted_figure_folders`]). Any other folder
+/// may be written by another program (a Figure folder that is not listed yet may be its new one),
+/// so it is opened as it is; headless and Live mode never opt in.
+pub fn open_project(
+    folder: &Path,
+    drafts: Option<&Path>,
+) -> Result<(ProjectFile, Project), IoError> {
+    let (mut file, project) = ProjectFile::open(folder)?;
+    if is_draft(folder, drafts) {
+        file.own_unlisted_figure_folders();
+    }
+    Ok((file, project))
+}
+
+/// What closing a tab asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseAsk {
+    /// Nothing: the tab is empty, or its Project is saved.
+    Nothing,
+    /// A saved Project with changes not saved: discard them?
+    Discard(Unsaved),
+    /// A Draft: Save, Keep draft or Discard.
+    Draft(Unsaved),
+}
+
+/// True if `folder` is a Draft: under `drafts`, the drafts directory (none: there are no Drafts).
+pub fn is_draft(folder: &Path, drafts: Option<&Path>) -> bool {
+    drafts.is_some_and(|dir| is_under(folder, dir))
+}
+
+/// The Project folder and the Project name for what the user typed in the save dialog of a
+/// Draft: the folder is `<name>.digiplot` (the suffix added when it is missing, whatever its case
+/// is, and not replacing another extension: `Fig 2.1` is `Fig 2.1.digiplot`), the name what comes
+/// before it. `None` if the path has no usable name.
+pub fn project_target(chosen: &Path) -> Option<(PathBuf, String)> {
+    const SUFFIX: &str = ".digiplot";
+    let file = chosen.file_name()?.to_str()?;
+    let stem = match file.len().checked_sub(SUFFIX.len()) {
+        Some(at) if file.is_char_boundary(at) && file[at..].eq_ignore_ascii_case(SUFFIX) => {
+            &file[..at]
+        }
+        _ => file,
+    };
+    let stem = stem.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    Some((
+        chosen.with_file_name(format!("{stem}{SUFFIX}")),
+        stem.to_string(),
+    ))
+}
+
+/// The line of a Project in the Recent Projects (the menu and the Start page): its folder name and
+/// full path, and "Draft" for a Draft (see [`is_draft`]).
+pub fn recent_title(folder: &Path, drafts: Option<&Path>) -> String {
+    let name = folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let kind = if is_draft(folder, drafts) {
+        "Draft: "
+    } else {
+        ""
+    };
+    format!("{name}  ({kind}{})", folder.display())
 }
 
 /// Ask about each Project with unsaved changes, in tab order, and go on only if every answer
@@ -760,14 +961,14 @@ pub struct Restored {
 /// unsaved changes). A folder that is gone, or that no longer holds a readable Project, is skipped
 /// with its reason; a folder listed twice opens once. `active` is the tab to show: the last one
 /// when it is `None` or was skipped.
-pub fn restore(folders: &[PathBuf], active: Option<&Path>) -> Restored {
+pub fn restore(folders: &[PathBuf], active: Option<&Path>, drafts: Option<&Path>) -> Restored {
     let mut sessions: Vec<Session> = Vec::new();
     let mut skipped = Vec::new();
     for folder in folders {
         if sessions.iter().any(|s| same_folder(s.folder(), folder)) {
             continue;
         }
-        match read_session(folder) {
+        match read_session(folder, drafts) {
             Ok(session) => sessions.push(session),
             Err(reason) => skipped.push(Skipped {
                 folder: folder.clone(),
@@ -782,11 +983,11 @@ pub fn restore(folders: &[PathBuf], active: Option<&Path>) -> Restored {
     }
 }
 
-fn read_session(folder: &Path) -> Result<Session, String> {
+fn read_session(folder: &Path, drafts: Option<&Path>) -> Result<Session, String> {
     if !folder.is_dir() {
         return Err("the folder no longer exists".into());
     }
-    let (file, project) = ProjectFile::open(folder).map_err(|e| e.to_string())?;
+    let (file, project) = open_project(folder, drafts).map_err(|e| e.to_string())?;
     Session::new(file, project).map_err(|e| format!("could not read its image: {e}"))
 }
 
@@ -1213,7 +1414,7 @@ mod tests {
         make_dirty(&mut a);
         let folders = [&a, &b, &c].map(|s| s.folder().to_path_buf());
 
-        let restored = restore(&folders, Some(&folders[1]));
+        let restored = restore(&folders, Some(&folders[1]), None);
         assert!(restored.skipped.is_empty());
         let tabs = restored.tabs;
         assert_eq!(titles(&tabs), ["a", "b", "c"]);
@@ -1249,12 +1450,12 @@ mod tests {
         settings.save(&config).unwrap();
         // With nothing deleted, the same tab is shown again.
         let saved = Settings::load(&config);
-        let all = restore(&saved.open_tabs, saved.active_tab.as_deref());
+        let all = restore(&saved.open_tabs, saved.active_tab.as_deref(), None);
         assert!(all.skipped.is_empty() && all.tabs.active().title() == "b");
         // ... the folder of the active tab is deleted before the next start ...
         std::fs::remove_dir_all(dir.path().join("b.digiplot")).unwrap();
         let settings = Settings::load(&config);
-        let restored = restore(&settings.open_tabs, settings.active_tab.as_deref());
+        let restored = restore(&settings.open_tabs, settings.active_tab.as_deref(), None);
         // ... the others come back in order, the Start page tab does not, and a notice says why.
         assert_eq!(titles(&restored.tabs), ["a", "c"]);
         assert_eq!(restored.tabs.active().title(), "c", "the last tab is shown");
@@ -1278,7 +1479,7 @@ mod tests {
             a.folder().to_path_buf(),
         ];
 
-        let restored = restore(&folders, Some(&gone));
+        let restored = restore(&folders, Some(&gone), None);
         // The missing and the unreadable folders are skipped, a repeated one opens once.
         assert_eq!(titles(&restored.tabs), ["a", "b"]);
         assert_eq!(
@@ -1305,10 +1506,10 @@ mod tests {
         assert_eq!(skipped_notice(&[]), None);
 
         // Nothing could be restored: the window starts with its one empty tab.
-        let none = restore(&[gone], None);
+        let none = restore(&[gone], None, None);
         assert_eq!((none.tabs.len(), none.skipped.len()), (1, 1));
         assert!(none.tabs.active().is_empty());
-        assert_eq!(restore(&[], None).tabs.len(), 1);
+        assert_eq!(restore(&[], None, None).tabs.len(), 1);
     }
 
     #[test]
@@ -1685,5 +1886,373 @@ mod tests {
         assert!(!session.history.can_undo());
         assert_eq!(session.project().figures.len(), 1);
         assert!(session.file.has_images(session.project()));
+    }
+
+    /// A Draft named `name`, made as a new Project is (ADR 0009): in the drafts directory under
+    /// `config`, which the Tabs are told of.
+    fn draft(config: &Path, name: &str) -> Session {
+        let source = config.join("sources");
+        std::fs::create_dir_all(&source).unwrap();
+        let image = source.join(format!("{name}.png"));
+        RgbaImage::from_raw(8, 6, vec![255u8; 8 * 6 * 4])
+            .unwrap()
+            .save(&image)
+            .unwrap();
+        let drafts = crate::settings::drafts_dir(config);
+        let (file, project) = ProjectFile::create_available(&image, &drafts).unwrap();
+        Session::new(file, project).unwrap()
+    }
+
+    fn tabs_with_drafts(config: &Path) -> Tabs {
+        let mut tabs = Tabs::new();
+        tabs.set_drafts_dir(Some(crate::settings::drafts_dir(config)));
+        tabs
+    }
+
+    #[test]
+    fn draft_closing_a_draft_asks_save_keep_or_discard_and_a_saved_project_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut tabs = tabs_with_drafts(&config);
+        tabs.open(draft(&config, "fig"));
+        tabs.open(project(dir.path(), "saved"));
+        tabs.open(project(dir.path(), "edited"));
+        make_dirty(tabs.get_mut(2).unwrap().session.as_mut().unwrap());
+        tabs.new_tab();
+
+        // A Draft asks even when nothing changed since its last write; a saved Project asks
+        // only for changes not saved; the Start page nothing.
+        let CloseAsk::Draft(asked) = tabs.close_ask(0) else {
+            panic!("a Draft asks Save, Keep draft or Discard");
+        };
+        assert_eq!(asked.name, "fig");
+        assert!(tabs.is_draft(&asked.folder));
+        assert_eq!(tabs.close_ask(1), CloseAsk::Nothing);
+        assert!(matches!(tabs.close_ask(2), CloseAsk::Discard(_)));
+        assert_eq!(tabs.close_ask(3), CloseAsk::Nothing);
+        assert_eq!(tabs.close_ask(9), CloseAsk::Nothing);
+
+        // Quitting asks about the Drafts apart from the saved Projects with changes.
+        assert_eq!(
+            tabs.drafts().iter().map(|u| u.id).collect::<Vec<_>>(),
+            [asked.id]
+        );
+        let unsaved = tabs.unsaved();
+        assert_eq!(unsaved.len(), 1);
+        assert_eq!(unsaved[0].name, "edited");
+
+        // Without a drafts directory nothing is a Draft.
+        tabs.set_drafts_dir(None);
+        assert_eq!(tabs.close_ask(0), CloseAsk::Nothing);
+        assert!(tabs.drafts().is_empty());
+    }
+
+    #[test]
+    fn draft_a_draft_is_written_after_each_change_and_a_saved_project_never_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut tabs = tabs_with_drafts(&config);
+        tabs.open(draft(&config, "fig"));
+        tabs.open(project(dir.path(), "saved"));
+        let (draft_id, saved_id) = (tabs.get(0).unwrap().id, tabs.get(1).unwrap().id);
+        assert!(tabs.drafts_to_write().is_empty(), "nothing changed yet");
+
+        // An edit of each: only the Draft is due.
+        for tab in 0..2 {
+            make_dirty(tabs.get_mut(tab).unwrap().session.as_mut().unwrap());
+        }
+        assert_eq!(tabs.drafts_to_write(), [draft_id]);
+        assert!(!tabs.drafts_to_write().contains(&saved_id));
+
+        // A drag in progress delays the write to its end.
+        tabs.get_mut(0).unwrap().drag = Drag::Pan {
+            button: 1,
+            start: (0.0, 0.0),
+            last: (0.0, 0.0),
+            moved: false,
+        };
+        assert!(tabs.drafts_to_write().is_empty());
+        tabs.get_mut(0).unwrap().drag = Drag::None;
+        assert_eq!(tabs.drafts_to_write(), [draft_id]);
+
+        // The write puts the change in the folder, and the Draft is not unsaved any more.
+        let s = tabs.get_mut(0).unwrap().session.as_mut().unwrap();
+        s.autosave().unwrap();
+        assert!(!s.is_dirty());
+        assert_eq!(&Project::open(s.folder()).unwrap(), s.project());
+        assert!(tabs.drafts_to_write().is_empty());
+        // The saved Project's file is as it was: it is saved by Save only.
+        let other = tabs.get(1).unwrap().session.as_ref().unwrap();
+        assert!(
+            Project::open(other.folder()).unwrap().figures[0]
+                .datasets
+                .is_empty()
+        );
+
+        // Every History step is a change to write: an undo, then a redo.
+        let s = tabs.get_mut(0).unwrap().session.as_mut().unwrap();
+        assert!(s.history.undo());
+        assert!(s.autosave_due());
+        s.autosave().unwrap();
+        assert!(
+            Project::open(s.folder()).unwrap().figures[0]
+                .datasets
+                .is_empty()
+        );
+        assert!(s.history.redo());
+        assert!(s.autosave_due());
+        s.autosave().unwrap();
+        assert_eq!(&Project::open(s.folder()).unwrap(), s.project());
+    }
+
+    #[test]
+    fn draft_a_failed_autosave_is_not_tried_again_until_the_project_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut session = draft(&config, "fig");
+        make_dirty(&mut session);
+        // Another writer changes the files: the guard refuses, as for a Save.
+        let mut theirs = Project::open(session.folder()).unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
+        theirs.save(session.folder()).unwrap();
+        assert!(session.autosave_due());
+        assert!(matches!(session.autosave(), Err(IoError::ChangedOnDisk(_))));
+        assert!(session.is_dirty(), "the change is still unwritten");
+        assert!(!session.autosave_due(), "no retry on every refresh");
+        assert_eq!(&Project::open(session.folder()).unwrap(), &theirs);
+
+        // Another change is another chance.
+        session
+            .history
+            .edit_figure(0, |f| f.add_dataset("H2").map(|_| ()))
+            .unwrap();
+        assert!(session.autosave_due());
+    }
+
+    #[test]
+    fn draft_the_first_save_moves_the_folder_and_the_tab_the_guard_and_the_recent_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut tabs = tabs_with_drafts(&config);
+        let mut session = draft(&config, "pasted");
+        make_dirty(&mut session);
+        let from = session.folder().to_path_buf();
+        let to = dir.path().join("papers").join("kept.digiplot");
+        tabs.open(session);
+        assert!(tabs.is_draft(&from));
+
+        let s = tabs.session_mut().unwrap();
+        let done = s.save_draft_as(&to, "kept", false).unwrap();
+        assert!(done.saved.is_ok(), "{:?}", done.saved);
+        assert!(!from.exists(), "the Draft folder is gone");
+
+        // The tab: now a saved Project of that name in that folder, with no unsaved change.
+        assert_eq!(s.folder(), to);
+        assert_eq!(s.project().name, "kept");
+        assert!(!s.is_dirty());
+        assert_eq!(Project::open(&to).unwrap().name, "kept");
+        assert!(!tabs.is_draft(&to));
+        assert_eq!(tabs.close_ask(0), CloseAsk::Nothing);
+        assert!(tabs.drafts_to_write().is_empty());
+        assert_eq!(tabs.find(&to), Some(0));
+        assert_eq!(tabs.find(&from), None);
+        assert_eq!(tabs.saved_state().0, [absolute(&to)]);
+
+        // The file guard follows: a save in the new folder goes through, and a change by another
+        // writer there is still refused.
+        let s = tabs.session_mut().unwrap();
+        s.history
+            .edit_figure(0, |f| f.add_dataset("H2").map(|_| ()))
+            .unwrap();
+        let project = s.project().clone();
+        s.file.save_checked(&project).unwrap();
+        let mut theirs = Project::open(&to).unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
+        theirs.save(&to).unwrap();
+        assert!(matches!(
+            s.file.save_checked(&project),
+            Err(IoError::ChangedOnDisk(_))
+        ));
+    }
+
+    #[test]
+    fn draft_the_first_save_into_a_taken_name_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut session = draft(&config, "pasted");
+        make_dirty(&mut session);
+        let from = session.folder().to_path_buf();
+        let taken = dir.path().join("taken.digiplot");
+        std::fs::create_dir(&taken).unwrap();
+        let err = session.save_draft_as(&taken, "taken", false).unwrap_err();
+        assert!(matches!(err, IoError::FolderExists(_)), "{err}");
+        assert_eq!(session.folder(), from);
+        assert_eq!(session.project().name, "pasted");
+        assert!(session.is_dirty(), "the changes are still to be written");
+        session.autosave().unwrap();
+        assert_eq!(&Project::open(&from).unwrap(), session.project());
+    }
+
+    #[test]
+    fn draft_the_first_save_makes_the_history_forget_the_steps_that_need_a_deleted_figure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut session = draft(&config, "fig");
+        // Add a Figure and remove it: its folder stays while the Draft is only autosaved, so
+        // the removal can be undone...
+        let image = dir.path().join("second.png");
+        RgbaImage::from_raw(4, 4, vec![255u8; 64])
+            .unwrap()
+            .save(&image)
+            .unwrap();
+        let current = session.project().clone();
+        let figure = session.file.new_figure_from_file(&current, &image).unwrap();
+        digiplot_core::add_figure(&mut session.history, figure).unwrap();
+        session.autosave().unwrap();
+        digiplot_core::remove_figure(&mut session.history, 1).unwrap();
+        session.autosave().unwrap();
+        assert!(session.history.can_undo());
+        assert!(
+            session
+                .file
+                .has_images(&digiplot_core::Project::open(session.folder()).unwrap())
+        );
+        // ...until the first Save deletes the folder and prunes what needs it.
+        let to = dir.path().join("kept.digiplot");
+        let done = session.save_draft_as(&to, "kept", false).unwrap();
+        assert!(done.saved.is_ok());
+        assert!(!session.history.can_redo());
+        assert!(session.file.has_images(session.project()));
+        assert_eq!(session.project().figures.len(), 1);
+    }
+
+    #[test]
+    fn draft_recent_projects_mark_drafts_and_a_draft_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let drafts = crate::settings::drafts_dir(&config);
+        let session = draft(&config, "fig");
+        let draft_folder = session.folder().to_path_buf();
+        let saved_folder = project(dir.path(), "saved").folder().to_path_buf();
+
+        let marked = recent_title(&draft_folder, Some(&drafts));
+        assert!(marked.starts_with("fig.digiplot  (Draft: "), "{marked}");
+        assert!(marked.contains(&draft_folder.display().to_string()));
+        let plain = recent_title(&saved_folder, Some(&drafts));
+        assert!(!plain.contains("Draft"), "{plain}");
+        assert!(plain.starts_with("saved.digiplot  ("), "{plain}");
+        assert!(!recent_title(&draft_folder, None).contains("Draft"));
+
+        // Reopening: the tabs of the last run bring a Draft back as it was written, and the
+        // Tabs that hold it know it is one.
+        drop(session);
+        let restored = restore(std::slice::from_ref(&draft_folder), None, Some(&drafts));
+        assert!(restored.skipped.is_empty());
+        let mut tabs = restored.tabs;
+        tabs.set_drafts_dir(Some(drafts));
+        assert_eq!(tabs.session().unwrap().project().name, "fig");
+        assert!(matches!(tabs.close_ask(0), CloseAsk::Draft(_)));
+    }
+
+    #[test]
+    fn draft_a_name_taken_in_the_drafts_directory_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let first = draft(&config, "fig");
+        let second = draft(&config, "fig");
+        let third = draft(&config, "fig");
+        let names: Vec<_> = [&first, &second, &third]
+            .iter()
+            .map(|s| {
+                s.folder()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["fig.digiplot", "fig-2.digiplot", "fig-3.digiplot"]);
+    }
+
+    #[test]
+    fn draft_the_save_dialog_name_becomes_a_digiplot_folder_and_the_project_name() {
+        let target = |name: &str| project_target(&Path::new("papers").join(name));
+        let kept = (
+            Path::new("papers").join("kept.digiplot"),
+            "kept".to_string(),
+        );
+        assert_eq!(target("kept"), Some(kept.clone()));
+        assert_eq!(target("kept.digiplot"), Some(kept.clone()));
+        assert_eq!(target("kept.DIGIPLOT"), Some(kept));
+        // Another extension is part of the name.
+        assert_eq!(
+            target("Fig 2.1"),
+            Some((
+                Path::new("papers").join("Fig 2.1.digiplot"),
+                "Fig 2.1".to_string()
+            ))
+        );
+        assert_eq!(target(".digiplot"), None);
+        assert_eq!(project_target(Path::new("")), None);
+    }
+
+    #[test]
+    fn draft_only_a_draft_owns_the_figure_folders_an_autosave_kept_after_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let drafts = crate::settings::drafts_dir(&config);
+        let image = dir.path().join("second.png");
+        RgbaImage::from_raw(4, 4, vec![255u8; 64])
+            .unwrap()
+            .save(&image)
+            .unwrap();
+
+        // A Draft: add a Figure, autosave, remove it, autosave (its folder stays), then restart.
+        let mut session = draft(&config, "fig");
+        let current = session.project().clone();
+        let figure = session.file.new_figure_from_file(&current, &image).unwrap();
+        digiplot_core::add_figure(&mut session.history, figure).unwrap();
+        session.autosave().unwrap();
+        digiplot_core::remove_figure(&mut session.history, 1).unwrap();
+        session.autosave().unwrap();
+        let draft_folder = session.folder().to_path_buf();
+        let kept = draft_folder.join("figures").join("second");
+        assert!(kept.is_dir());
+        drop(session);
+        let restored = restore(std::slice::from_ref(&draft_folder), None, Some(&drafts));
+        let mut tabs = restored.tabs;
+        let s = tabs.session_mut().unwrap();
+        let project = s.project().clone();
+        s.file.save_checked(&project).unwrap();
+        assert!(
+            !kept.exists(),
+            "the reopened Draft deletes it at its next Save"
+        );
+
+        // The same folder shape in a Project that is not a Draft is not deleted: it may be a
+        // Figure another writer just added.
+        let saved = project_with_unlisted_folder(dir.path());
+        let (mut file, project) = open_project(&saved.0, Some(&drafts)).unwrap();
+        file.save_checked(&project).unwrap();
+        assert!(saved.1.join("image.png").is_file());
+        let restored = restore(std::slice::from_ref(&saved.0), None, Some(&drafts));
+        let s = restored.tabs.session().unwrap().project().clone();
+        let mut tabs = restored.tabs;
+        tabs.session_mut().unwrap().file.save_checked(&s).unwrap();
+        assert!(saved.1.join("image.png").is_file());
+    }
+
+    /// A Project folder (not a Draft) with a Figure folder, holding an image, that it does not
+    /// list: the Project folder and that folder.
+    fn project_with_unlisted_folder(parent: &Path) -> (PathBuf, PathBuf) {
+        let session = project(parent, "plain");
+        let folder = session.folder().to_path_buf();
+        let theirs = folder.join("figures").join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        RgbaImage::from_raw(4, 4, vec![255u8; 64])
+            .unwrap()
+            .save(theirs.join("image.png"))
+            .unwrap();
+        (folder, theirs)
     }
 }

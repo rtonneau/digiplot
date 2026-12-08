@@ -812,6 +812,11 @@ export component AppWindow inherits Window {
     in property <string> figure-name;
     in property <bool> can-remove-figure;
     in-out property <string> rename-text;
+    // The question about a Draft being closed (Save, Keep draft or Discard), set by the Rust side
+    // before `show-draft-dialog`.
+    in property <string> draft-question;
+    // The Draft's latest changes could not be written: only Save… and Cancel are offered.
+    in property <bool> draft-unwritten;
     in-out property <string> dataset-name;
     in property <bool> has-dataset;
     // Colour editor of the active Dataset.
@@ -885,6 +890,8 @@ export component AppWindow inherits Window {
     callback tab-close(index: int);
     callback tab-new();
     callback tab-close-active();
+    // The Draft dialog's answer: 0 Save, 1 Keep draft, 2 Discard, 3 Cancel.
+    callback draft-answer(answer: int);
     callback tab-strip-resized();
     callback open-recent(index: int);
     callback clear-recent();
@@ -980,6 +987,11 @@ export component AppWindow inherits Window {
         root.shared-commit("x-unit", root.shared-x-unit);
         root.shared-commit("y-unit", root.shared-y-unit);
         root.colour-hex-commit(root.colour-hex);
+    }
+
+    // Ask what to do with a Draft that is being closed (the Rust side calls this).
+    public function show-draft-dialog() {
+        draft-dialog.show();
     }
 
     // The canvas, or the Start page while the active tab is empty (the canvas is hidden then).
@@ -2282,6 +2294,54 @@ export component AppWindow inherits Window {
         }
     }
 
+    // A Draft is being closed (its tab, or the window): Save it as a Project, keep it for later, or
+    // delete it. The Rust side asks one Draft at a time.
+    draft-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 480px) / 2;
+        y: 120px;
+        width: 480px;
+        Rectangle {
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Draft not saved";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.draft-question;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { draft-dialog.close(); root.draft-answer(3); root.focus-canvas(); }
+                    }
+                    if !root.draft-unwritten : Button {
+                        text: "Discard";
+                        clicked => { draft-dialog.close(); root.draft-answer(2); root.focus-canvas(); }
+                    }
+                    if !root.draft-unwritten : Button {
+                        text: "Keep draft";
+                        clicked => { draft-dialog.close(); root.draft-answer(1); root.focus-canvas(); }
+                    }
+                    Button {
+                        text: "Save…";
+                        primary: true;
+                        clicked => { draft-dialog.close(); root.draft-answer(0); root.focus-canvas(); }
+                    }
+                }
+            }
+        }
+    }
+
     settings-dialog := PopupWindow {
         close-policy: no-auto-close;
         x: (root.width - 460px) / 2;
@@ -2317,11 +2377,11 @@ export component AppWindow inherits Window {
                     toggled => { root.set-default-loupe-always(self.checked); }
                 }
                 Text {
-                    text: "Default Project folder";
+                    text: "Default Project folder (where Save starts)";
                     font-weight: 600;
                 }
                 Text {
-                    text: root.default-folder == "" ? "(none: ask each time)" : root.default-folder;
+                    text: root.default-folder == "" ? "(none: the Save dialog's own start)" : root.default-folder;
                     wrap: word-wrap;
                     color: Palette.foreground.transparentize(root.default-folder == "" ? 40% : 0%);
                 }

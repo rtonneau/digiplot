@@ -10,6 +10,9 @@
 //! interaction rules live in `state.rs` and `tabs.rs` (pure, unit-tested); this file wires them
 //! to the window.
 //!
+//! A new Project (opened image, paste, drop) is a Draft in `drafts` of the config directory,
+//! written after every change; the first Save moves it where the user chooses (ADR 0009).
+//!
 //! `digiplot [<name>.digiplot]` opens the given Project folder at start, after the tabs of the last
 //! run (kept in the Settings, read fresh from disk). With
 //! `--control [<port>]` (default 7994) the window also listens on 127.0.0.1 for
@@ -50,7 +53,7 @@ use state::{
     Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, SidePanel,
     run_slot_name, slot_name,
 };
-use tabs::{Opened, Session, Tab, Tabs, Unsaved};
+use tabs::{CloseAsk, Opened, Session, Tab, Tabs, Unsaved};
 use view::{
     DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, TAB_BUTTON_WIDTH, loupe_visible,
     tab_strip, wheel_factor, zone_overlay,
@@ -203,7 +206,38 @@ struct App {
     refresh_hex: bool,
     /// The Control port the window listens on (`--control`), shown in the title.
     control_port: Option<u16>,
+    /// The Drafts still to ask about (Save, Keep draft or Discard), when tabs or the window are
+    /// being closed.
+    closing: Option<Closing>,
     models: Models,
+}
+
+/// The Drafts a close of tabs, or of the window, still asks about: the id of each tab, the one
+/// being asked first. `quit`: the window is closing, so the event loop ends once all were asked
+/// (a Draft kept then stays in its tab, which the next start reopens).
+struct Closing {
+    queue: std::collections::VecDeque<u64>,
+    quit: bool,
+}
+
+/// The user's answer to the question about a Draft (the Slint dialog's buttons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftAnswer {
+    Save,
+    Keep,
+    Discard,
+    Cancel,
+}
+
+impl DraftAnswer {
+    fn from_index(index: i32) -> Self {
+        match index {
+            0 => Self::Save,
+            1 => Self::Keep,
+            2 => Self::Discard,
+            _ => Self::Cancel,
+        }
+    }
 }
 
 impl App {
@@ -211,7 +245,7 @@ impl App {
         let loupe_factor = Some(settings.loupe_factor)
             .filter(|f| LOUPE_FACTORS.contains(f))
             .unwrap_or(DEFAULT_LOUPE_FACTOR);
-        Self {
+        let mut app = Self {
             tabs: Tabs::new(),
             strip_first: 0,
             tabs_restored: false,
@@ -246,8 +280,22 @@ impl App {
             shown_recent: None,
             refresh_hex: false,
             control_port: None,
+            closing: None,
             models: Models::new(),
-        }
+        };
+        app.set_drafts_dir();
+        app
+    }
+
+    /// Where the Drafts live (ADR 0009), if the config directory could be resolved.
+    fn drafts_dir(&self) -> Option<PathBuf> {
+        self.config_dir.as_deref().map(settings::drafts_dir)
+    }
+
+    /// Tell the tabs where the Drafts are: a Project in a folder under it is one.
+    fn set_drafts_dir(&mut self) {
+        let dir = self.drafts_dir();
+        self.tabs.set_drafts_dir(dir);
     }
 
     /// Remember a Project folder in the Recent Projects and save the settings. A failed save is
@@ -1709,6 +1757,151 @@ impl App {
         }
     }
 
+    /// Write the Drafts that changed since they were last written (ADR 0009): after every step of
+    /// a History, whoever made it. A Draft whose files another writer changed is not overwritten:
+    /// that is reported, once, and tried again after its next change.
+    fn autosave_drafts(&mut self) {
+        let mut failure = None;
+        for id in self.tabs.drafts_to_write() {
+            let Some(s) = self.tabs.by_id_mut(id).and_then(|t| t.session.as_mut()) else {
+                continue;
+            };
+            if let Err(e) = s.autosave() {
+                failure = Some(format!(
+                    "The Draft {} was not written: {e}",
+                    s.folder().display()
+                ));
+            }
+        }
+        if let Some(message) = failure {
+            self.error(message);
+        }
+    }
+
+    /// The first Save of the Draft in tab `id`, as the Project `name` in the folder `target`: the
+    /// folder moves there (see [`Session::save_draft_as`]), then the tab, the file guard and the
+    /// Recent Projects follow. `overwrite`: over files changed on disk, which the user agreed to.
+    /// True only if the Project is saved in its new folder: a Draft that moved but was not
+    /// written there (the files changed on disk, say) is reported and stays unsaved.
+    fn save_draft(&mut self, id: u64, target: PathBuf, name: &str, overwrite: bool) -> bool {
+        if self.tabs.is_draft(&target) {
+            self.error(format!(
+                "Not saved: {} is where the Drafts are kept. Choose another folder.",
+                target.display()
+            ));
+            return false;
+        }
+        let Some(s) = self.tabs.by_id_mut(id).and_then(|tab| tab.session.as_mut()) else {
+            self.error("The tab was closed: nothing saved.");
+            return false;
+        };
+        let from = s.folder().to_path_buf();
+        let outcome = s.save_draft_as(&target, name, overwrite);
+        let left = match &outcome {
+            Ok(done) => match &done.moved {
+                digiplot_core::Moved::Copied {
+                    left_behind: Some(e),
+                } => format!(
+                    " The Draft folder {} could not be deleted completely: {e}.",
+                    from.display()
+                ),
+                _ => String::new(),
+            },
+            Err(_) => String::new(),
+        };
+        match outcome {
+            Err(e) => {
+                self.error(format!(
+                    "Not saved: the Draft could not be moved to {}: {e}. It stays a Draft.",
+                    target.display()
+                ));
+                false
+            }
+            Ok(done) => {
+                self.settings.remove_recent(&from);
+                self.remember_folder(&target);
+                let saved = done.saved.is_ok();
+                match done.saved {
+                    Ok(()) => self.info(format!("Saved as {}.{left}", target.display())),
+                    // Moved, but not written there: the Project is at its new place, unsaved.
+                    Err(IoError::ChangedOnDisk(_)) => self.error(format!(
+                        "Moved to {}, not saved: the Project files changed on disk just now. Save again to choose whether to overwrite them.{left}",
+                        target.display()
+                    )),
+                    Err(e) => self.error(format!(
+                        "Moved to {}, but could not save it: {e}{left}",
+                        target.display()
+                    )),
+                }
+                saved
+            }
+        }
+    }
+
+    /// Delete the Draft of tab `id` and close the tab; true if it is gone.
+    fn discard_draft(&mut self, ui: &AppWindow, id: u64) -> bool {
+        let Some(folder) = self.remove_draft(id) else {
+            return false;
+        };
+        self.close_tab(ui, id);
+        self.info(format!("Discarded the Draft {}.", folder.display()));
+        true
+    }
+
+    /// Delete the folder of the Draft in tab `id`, and drop it from the Recent Projects: the
+    /// folder, once it is gone. Only a real folder (not a link) that, once every `..` and link is
+    /// resolved, is inside the drafts directory is ever deleted.
+    fn remove_draft(&mut self, id: u64) -> Option<PathBuf> {
+        let folder = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.folder().map(Path::to_path_buf))?;
+        let drafts = self.drafts_dir().filter(|_| self.tabs.is_draft(&folder));
+        let Some(drafts) = drafts else {
+            self.error(format!("{} is not a Draft: not deleted.", folder.display()));
+            return None;
+        };
+        // A folder that is not there is as good as deleted.
+        let there = std::fs::symlink_metadata(&folder).is_ok();
+        if there && !is_real_draft_folder(&folder, &drafts) {
+            self.error(format!(
+                "{} is not a folder in the drafts directory ({}): not deleted.",
+                folder.display(),
+                drafts.display()
+            ));
+            return None;
+        }
+        if there && let Err(e) = std::fs::remove_dir_all(&folder) {
+            self.error(format!(
+                "Could not delete the Draft {}: {e}",
+                folder.display()
+            ));
+            return None;
+        }
+        self.settings.remove_recent(&folder);
+        self.save_settings();
+        Some(folder)
+    }
+
+    /// Write the changes of the Draft in tab `id` that are not on disk yet (an autosave that was
+    /// refused leaves some): what must hold before its tab is closed or left behind. `Err`: why
+    /// they could not be written, for the user.
+    fn write_draft(&mut self, id: u64) -> Result<(), String> {
+        let Some(s) = self.tabs.by_id_mut(id).and_then(|t| t.session.as_mut()) else {
+            return Ok(());
+        };
+        if !s.is_dirty() {
+            return Ok(());
+        }
+        s.autosave().map_err(|e| {
+            format!(
+                "The latest changes of {} are not written: {e}",
+                s.folder().display()
+            )
+        })
+    }
+
     /// The active tab changed (a Project opened into it, another tab shown, a tab closed or
     /// added): push its image, drop what the window cached about the tab before, and fit its
     /// view to the canvas (a view the user zoomed or panned is kept as it was).
@@ -2290,8 +2483,10 @@ fn push_zones(
     }
 }
 
-/// After every change: keep the Settings' tabs in step with the window, then show the App.
+/// After every change: write the Drafts that changed, keep the Settings' tabs in step with the
+/// window, then show the App.
 fn refresh(ui: &AppWindow, app: &mut App) {
+    app.autosave_drafts();
     app.persist_tabs();
     push(ui, app);
     // The keyboard focus that what just changed asked for (a tab shown, a Project opened, Apply).
@@ -2356,11 +2551,12 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_marker_scale(app.settings.marker_size.scale() as f32);
     ui.set_panning(app.tab().drag.is_panning());
     if app.shown_recent.as_ref() != Some(&app.settings.recent) {
+        let drafts = app.drafts_dir();
         let titles: Vec<SharedString> = app
             .settings
             .recent
             .iter()
-            .map(|p| recent_title(p))
+            .map(|p| tabs::recent_title(p, drafts.as_deref()).into())
             .collect();
         ui.set_recent_titles(ModelRc::new(VecModel::from(titles)));
         app.shown_recent = Some(app.settings.recent.clone());
@@ -2443,9 +2639,14 @@ fn push(ui: &AppWindow, app: &mut App) {
     let project = s.project();
     let p = s.figure();
     let dirty = if s.is_dirty() { "*" } else { "" };
+    let draft = if app.tabs.is_draft(s.folder()) {
+        " (Draft)"
+    } else {
+        ""
+    };
     ui.set_window_title(
         format!(
-            "{}{dirty} - digiplot{}",
+            "{}{dirty}{draft} - digiplot{}",
             project.name,
             port_tag(app.control_port)
         )
@@ -2733,10 +2934,143 @@ impl Ctx {
 
     /// Before the window closes: ask about each Project with unsaved changes (the first
     /// refusal keeps the window); true if there is none or the user agreed to discard them all.
+    /// The Drafts are asked about afterwards, one at a time, in the window itself (Save, Keep
+    /// draft or Discard): the window stays until the last answer, which then ends the event loop,
+    /// so this is false while there is a Draft.
     fn confirm_quit(&self) -> bool {
         self.commit_fields();
-        let unsaved = self.app.borrow().tabs.unsaved();
-        tabs::confirm_all(&unsaved, |u| self.ask_discard(u))
+        let (unsaved, drafts) = {
+            let app = self.app.borrow();
+            (app.tabs.unsaved(), app.tabs.drafts())
+        };
+        if !tabs::confirm_all(&unsaved, |u| self.ask_discard(u)) {
+            return false;
+        }
+        if drafts.is_empty() {
+            return true;
+        }
+        self.ask_drafts(drafts.iter().map(|u| u.id).collect(), true);
+        false
+    }
+
+    /// Ask what to do with each Draft of tabs `ids`, in order: the window's dialog shows the
+    /// first, and each answer (see [`Ctx::draft_answer`]) goes on to the next. `quit`: the
+    /// window is closing (see [`Closing`]).
+    fn ask_drafts(&self, ids: Vec<u64>, quit: bool) {
+        self.app.borrow_mut().closing = Some(Closing {
+            queue: ids.into(),
+            quit,
+        });
+        self.next_draft();
+    }
+
+    /// Show the question about the next Draft still open, or end the asking (and the window, if
+    /// it was closing).
+    fn next_draft(&self) {
+        enum Step {
+            Ask(Unsaved, bool, Option<String>),
+            Quit,
+            Done,
+        }
+        let step = {
+            let mut app = self.app.borrow_mut();
+            loop {
+                let Some(closing) = app.closing.as_mut() else {
+                    break Step::Done;
+                };
+                let quit = closing.quit;
+                let Some(&id) = closing.queue.front() else {
+                    app.closing = None;
+                    break if quit { Step::Quit } else { Step::Done };
+                };
+                // A tab closed or saved since is not asked about.
+                match app.tabs.drafts().into_iter().find(|u| u.id == id) {
+                    Some(draft) => {
+                        // Its latest changes must be on disk for Keep draft to lose nothing.
+                        let unwritten = app.write_draft(id).err();
+                        break Step::Ask(draft, quit, unwritten);
+                    }
+                    None => {
+                        if let Some(closing) = app.closing.as_mut() {
+                            closing.queue.pop_front();
+                        }
+                    }
+                }
+            }
+        };
+        match step {
+            Step::Ask(draft, quit, unwritten) => {
+                let Some(ui) = self.ui.upgrade() else {
+                    return;
+                };
+                ui.set_draft_question(draft_question(&draft, quit, unwritten.as_deref()).into());
+                ui.set_draft_unwritten(unwritten.is_some());
+                ui.invoke_show_draft_dialog();
+            }
+            Step::Quit => {
+                let _ = slint::quit_event_loop();
+            }
+            Step::Done => {}
+        }
+    }
+
+    /// The answer to the question about the first Draft of the queue. Save asks for the name and
+    /// place (see [`Ctx::save_tab`]) and, once saved, closes the tab; Keep draft closes the tab
+    /// and leaves the Draft in the Recent Projects (while the window closes, the tab stays, so
+    /// the next start reopens it); Discard deletes the Draft and closes the tab; Cancel (and a
+    /// Save that did not happen) ends the asking and keeps everything open.
+    fn draft_answer(&self, answer: DraftAnswer) {
+        let (id, quit) = {
+            let app = self.app.borrow();
+            match app
+                .closing
+                .as_ref()
+                .and_then(|c| Some((*c.queue.front()?, c.quit)))
+            {
+                Some(front) => front,
+                None => return,
+            }
+        };
+        let go_on = match answer {
+            DraftAnswer::Cancel => false,
+            DraftAnswer::Keep => {
+                // Never leave or close a Draft whose latest changes are not on disk.
+                let kept = Rc::new(Cell::new(false));
+                let seen = kept.clone();
+                self.update(move |ui, app| match app.write_draft(id) {
+                    Ok(()) => {
+                        if !quit {
+                            app.close_tab(ui, id);
+                        }
+                        seen.set(true);
+                    }
+                    Err(message) => app.error(message),
+                });
+                kept.get()
+            }
+            DraftAnswer::Discard => {
+                let gone = Rc::new(Cell::new(false));
+                let seen = gone.clone();
+                self.update(move |ui, app| seen.set(app.discard_draft(ui, id)));
+                gone.get()
+            }
+            DraftAnswer::Save => {
+                if self.save_tab(id) {
+                    self.update(move |ui, app| app.close_tab(ui, id));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if go_on {
+            if let Some(closing) = self.app.borrow_mut().closing.as_mut() {
+                closing.queue.pop_front();
+            }
+            self.next_draft();
+        } else {
+            self.app.borrow_mut().closing = None;
+        }
     }
 
     fn file_dialog(&self, title: &str) -> FileDialog {
@@ -2747,9 +3081,10 @@ impl Ctx {
         }
     }
 
-    /// The folder to create a new Project in: the default Project folder, else (unset, or gone)
-    /// one the user is asked for, starting near `near`. `None` if they cancel. The answer is not
-    /// kept: only Settings sets the default.
+    /// The folder to create a new Project in when the drafts directory cannot be resolved (see
+    /// [`Ctx::new_project_parent`]): the default Project folder, else (unset, or gone) one the
+    /// user is asked for, starting near `near`. `None` if they cancel. The answer is not kept:
+    /// only Settings sets the default.
     fn project_parent(&self, near: Option<&Path>) -> Option<PathBuf> {
         let default_folder = self.app.borrow().settings.default_folder.clone();
         match default_folder {
@@ -2772,7 +3107,19 @@ impl Ctx {
         }
     }
 
-    /// Open image…: pick a PNG/JPEG, then the folder to create `<stem>.digiplot/` in.
+    /// Where a new Project (opened image, paste, drop) is created, and how its message begins: the
+    /// drafts directory (ADR 0009: no question), or, when the config directory cannot be
+    /// resolved, the folder [`Ctx::project_parent`] finds. `None` if the user cancels.
+    fn new_project_parent(&self, near: Option<&Path>) -> Option<(PathBuf, &'static str)> {
+        let drafts = self.app.borrow().drafts_dir();
+        match drafts {
+            Some(dir) => Some((dir, "Created Draft")),
+            None => self.project_parent(near).map(|dir| (dir, "Created")),
+        }
+    }
+
+    /// Open image…: pick a PNG/JPEG; the Project is created as a Draft (a taken name gets a
+    /// `-2`, `-3`... suffix).
     fn open_image(&self) {
         self.commit_fields();
         let Some(image) = self
@@ -2782,11 +3129,11 @@ impl Ctx {
         else {
             return;
         };
-        let Some(parent) = self.project_parent(image.parent()) else {
+        let Some((parent, verb)) = self.new_project_parent(image.parent()) else {
             return;
         };
-        match ProjectFile::create(&image, &parent) {
-            Ok((file, project)) => self.load(file, project, "Created"),
+        match ProjectFile::create_available(&image, &parent) {
+            Ok((file, project)) => self.load(file, project, verb),
             Err(e) => self.update(move |_, app| {
                 app.error(format!(
                     "Could not create a Project from {} in {}: {e}",
@@ -2797,8 +3144,8 @@ impl Ctx {
         }
     }
 
-    /// Paste (Ctrl+V): create `pasted-<timestamp>.digiplot/` from the image on the clipboard, in
-    /// the default Project folder (asked for if unset), and open it in a tab (see [`Tabs::open`]).
+    /// Paste (Ctrl+V): create the Draft `pasted-<timestamp>.digiplot/` from the image on the
+    /// clipboard, and open it in a tab (see [`Tabs::open`]).
     /// Files copied in the file manager are handled as if they were dropped (see [`Ctx::import`]).
     fn paste_image(&self) {
         self.commit_fields();
@@ -2813,11 +3160,11 @@ impl Ctx {
                 return;
             }
         };
-        let Some(parent) = self.project_parent(None) else {
+        let Some((parent, verb)) = self.new_project_parent(None) else {
             return;
         };
         match ProjectFile::create_pasted(&image, &parent, unix_now()) {
-            Ok((file, project)) => self.load(file, project, "Created"),
+            Ok((file, project)) => self.load(file, project, verb),
             Err(e) => self.update(move |_, app| {
                 app.error(format!(
                     "Could not create a Project from the pasted image in {}: {e}",
@@ -2828,29 +3175,29 @@ impl Ctx {
     }
 
     /// Files and folders dropped on the window (or copied, then pasted), in order (see
-    /// [`Dropped`]): each PNG or JPEG becomes a Project in the default Project folder (asked for
-    /// once, if unset; a name already taken gets a `-2`, `-3`... suffix), a Project folder, or the
+    /// [`Dropped`]): each PNG or JPEG becomes a Draft (a name already taken gets a `-2`, `-3`...
+    /// suffix), a Project folder, or the
     /// `project.json` of one, is opened as by Open Project (see [`Ctx::open_folder`]). Each lands
     /// as [`Tabs::open`] decides: the first fills an empty Start page, the others get new tabs.
     /// What could not be opened is reported once, after all were tried (see [`import_summary`]).
     fn import(&self, paths: Vec<PathBuf>) {
         self.commit_fields();
         // `None` until asked; `Some(None)`: the user cancelled, so no image of this drop is made.
-        let mut parent: Option<Option<PathBuf>> = None;
+        let mut parent: Option<Option<(PathBuf, &'static str)>> = None;
         let mut opened = 0;
         let mut problems: Vec<String> = Vec::new();
         for dropped in paths.iter().map(|p| classify_dropped(p)) {
             let (name, outcome) = match dropped {
                 Dropped::Project(folder) => (file_name(&folder), self.try_open_folder(folder)),
                 Dropped::Image(image) => {
-                    let Some(parent) = parent
-                        .get_or_insert_with(|| self.project_parent(image.parent()))
+                    let Some((parent, verb)) = parent
+                        .get_or_insert_with(|| self.new_project_parent(image.parent()))
                         .clone()
                     else {
                         continue;
                     };
                     let outcome = match ProjectFile::create_available(&image, &parent) {
-                        Ok((file, project)) => self.try_load(file, project, "Created"),
+                        Ok((file, project)) => self.try_load(file, project, verb),
                         Err(e) => Err(Failed::new(
                             format!("Could not create a Project from {}", image.display()),
                             e,
@@ -2882,7 +3229,7 @@ impl Ctx {
         }
     }
 
-    /// Settings ▸ default Project folder ▸ Choose…
+    /// Settings ▸ default Project folder ▸ Choose… (where the Save dialog of a Draft starts)
     fn choose_default_folder(&self) {
         let current = self.app.borrow().settings.default_folder.clone();
         let mut dialog = self.file_dialog("Choose the default Project folder");
@@ -3080,7 +3427,8 @@ impl Ctx {
                 )),
             };
         }
-        match ProjectFile::open(&folder) {
+        let drafts = self.app.borrow().drafts_dir();
+        match tabs::open_project(&folder, drafts.as_deref()) {
             Ok((file, project)) => self.try_load(file, project, "Opened"),
             Err(e) => {
                 let failed = Failed::new(format!("Could not open {}", folder.display()), e);
@@ -3093,7 +3441,8 @@ impl Ctx {
     /// Read tab `id`'s Project again from `folder` (see [`Ctx::try_open_folder`]). If that fails
     /// the tab stays as it is.
     fn try_reload_tab(&self, id: u64, folder: &Path) -> Result<(), Failed> {
-        let session = ProjectFile::open(folder)
+        let drafts = self.app.borrow().drafts_dir();
+        let session = tabs::open_project(folder, drafts.as_deref())
             .and_then(|(file, project)| Session::new(file, project))
             .map_err(|e| Failed::new(format!("Could not reload {}", folder.display()), e))?;
         self.update(move |ui, app| app.reload_tab(ui, id, session));
@@ -3147,45 +3496,103 @@ impl Ctx {
         }
     }
 
-    /// Save the active tab; when `project.json` changed on disk since it was opened or saved (an
-    /// agent working on the folder, another digiplot window), ask before overwriting it. The
-    /// tab is the one active when Save was pressed: another tab shown while the question is open
-    /// is not saved in its place.
+    /// Save the active tab (see [`Ctx::save_tab`]). The tab is the one active when Save was
+    /// pressed: another tab shown while a question is open is not saved in its place.
     fn save(&self) {
         self.commit_fields();
-        let check = {
-            // As in `update`: if the App is borrowed (a callback in progress), save right after.
-            let Ok(app) = self.app.try_borrow() else {
+        // As in `update`: if the App is borrowed (a callback in progress), save right after.
+        let id = match self.app.try_borrow() {
+            Ok(app) => app.tab().id,
+            Err(_) => {
                 let c = self.clone();
                 slint::Timer::single_shot(Duration::ZERO, move || c.save());
                 return;
-            };
-            let tab = app.tab();
-            tab.session.as_ref().map(|s| {
-                (
-                    tab.id,
-                    s.file.changed_on_disk(),
-                    s.folder().display().to_string(),
-                )
-            })
-        };
-        let Some((id, changed, folder)) = check else {
-            return;
-        };
-        match changed {
-            Ok(false) => self.update(move |_, app| app.save(id, false)),
-            Ok(true) if self.confirm_overwrite(&folder) => {
-                self.update(move |_, app| app.save(id, true))
             }
-            Ok(true) => self.update(move |_, app| {
-                app.info(format!(
-                    "Not saved: the Project files in {folder} (project.json or a figure.json) were changed by another program, and stay as they are. To see that version, close this tab (its changes would be lost) and open the Project again; or save again to overwrite it."
-                ))
-            }),
-            Err(e) => self.update(move |_, app| {
-                app.error(format!("Could not check the Project files in {folder}: {e}"))
-            }),
+        };
+        self.save_tab(id);
+    }
+
+    /// Save tab `id`; when `project.json` changed on disk since it was opened or saved (an agent
+    /// working on the folder, another digiplot window), ask before overwriting it. The first Save
+    /// of a Draft asks for its name and place and moves it there (see [`Ctx::save_draft`]). True
+    /// if the Project is saved (false: the user said no, or it failed, a Draft that moved but
+    /// was not written included, and the message says why).
+    fn save_tab(&self, id: u64) -> bool {
+        let check = {
+            let app = self.app.borrow();
+            app.tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.session.as_ref())
+                .map(|s| {
+                    (
+                        s.file.changed_on_disk(),
+                        s.folder().display().to_string(),
+                        app.tabs.is_draft(s.folder()),
+                        s.project().name.clone(),
+                    )
+                })
+        };
+        let Some((changed, folder, draft, name)) = check else {
+            return false;
+        };
+        let overwrite = match changed {
+            Ok(false) => false,
+            Ok(true) if self.confirm_overwrite(&folder) => true,
+            Ok(true) => {
+                self.update(move |_, app| {
+                    app.info(format!(
+                        "Not saved: the Project files in {folder} (project.json or a figure.json) were changed by another program, and stay as they are. To see that version, close this tab (its changes would be lost) and open the Project again; or save again to overwrite it."
+                    ))
+                });
+                return false;
+            }
+            Err(e) => {
+                self.update(move |_, app| {
+                    app.error(format!(
+                        "Could not check the Project files in {folder}: {e}"
+                    ))
+                });
+                return false;
+            }
+        };
+        if draft {
+            return self.save_draft(id, &name, overwrite);
         }
+        self.update(move |_, app| app.save(id, overwrite));
+        true
+    }
+
+    /// The first Save of the Draft in tab `id` (ADR 0009): a save dialog for the name and the
+    /// place, starting in the default Project folder (Settings) when there is one, then the
+    /// folder moves there. True if it did.
+    fn save_draft(&self, id: u64, name: &str, overwrite: bool) -> bool {
+        let start = self
+            .app
+            .borrow()
+            .settings
+            .default_folder
+            .clone()
+            .filter(|dir| dir.is_dir());
+        let mut dialog = self
+            .file_dialog("Save the Draft as a Project")
+            .add_filter("digiplot Project folder", &["digiplot"])
+            .set_file_name(format!("{name}.digiplot"));
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(chosen) = dialog.save_file() else {
+            self.update(|_, app| app.info("Not saved: the Project stays a Draft."));
+            return false;
+        };
+        let Some((target, name)) = tabs::project_target(&chosen) else {
+            self.update(|_, app| app.error("Not saved: that is not a name for a Project folder."));
+            return false;
+        };
+        let saved = Rc::new(Cell::new(false));
+        let seen = saved.clone();
+        self.update(move |_, app| seen.set(app.save_draft(id, target, &name, overwrite)));
+        saved.get()
     }
 
     /// The Trace button: confirm before replacing the Points of a non-empty Dataset, then trace.
@@ -3264,7 +3671,8 @@ impl Ctx {
         self.update(move |ui, app| app.select_tree_row(ui, row));
     }
 
-    /// Close tab `index`; one with unsaved changes asks first, and stays open on No.
+    /// Close tab `index`; one with unsaved changes asks first, and stays open on No. A Draft
+    /// asks Save, Keep draft or Discard (see [`Ctx::draft_answer`]).
     fn close_tab(&self, index: usize) {
         self.commit_fields();
         let target = {
@@ -3274,15 +3682,24 @@ impl Ctx {
                 slint::Timer::single_shot(Duration::ZERO, move || c.close_tab(index));
                 return;
             };
-            app.tabs.get(index).map(|t| (t.id, t.unsaved()))
+            app.tabs
+                .get(index)
+                .map(|t| (t.id, app.tabs.close_ask(index)))
         };
-        let Some((id, unsaved)) = target else {
+        let Some((id, ask)) = target else {
             return;
         };
-        if let Some(unsaved) = unsaved
-            && !self.ask_discard(&unsaved)
-        {
-            return;
+        match ask {
+            CloseAsk::Nothing => {}
+            CloseAsk::Discard(unsaved) => {
+                if !self.ask_discard(&unsaved) {
+                    return;
+                }
+            }
+            CloseAsk::Draft(_) => {
+                self.ask_drafts(vec![id], false);
+                return;
+            }
         }
         self.update(move |ui, app| app.close_tab(ui, id));
     }
@@ -3310,9 +3727,11 @@ impl Ctx {
                 app.settings.active_tab.clone(),
             )
         };
-        let restored = tabs::restore(&folders, active.as_deref());
+        let drafts = self.app.borrow().drafts_dir();
+        let restored = tabs::restore(&folders, active.as_deref(), drafts.as_deref());
         self.update(move |ui, app| {
             app.tabs = restored.tabs;
+            app.set_drafts_dir();
             app.tabs_restored = true;
             app.show_active(ui);
             app.focus_canvas = true;
@@ -3428,6 +3847,39 @@ fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// True if `folder` is a real folder (not a link) strictly inside `drafts` once every `..` and
+/// link is resolved: the only kind of folder a Discard deletes.
+fn is_real_draft_folder(folder: &Path, drafts: &Path) -> bool {
+    let is_dir = std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir());
+    let (Ok(real), Ok(real_drafts)) =
+        (std::fs::canonicalize(folder), std::fs::canonicalize(drafts))
+    else {
+        return false;
+    };
+    is_dir && real != real_drafts && real.starts_with(&real_drafts)
+}
+
+/// The question the dialog asks about a Draft: what it is, and what each button does.
+fn draft_question(draft: &Unsaved, quit: bool, unwritten: Option<&str>) -> String {
+    if let Some(why) = unwritten {
+        return format!(
+            "{why}
+
+Keeping the Draft would lose them. Save… asks for a name and a place and moves it there, writing what the window shows; Cancel keeps the tab open."
+        );
+    }
+    let keep = if quit {
+        "Keep draft leaves it as it is: it opens again at the next start."
+    } else {
+        "Keep draft closes the tab and leaves it in the Recent Projects."
+    };
+    format!(
+        "{} is a Draft, written automatically in {}.\n\nSave… asks for a name and a place and moves it there. {keep} Discard deletes it.",
+        draft.name,
+        draft.folder.display()
     )
 }
 
@@ -3548,15 +4000,6 @@ fn accept_drops(ui: &AppWindow, ctx: &Ctx) {
     });
 }
 
-/// Menu line of a Recent Project: its folder name, then the full path.
-fn recent_title(folder: &std::path::Path) -> SharedString {
-    let name = folder.file_name().map_or_else(
-        || folder.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    format!("{name}  ({})", folder.display()).into()
-}
-
 fn choices(field: MetaField) -> ModelRc<SharedString> {
     let items: Vec<SharedString> = field.choices().into_iter().map(Into::into).collect();
     ModelRc::new(VecModel::from(items))
@@ -3585,6 +4028,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_tab_close_active(move || c.close_active_tab());
+    let c = ctx.clone();
+    ui.on_draft_answer(move |answer| c.draft_answer(DraftAnswer::from_index(answer)));
     let c = ctx.clone();
     // The strip's width changed: `push` lays the tabs out again.
     ui.on_tab_strip_resized(move || c.update(|_, _| {}));
@@ -4236,5 +4681,246 @@ mod tests {
         assert_eq!(s.figure().slug, "a");
         assert!(app.tab_mut().step_history(true).done);
         assert_eq!(state::figure_label(app.session().unwrap().figure()), "a");
+    }
+
+    /// An App whose config directory (settings, Drafts) is `config`, with a Draft open in its
+    /// only tab, made as a new Project is.
+    fn app_with_draft(dir: &Path, config: &Path) -> App {
+        let image = dir.join("pasted.png");
+        image_file(&image, 8, 6);
+        let mut app = App::new(Settings::default(), Some(config.to_path_buf()));
+        let drafts = app.drafts_dir().unwrap();
+        let (file, project) = ProjectFile::create_available(&image, &drafts).unwrap();
+        app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
+        app.set_drafts_dir();
+        app
+    }
+
+    #[test]
+    fn draft_each_step_of_the_history_writes_the_draft_and_a_saved_project_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        assert_eq!(
+            app.drafts_dir().unwrap(),
+            config.join("drafts"),
+            "the Drafts live under the config directory, never anywhere else"
+        );
+        let folder = app.session().unwrap().folder().to_path_buf();
+        assert!(folder.starts_with(config.join("drafts")));
+
+        app.autosave_drafts();
+        assert!(app.tabs.drafts_to_write().is_empty());
+        app.add_dataset("OH");
+        assert_eq!(app.tabs.drafts_to_write().len(), 1);
+        app.autosave_drafts();
+        assert_eq!(
+            &Project::open(&folder).unwrap(),
+            app.session().unwrap().project()
+        );
+        assert!(!app.session().unwrap().is_dirty());
+        // Undo is a step too.
+        assert!(app.tab_mut().step_history(true).done);
+        assert_eq!(app.tabs.drafts_to_write().len(), 1);
+        app.autosave_drafts();
+        assert!(
+            Project::open(&folder).unwrap().figures[0]
+                .datasets
+                .is_empty()
+        );
+
+        // A Project that is not in the drafts directory is not written by an edit.
+        let saved = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(saved.path());
+        app.set_drafts_dir();
+        app.add_dataset("OH");
+        assert!(app.tabs.drafts_to_write().is_empty());
+        app.autosave_drafts();
+        let folder = app.session().unwrap().folder().to_path_buf();
+        assert!(
+            Project::open(&folder).unwrap().figures[0]
+                .datasets
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn draft_the_first_save_moves_it_and_updates_the_recent_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let from = app.session().unwrap().folder().to_path_buf();
+        app.remember_folder(&from);
+        app.add_dataset("OH");
+        let target = dir.path().join("papers").join("kept.digiplot");
+
+        // Not into the drafts directory itself: it would stay a Draft.
+        app.save_draft(
+            id,
+            config.join("drafts").join("again.digiplot"),
+            "again",
+            false,
+        );
+        assert!(app.status_error && from.is_dir());
+        assert_eq!(app.session().unwrap().folder(), from);
+
+        app.save_draft(id, target.clone(), "kept", false);
+        assert!(!app.status_error, "{}", app.status);
+        assert!(!from.exists());
+        let s = app.session().unwrap();
+        assert_eq!((s.folder(), s.project().name.as_str()), (&*target, "kept"));
+        assert!(!s.is_dirty());
+        assert_eq!(&Project::open(&target).unwrap(), s.project());
+        assert!(!app.tabs.is_draft(&target));
+        assert_eq!(app.settings.recent, std::slice::from_ref(&target));
+        // The Settings were saved in the config directory (the one given, not the real one).
+        assert_eq!(
+            Settings::load(&config).recent,
+            std::slice::from_ref(&target)
+        );
+        assert_eq!(app.tabs.saved_state().0, [tabs::absolute(&target)]);
+    }
+
+    #[test]
+    fn draft_discarding_deletes_a_draft_folder_and_never_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let folder = app.session().unwrap().folder().to_path_buf();
+        app.remember_folder(&folder);
+        assert_eq!(app.remove_draft(id), Some(folder.clone()));
+        assert!(!folder.exists());
+        assert!(app.settings.recent.is_empty());
+
+        // A saved Project is refused, with its folder untouched.
+        let saved = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(saved.path());
+        app.set_drafts_dir();
+        let folder = app.session().unwrap().folder().to_path_buf();
+        let id = app.tab().id;
+        assert_eq!(app.remove_draft(id), None);
+        assert!(folder.join("project.json").is_file());
+        assert!(app.status_error);
+    }
+
+    /// Another writer saves the Project in `folder` (an agent, a second window).
+    fn another_writer_adds_a_dataset(folder: &Path) {
+        let mut theirs = Project::open(folder).unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
+        theirs.save(folder).unwrap();
+    }
+
+    #[test]
+    fn draft_keeping_a_draft_whose_changes_were_not_written_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let folder = app.session().unwrap().folder().to_path_buf();
+        // Written changes: nothing to hold the tab back.
+        app.add_dataset("OH");
+        assert_eq!(app.write_draft(id), Ok(()));
+        assert!(!app.session().unwrap().is_dirty());
+
+        // Another writer changes the files; the next autosave is refused and the change stays
+        // only in the window.
+        another_writer_adds_a_dataset(&folder);
+        app.add_dataset("H2");
+        app.autosave_drafts();
+        assert!(app.status_error && app.session().unwrap().is_dirty());
+        let refused = app.write_draft(id).unwrap_err();
+        assert!(refused.contains("not written"), "{refused}");
+        // The tab is still there with its changes, and the files are the other writer's.
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.session().unwrap().is_dirty());
+        let on_disk = Project::open(&folder).unwrap();
+        let names: Vec<_> = on_disk.figures[0]
+            .datasets
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["OH", "theirs"], "no H2: it is only in the window");
+        assert!(app.tabs.drafts().iter().any(|u| u.id == id));
+    }
+
+    #[test]
+    fn draft_a_draft_that_moved_but_was_not_written_is_not_reported_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let from = app.session().unwrap().folder().to_path_buf();
+        app.add_dataset("OH");
+        app.autosave_drafts();
+        another_writer_adds_a_dataset(&from);
+        app.add_dataset("H2");
+        let target = dir.path().join("papers").join("kept.digiplot");
+
+        assert!(!app.save_draft(id, target.clone(), "kept", false));
+        // It moved, and what the window shows is not written there: the tab stays, unsaved.
+        assert!(app.status_error);
+        let s = app.session().unwrap();
+        assert_eq!(s.folder(), target);
+        assert!(s.is_dirty());
+        assert!(!app.tabs.is_draft(&target));
+        let on_disk = Project::open(&target).unwrap();
+        let names: Vec<_> = on_disk.figures[0]
+            .datasets
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["OH", "theirs"], "no H2: it is only in the window");
+    }
+
+    /// Make `link` a link to the folder `target` (a symbolic link, a junction on Windows).
+    fn link_folder(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn draft_a_discard_deletes_nothing_that_only_reads_like_a_draft_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let drafts = config.join("drafts");
+        let image = dir.path().join("a.png");
+        image_file(&image, 8, 6);
+        let (_, real) = ProjectFile::create_available(&image, &config).unwrap();
+        let real_folder = config.join("a.digiplot");
+        drop(real);
+
+        // `..` in the path: under the drafts directory as written, outside it as resolved.
+        std::fs::create_dir_all(drafts.join("x")).unwrap();
+        let dotted = drafts.join("x").join("..").join("..").join("a.digiplot");
+        // A link in the drafts directory to a Project outside it.
+        let link = drafts.join("link.digiplot");
+        link_folder(&link, &real_folder);
+
+        for folder in [dotted, link] {
+            let mut app = App::new(Settings::default(), Some(config.clone()));
+            let (file, project) = ProjectFile::open(&folder).unwrap();
+            app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
+            app.set_drafts_dir();
+            let id = app.tab().id;
+            assert_eq!(app.remove_draft(id), None, "{}", folder.display());
+            assert!(app.status_error);
+            assert!(
+                real_folder.join("project.json").is_file(),
+                "{} was deleted",
+                folder.display()
+            );
+        }
     }
 }

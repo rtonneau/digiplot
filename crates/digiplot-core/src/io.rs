@@ -1132,6 +1132,17 @@ impl ProjectFile {
         &self.folder
     }
 
+    /// Own the Figure folders under `figures/` that the Project does not list and that hold a
+    /// Figure (a `figure.json` or an image copy), so the next [`ProjectFile::save_checked`]
+    /// deletes them. For a Draft only (ADR 0009): an autosave keeps the folder of a removed Figure,
+    /// and after a restart this window is the only writer, so that folder is its to delete. Not
+    /// for a Project another program may be writing to: there such a folder may be a Figure that
+    /// writer just added and has not listed yet, and [`ProjectFile::open`] never owns it.
+    pub fn own_unlisted_figure_folders(&mut self) {
+        let found = unlisted_figure_folders(&self.folder, &self.owned);
+        self.owned.extend(found);
+    }
+
     /// The stamp recorded at the last open or save.
     pub fn stamp(&self) -> ProjectStamp {
         self.stamp
@@ -1298,12 +1309,33 @@ impl ProjectFile {
         project: &Project,
         checkpoint: &mut dyn FnMut() -> io::Result<()>,
     ) -> Result<(), IoError> {
+        self.write(project, true, checkpoint)
+    }
+
+    /// Write the Project files and take the new stamp. `delete_orphans` is whether the folders of
+    /// Figures the Project no longer lists are deleted (a Save) or stay, owned, for a later save
+    /// to delete (an autosave, which must not make the removal of a Figure impossible to undo).
+    fn write(
+        &mut self,
+        project: &Project,
+        delete_orphans: bool,
+        checkpoint: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Result<(), IoError> {
         let before = ProjectStamp::read(&self.folder)?;
         let format_1_figure = self.format_1_figure.as_deref();
-        match project.save_stamped(&self.folder, format_1_figure, &self.owned, checkpoint) {
-            Ok((stamp, owned)) => {
+        let owned: &[String] = if delete_orphans { &self.owned } else { &[] };
+        match project.save_stamped(&self.folder, format_1_figure, owned, checkpoint) {
+            Ok((stamp, now_owned)) => {
                 self.stamp = stamp;
-                self.owned = owned;
+                if delete_orphans {
+                    self.owned = now_owned;
+                } else {
+                    for slug in now_owned {
+                        if !self.owned.contains(&slug) {
+                            self.owned.push(slug);
+                        }
+                    }
+                }
                 self.format_1_figure = None;
                 Ok(())
             }
@@ -1317,6 +1349,171 @@ impl ProjectFile {
             }
         }
     }
+
+    /// The write of a Draft after a change (ADR 0009): through the same two-writer guard as
+    /// [`ProjectFile::save_checked`], but the folders of Figures the Project no longer lists are
+    /// kept (still owned), so undoing the removal of a Figure still brings it back whole. The
+    /// next [`ProjectFile::save_checked`] deletes them.
+    pub fn autosave(&mut self, project: &Project) -> Result<(), IoError> {
+        if self.changed_on_disk()? {
+            return Err(IoError::ChangedOnDisk(self.folder.clone()));
+        }
+        self.write(project, false, &mut || Ok(()))
+    }
+
+    /// Move the Project folder to `target` (see [`move_project_folder`]) and follow it: the
+    /// folder is `target` from now on. The stamp stays valid (it is of the files' contents, not
+    /// of where they are), so the two-writer guard is as it was. On an error nothing moved and
+    /// this stays as it was.
+    pub fn move_to(&mut self, target: &Path) -> Result<Moved, IoError> {
+        let moved = move_project_folder(&self.folder, target)?;
+        self.folder = target.to_path_buf();
+        Ok(moved)
+    }
+}
+
+/// The slugs of the real folders under `figures/` of `folder` that are not in `owned` and hold a
+/// `figure.json` or an image copy, sorted.
+fn unlisted_figure_folders(folder: &Path, owned: &[String]) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(folder.join(FIGURES_DIR)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let slug = entry.file_name().to_str()?.to_string();
+            let path = entry.path();
+            // A link to a folder is not one of ours (`remove_orphan_figure_folders` skips it too).
+            let real = fs::symlink_metadata(&path).ok()?.is_dir();
+            let was_a_figure = path.join(FIGURE_FILE).is_file()
+                || path.join("image.png").is_file()
+                || path.join("image.jpg").is_file();
+            (is_slug(&slug) && !owned.contains(&slug) && real && was_a_figure).then_some(slug)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// How [`move_project_folder`] got the folder to its new place.
+#[derive(Debug)]
+pub enum Moved {
+    /// One rename (the same volume).
+    Renamed,
+    /// Copied, then the old folder deleted (another volume). `left_behind` is why the old folder
+    /// could not be deleted completely, if it could not: the Project is complete at its new place
+    /// either way.
+    Copied { left_behind: Option<io::Error> },
+}
+
+/// Move the Project folder `from` to `to` (the new folder itself, not the one to move it into),
+/// creating the folders above it: a rename when it works, else, as across drives, a copy and
+/// then the deletion of `from`. Refused with [`IoError::FolderExists`] when `to` exists (nothing
+/// is ever merged or overwritten). When it fails, `from` is whole and nothing is left at `to`.
+pub fn move_project_folder(from: &Path, to: &Path) -> Result<Moved, IoError> {
+    move_folder_with(from, to, &|from, to| fs::rename(from, to), &copy_folder)
+}
+
+/// [`move_project_folder`] with the ways to rename and to copy given (a test makes the rename fail,
+/// as across drives, and the copy lose something).
+fn move_folder_with(
+    from: &Path,
+    to: &Path,
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    copy: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<Moved, IoError> {
+    if to.exists() {
+        return Err(IoError::FolderExists(to.to_path_buf()));
+    }
+    if to.starts_with(from) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a folder cannot be moved into itself",
+        )
+        .into());
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if rename(from, to).is_ok() {
+        return Ok(Moved::Renamed);
+    }
+    // Not one rename: copy into a folder made here (so one that appeared meanwhile is never
+    // taken over, nor deleted by the cleanup below), then delete the old one.
+    match fs::create_dir(to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(IoError::FolderExists(to.to_path_buf()));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    // The old folder is deleted only once the copy is on disk and has what the old one has.
+    if let Err(e) = copy(from, to).and_then(|()| verify_copy(from, to)) {
+        let _ = fs::remove_dir_all(to);
+        return Err(e.into());
+    }
+    Ok(Moved::Copied {
+        left_behind: fs::remove_dir_all(from).err(),
+    })
+}
+
+/// Every file and folder under `root` (path relative to it) with the length of a file (`None`:
+/// a folder), in path order.
+fn listing(root: &Path) -> io::Result<Vec<(PathBuf, Option<u64>)>> {
+    fn walk(root: &Path, at: &Path, out: &mut Vec<(PathBuf, Option<u64>)>) -> io::Result<()> {
+        for entry in fs::read_dir(at)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            if entry.file_type()?.is_dir() {
+                out.push((relative, None));
+                walk(root, &path, out)?;
+            } else {
+                out.push((relative, Some(entry.metadata()?.len())));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+/// Check that the copy `to` of the folder `from` is complete: the two hold the same files and
+/// folders with the same file lengths. (Each file was flushed as it was copied.)
+fn verify_copy(from: &Path, to: &Path) -> io::Result<()> {
+    if listing(from)? == listing(to)? {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the copy does not hold the same files as the folder it was made from",
+        ))
+    }
+}
+
+/// Copy what is in the folder `from` into the existing folder `to`, subfolders included.
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir(&target)?;
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            copy_file(&entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy the file `from` to the new file `to`: the bytes only (not the attributes, so a read-only
+/// source does not make a read-only copy), flushed to the disk before it returns.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let mut copy = fs::File::create_new(to)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.sync_all()
 }
 
 #[cfg(test)]
@@ -3074,5 +3271,327 @@ mod tests {
             crate::export_wpd(v2).unwrap().as_bytes(),
             v1_bytes.as_slice()
         );
+    }
+
+    /// A Project in `dir` with a second Figure and a Dataset, saved, and a copy of every file
+    /// path (relative) with its bytes, to compare after a move.
+    fn moved_project(dir: &Path) -> (ProjectFile, Project, BTreeMap<PathBuf, Vec<u8>>) {
+        let (mut file, project, folder) = project_file(dir);
+        let mut h = History::new(project);
+        add_image(&mut file, &mut h, dir, "second.png");
+        h.edit_figure(0, |p| p.add_dataset("OH").map(|_| ()))
+            .unwrap();
+        file.save_checked(h.project()).unwrap();
+        (file, h.project().clone(), files_in(&folder))
+    }
+
+    /// Every file under `folder` (path relative to it) with its bytes.
+    fn files_in(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, at: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    out.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(folder, folder, &mut out);
+        out
+    }
+
+    #[test]
+    fn draft_a_move_on_the_same_volume_is_one_rename_and_the_file_follows_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, project, before) = moved_project(tmp.path());
+        let from = file.folder().to_path_buf();
+        let to = tmp.path().join("deep").join("nested").join("kept.digiplot");
+        let moved = file.move_to(&to).unwrap();
+        assert!(matches!(moved, Moved::Renamed), "{moved:?}");
+        assert!(!from.exists());
+        assert_eq!(file.folder(), to);
+        assert_eq!(files_in(&to), before);
+        // The guard follows the folder: nothing changed on disk, and a checked save goes through
+        // there, with the Figure folders found where they are now.
+        assert!(!file.changed_on_disk().unwrap());
+        file.save_checked(&project).unwrap();
+        assert_eq!(Project::open(&to).unwrap(), project);
+        assert!(file.has_images(&project));
+    }
+
+    #[test]
+    fn draft_a_move_that_cannot_rename_copies_then_deletes_the_old_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, _, before) = moved_project(tmp.path());
+        let from = file.folder().to_path_buf();
+        let to = tmp.path().join("other").join("copy.digiplot");
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::other("another volume"));
+        let moved = move_folder_with(&from, &to, &no_rename, &copy_folder).unwrap();
+        assert!(
+            matches!(moved, Moved::Copied { left_behind: None }),
+            "{moved:?}"
+        );
+        assert!(!from.exists(), "the old folder is deleted");
+        assert_eq!(files_in(&to), before);
+        ProjectFile::open(&to).unwrap();
+    }
+
+    #[test]
+    fn draft_a_move_into_a_name_that_is_taken_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, _, before) = moved_project(tmp.path());
+        let from = file.folder().to_path_buf();
+        // A folder with something in it, and an empty one: neither is merged into or replaced.
+        let taken = tmp.path().join("taken.digiplot");
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("mine.txt"), "keep").unwrap();
+        let empty = tmp.path().join("empty.digiplot");
+        fs::create_dir(&empty).unwrap();
+        for to in [&taken, &empty] {
+            assert!(matches!(file.move_to(to), Err(IoError::FolderExists(_))));
+            let no_rename = |_: &Path, _: &Path| Err(io::Error::other("another volume"));
+            assert!(matches!(
+                move_folder_with(&from, to, &no_rename, &copy_folder),
+                Err(IoError::FolderExists(_))
+            ));
+            assert_eq!(file.folder(), from, "the Project stays where it was");
+            assert_eq!(files_in(&from), before);
+        }
+        assert_eq!(fs::read(taken.join("mine.txt")).unwrap(), b"keep");
+        assert!(fs::read_dir(&empty).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn draft_a_failed_move_leaves_the_folder_whole_and_nothing_at_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, _, before) = moved_project(tmp.path());
+        let from = file.folder().to_path_buf();
+        // The place above the new folder is a file: no folder can be made there.
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, "a file").unwrap();
+        let to = blocker.join("kept.digiplot");
+        assert!(matches!(file.move_to(&to), Err(IoError::Io(_))));
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::other("another volume"));
+        assert!(move_folder_with(&from, &to, &no_rename, &copy_folder).is_err());
+        assert_eq!(file.folder(), from);
+        assert_eq!(files_in(&from), before);
+        ProjectFile::open(&from).unwrap();
+
+        // A folder cannot be moved into itself.
+        assert!(matches!(
+            file.move_to(&from.join("inside.digiplot")),
+            Err(IoError::Io(_))
+        ));
+        assert_eq!(files_in(&from), before);
+    }
+
+    /// A copy that fails half way removes what it copied and keeps the old folder whole. (A file
+    /// held open without sharing cannot be read by the copy: Windows only.)
+    #[cfg(windows)]
+    #[test]
+    fn draft_a_copy_that_fails_half_way_leaves_the_old_folder_whole_and_no_target() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, _, before) = moved_project(tmp.path());
+        let from = file.folder().to_path_buf();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(from.join("project.json"))
+            .unwrap();
+        let to = tmp.path().join("copy").join("kept.digiplot");
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::other("another volume"));
+        assert!(move_folder_with(&from, &to, &no_rename, &copy_folder).is_err());
+        assert!(!to.exists(), "what was copied is removed again");
+        drop(held);
+        assert_eq!(files_in(&from), before);
+        ProjectFile::open(&from).unwrap();
+    }
+
+    #[test]
+    fn draft_autosave_goes_through_the_guard_and_keeps_a_removed_figures_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, project, folder) = project_file(tmp.path());
+        let mut h = History::new(project);
+        add_image(&mut file, &mut h, tmp.path(), "second.png");
+        file.autosave(h.project()).unwrap();
+        assert_eq!(Project::open(&folder).unwrap(), *h.project());
+        let second = folder.join("figures").join(&h.project().figures[1].slug);
+
+        // Removing the Figure and autosaving: the project no longer lists it, its folder stays,
+        // so undoing the removal gives a Project that opens.
+        crate::ops::remove_figure(&mut h, 1).unwrap();
+        file.autosave(h.project()).unwrap();
+        assert_eq!(Project::open(&folder).unwrap().figures.len(), 1);
+        assert!(second.is_dir(), "the folder of the removed Figure stays");
+        assert!(h.undo());
+        assert!(file.has_images(h.project()));
+        file.autosave(h.project()).unwrap();
+        assert_eq!(Project::open(&folder).unwrap().figures.len(), 2);
+
+        // A real save deletes a folder the Project no longer lists, which the autosave kept.
+        crate::ops::remove_figure(&mut h, 1).unwrap();
+        file.autosave(h.project()).unwrap();
+        assert!(second.is_dir());
+        file.save_checked(h.project()).unwrap();
+        assert!(!second.exists(), "a Save deletes it");
+
+        // Another writer's change refuses the autosave, as it does a save.
+        let (mut other, mut theirs) = ProjectFile::open(&folder).unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
+        other.save_checked(&theirs).unwrap();
+        let mut mine = h.project().clone();
+        mine.figures[0].add_dataset("mine").unwrap();
+        assert!(matches!(
+            file.autosave(&mine),
+            Err(IoError::ChangedOnDisk(_))
+        ));
+        assert_eq!(Project::open(&folder).unwrap(), theirs);
+    }
+
+    #[test]
+    fn draft_a_copy_that_lost_something_is_refused_and_the_old_folder_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, _, before) = moved_project(tmp.path());
+        let from = file.folder().to_path_buf();
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::other("another volume"));
+        // A copy that reports success but drops a file, then one that cuts a file short.
+        let drops_a_file = |from: &Path, to: &Path| {
+            copy_folder(from, to)?;
+            fs::remove_file(to.join("project.json"))
+        };
+        let cuts_a_file = |from: &Path, to: &Path| {
+            copy_folder(from, to)?;
+            let image = to.join("figures/fig/image.png");
+            let bytes = fs::read(&image)?;
+            fs::write(&image, &bytes[..bytes.len() - 1])
+        };
+        let adds_a_file = |from: &Path, to: &Path| {
+            copy_folder(from, to)?;
+            fs::write(to.join("extra.txt"), "x")
+        };
+        for (n, copy) in [
+            &drops_a_file as &dyn Fn(&Path, &Path) -> io::Result<()>,
+            &cuts_a_file,
+            &adds_a_file,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let to = tmp.path().join(format!("moved-{n}")).join("kept.digiplot");
+            let result = move_folder_with(&from, &to, &no_rename, copy);
+            assert!(matches!(result, Err(IoError::Io(_))), "{n}: {result:?}");
+            assert!(!to.exists(), "{n}: nothing is left at the target");
+            assert_eq!(files_in(&from), before, "{n}: the old folder is whole");
+        }
+        // A faithful copy passes the check.
+        let to = tmp.path().join("ok").join("kept.digiplot");
+        assert!(matches!(
+            move_folder_with(&from, &to, &no_rename, &copy_folder),
+            Ok(Moved::Copied { left_behind: None })
+        ));
+        assert_eq!(files_in(&to), before);
+    }
+
+    #[test]
+    fn draft_a_removed_figures_folder_kept_by_an_autosave_is_still_deleted_after_a_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, project, folder) = project_file(tmp.path());
+        let mut h = History::new(project);
+        add_image(&mut file, &mut h, tmp.path(), "second.png");
+        file.autosave(h.project()).unwrap();
+        let second = folder.join("figures").join(&h.project().figures[1].slug);
+        crate::ops::remove_figure(&mut h, 1).unwrap();
+        file.autosave(h.project()).unwrap();
+        assert!(second.is_dir(), "the autosave kept it");
+
+        // The Draft is opened again (a restart): the folder is still the Draft's to delete.
+        // A folder with nothing of a Figure in it is not taken for one, and never touched.
+        let stray = folder.join("figures").join("stray");
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join("notes.txt"), "mine").unwrap();
+        let (mut reopened, project) = ProjectFile::open(&folder).unwrap();
+        assert_eq!(project.figures.len(), 1);
+        // Only a Draft opts in (the caller knows it is one); a plain open does not own it.
+        reopened.own_unlisted_figure_folders();
+        reopened.save_checked(&project).unwrap();
+        assert!(!second.exists(), "a Save deletes it");
+        assert!(stray.join("notes.txt").is_file());
+        // The first Figure's folder is untouched.
+        assert!(reopened.has_images(&project));
+    }
+
+    #[test]
+    fn draft_another_writers_unlisted_figure_folder_survives_a_plain_open_and_every_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, project, folder) = project_file(tmp.path());
+        // Another writer has made a Figure folder with its image and has not listed it yet.
+        let theirs = folder.join("figures").join("theirs");
+        fs::create_dir_all(&theirs).unwrap();
+        write_png(&theirs.join("image.png"), 5, 5);
+        for overwriting in [false, true] {
+            let (mut file, _) = ProjectFile::open(&folder).unwrap();
+            if overwriting {
+                file.save_overwriting(&project).unwrap();
+            } else {
+                file.save_checked(&project).unwrap();
+            }
+            assert!(
+                theirs.join("image.png").is_file(),
+                "overwriting: {overwriting}"
+            );
+        }
+        // Even one that opted in is not asked to delete what it does not own: a folder made
+        // after it opened, and one that holds nothing of a Figure.
+        let (mut file, _) = ProjectFile::open(&folder).unwrap();
+        file.own_unlisted_figure_folders();
+        let later = folder.join("figures").join("later");
+        fs::create_dir_all(&later).unwrap();
+        write_png(&later.join("image.png"), 5, 5);
+        let empty = folder.join("figures").join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        file.save_checked(&project).unwrap();
+        assert!(later.join("image.png").is_file());
+        assert!(empty.is_dir());
+        assert!(!theirs.exists(), "owned by the opt-in, so deleted");
+    }
+
+    #[test]
+    fn draft_a_copy_of_a_folder_with_a_read_only_file_is_made_and_verified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, _, before) = moved_project(tmp.path());
+        let from = file.folder().to_path_buf();
+        let image = from.join("figures/fig/image.png");
+        let mut permissions = fs::metadata(&image).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&image, permissions).unwrap();
+
+        let no_rename = |_: &Path, _: &Path| Err(io::Error::other("another volume"));
+        let to = tmp.path().join("copy").join("kept.digiplot");
+        let result = move_folder_with(&from, &to, &no_rename, &copy_folder);
+
+        // The attribute is not copied.
+        let copied = to.join("figures/fig/image.png");
+        let copy_is_read_only = fs::metadata(&copied).map(|m| m.permissions().readonly());
+        // Restore the permissions first, so the temp folder can be cleaned up whatever happens.
+        let restore = |path: &Path| {
+            if let Ok(meta) = fs::metadata(path) {
+                let mut permissions = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(path, permissions);
+            }
+        };
+        restore(&image);
+        restore(&copied);
+        assert!(matches!(result, Ok(Moved::Copied { .. })), "{result:?}");
+        assert!(!from.exists());
+        assert_eq!(files_in(&to), before);
+        assert!(!copy_is_read_only.unwrap(), "the new file is not read-only");
     }
 }
