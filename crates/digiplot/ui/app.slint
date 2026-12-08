@@ -701,6 +701,7 @@ component Hint inherits Text {
 export component AppWindow inherits Window {
     in property <string> window-title: "digiplot";
     title: root.window-title;
+    icon: @image-url("../../../assets/brand/icon.png");
     preferred-width: 1480px;
     preferred-height: 940px;
     min-width: 1000px;
@@ -2220,10 +2221,19 @@ export component AppWindow inherits Window {
             border-color: Palette.border;
             border-radius: 6px;
             VerticalBox {
-                Text {
-                    text: "digiplot " + root.version;
-                    font-size: 18px;
-                    font-weight: 600;
+                HorizontalBox {
+                    alignment: start;
+                    Image {
+                        source: @image-url("../../../assets/brand/icon.png");
+                        width: 40px;
+                        height: 40px;
+                    }
+                    Text {
+                        text: "digiplot " + root.version;
+                        font-size: 18px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
                 }
                 Text {
                     text: "A figure digitiser: calibrate a plot's axes, pick curve points, export them. Licensed MIT OR Apache-2.0.";
