@@ -73,6 +73,11 @@ pub struct Settings {
     pub trace_n: usize,
     /// Recent Project folders, newest first.
     pub recent: Vec<PathBuf>,
+    /// The Project folder of every open tab, in tab order, reopened fresh from disk at the next
+    /// start (a tab with no Project, the Start page, is not kept).
+    pub open_tabs: Vec<PathBuf>,
+    /// The folder of the tab that was active (none: the Start page was).
+    pub active_tab: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -88,6 +93,8 @@ impl Default for Settings {
             trace_kind: TraceKind::Line,
             trace_n: DEFAULT_POINTS,
             recent: Vec::new(),
+            open_tabs: Vec::new(),
+            active_tab: None,
         }
     }
 }
@@ -131,6 +138,14 @@ impl Settings {
         self.recent.retain(|p| normalised(p) != key);
         self.recent.insert(0, folder.to_path_buf());
         self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Keep the open tabs for the next start; true if that changed what is kept.
+    pub fn set_open_tabs(&mut self, folders: Vec<PathBuf>, active: Option<PathBuf>) -> bool {
+        let changed = self.open_tabs != folders || self.active_tab != active;
+        self.open_tabs = folders;
+        self.active_tab = active;
+        changed
     }
 
     /// Drop `folder` from the Recent Projects.
@@ -205,6 +220,7 @@ mod tests {
         );
         assert_eq!((s.trace_kind, s.trace_n), (TraceKind::Line, DEFAULT_POINTS));
         assert!(s.recent.is_empty());
+        assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
     }
 
     #[test]
@@ -304,6 +320,8 @@ mod tests {
             trace_n: 30,
             show_metadata: true,
             recent: vec![p("x"), p("y")],
+            open_tabs: vec![p("x"), p("z")],
+            active_tab: Some(p("z")),
         };
         let nested = dir.path().join("new").join("digiplot");
         s.save(&nested).unwrap();
@@ -349,5 +367,28 @@ mod tests {
         assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
         // A file from before the Metadata toggle loads with the panel hidden.
         assert!(!s.show_metadata);
+        // A file from before the tabs loads with none to reopen.
+        assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
+    }
+
+    #[test]
+    fn the_open_tabs_are_kept_in_order_with_the_active_one_and_survive_a_save() {
+        let mut s = Settings::default();
+        assert!(!s.set_open_tabs(vec![], None), "nothing changed");
+        assert!(s.set_open_tabs(vec![p("a"), p("b")], Some(p("b"))));
+        assert!(!s.set_open_tabs(vec![p("a"), p("b")], Some(p("b"))));
+        assert!(
+            s.set_open_tabs(vec![p("a"), p("b")], Some(p("a"))),
+            "another active tab is a change"
+        );
+        assert!(s.set_open_tabs(vec![p("a")], Some(p("a"))));
+
+        let dir = tempfile::tempdir().unwrap();
+        s.save(dir.path()).unwrap();
+        let back = Settings::load(dir.path());
+        assert_eq!(back.open_tabs, [p("a")]);
+        assert_eq!(back.active_tab, Some(p("a")));
+        // The tabs are not in the Recent Projects, and the other way round.
+        assert!(back.recent.is_empty());
     }
 }

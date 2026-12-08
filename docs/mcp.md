@@ -23,7 +23,10 @@ digiplot-mcp --project <folder>.digiplot
 
 - Each Operation is one undoable step in the window; the user can take it back with Ctrl+Z.
 - The Project becomes unsaved until the `save` tool or the user saves.
-- `open_project` and `new_project` are refused while the window has unsaved changes.
+- The window holds its Projects in tabs. Requests act on the active tab (the one the user is
+  on); `open_project` and `new_project` open a tab like the user's Open does (they fill an
+  empty tab, else add one, and a Project that is open already is just shown), so they never
+  replace unsaved changes.
 - The user may edit at the same time, so read `project_state` again before relying on indices.
 
 ```text

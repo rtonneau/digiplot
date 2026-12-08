@@ -3,22 +3,26 @@
 
 //! digiplot: the standalone figure digitiser, a Slint UI over `digiplot-core`.
 //!
-//! The UI keeps only view state (mode, [`View`], the drag in progress, the active Dataset and
-//! selected Point, the Calibration run in progress); every Project change goes through core's
-//! [`History`], so it can be undone, and a Project is saved back into its own folder. The
-//! interaction rules live in `state.rs` (pure, unit-tested); this file wires them to the window.
+//! The window holds a list of tabs (`tabs.rs`), each one open Project or the Start page. The UI
+//! keeps only view state per tab (mode, [`View`], the drag in progress, the active Dataset and
+//! selected Point, the Calibration run in progress); every Project change goes through that tab's
+//! core [`History`], so it can be undone, and a Project is saved back into its own folder. The
+//! interaction rules live in `state.rs` and `tabs.rs` (pure, unit-tested); this file wires them
+//! to the window.
 //!
-//! `digiplot [<name>.digiplot]` opens the given Project folder at start. With
+//! `digiplot [<name>.digiplot]` opens the given Project folder at start, after the tabs of the last
+//! run (kept in the Settings, read fresh from disk). With
 //! `--control [<port>]` (default 7994) the window also listens on 127.0.0.1 for
 //! `digiplot-mcp --connect <port>` (Live mode, ADR 0005): each request runs on the UI thread
-//! through the History, as a user's edit would (`control.rs`).
+//! through the active tab's History, as a user's edit would (`control.rs`).
 
 mod control;
 mod settings;
 mod state;
+mod tabs;
 mod view;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -27,8 +31,8 @@ use std::time::Duration;
 
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, History,
-    IoError, Operation, Project, ProjectError, ProjectFile, apply, apply_with_image, detect_axes,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, IoError,
+    Operation, Project, ProjectError, ProjectFile, apply, apply_with_image, detect_axes,
     digitise_command, export_file_name, format_value, overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -42,67 +46,17 @@ use settings::{MarkerSize, Settings};
 use state::{
     Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name,
 };
+use tabs::{Opened, Session, Tab, Tabs, Unsaved};
 use view::{
-    DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, View, loupe_visible, wheel_factor,
-    zone_overlay,
+    DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, TAB_BUTTON_WIDTH, loupe_visible,
+    tab_strip, wheel_factor, zone_overlay,
 };
 
 slint::include_modules!();
 
-/// An open Project: its folder (with the stamp of `project.json` as last read or written, for
-/// the two-writer guard), its History, the state last saved, and the view of its image.
-struct Session {
-    file: ProjectFile,
-    history: History,
-    saved: Project,
-    view: View,
-    /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
-    /// through transient sizes while the window opens, so one fit at load time is not enough.
-    auto_fit: bool,
-    /// The full source image, kept to compute the Image colours.
-    image: digiplot_core::RgbaImage,
-    /// Image colours of the Crop region in `colours_for` (see [`App::refresh_colours`]).
-    image_colours: Vec<[u8; 3]>,
-    /// The Crop region `image_colours` was computed for; `None` until first computed.
-    colours_for: Option<Option<CropRegion>>,
-    /// Axis detection of the image within the Crop region it was run for: computed at the first
-    /// Calibration click, and again only when the Crop region changed (see [`App::axes`]).
-    axes: Option<(Option<CropRegion>, DetectedAxes)>,
-}
-
-impl Session {
-    /// A Project as opened or created, with its image decoded.
-    fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
-        let image = project.load_image(file.folder())?.to_rgba8();
-        let (w, h) = image.dimensions();
-        Ok(Self {
-            file,
-            history: History::new(project.clone()),
-            saved: project,
-            view: View::new(f64::from(w), f64::from(h)),
-            auto_fit: true,
-            image,
-            image_colours: Vec::new(),
-            colours_for: None,
-            axes: None,
-        })
-    }
-
-    fn folder(&self) -> &Path {
-        self.file.folder()
-    }
-
-    fn project(&self) -> &Project {
-        self.history.project()
-    }
-
-    fn is_dirty(&self) -> bool {
-        self.history.project() != &self.saved
-    }
-}
-
 /// The list models shown by the window, updated in place only when their rows change.
 struct Models {
+    tabs: Rc<VecModel<TabItem>>,
     markers: Rc<VecModel<PointMarker>>,
     crosses: Rc<VecModel<CalCross>>,
     slots: Rc<VecModel<SlotItem>>,
@@ -114,6 +68,7 @@ struct Models {
 impl Models {
     fn new() -> Self {
         Self {
+            tabs: Rc::new(VecModel::default()),
             markers: Rc::new(VecModel::default()),
             crosses: Rc::new(VecModel::default()),
             slots: Rc::new(VecModel::default()),
@@ -124,6 +79,7 @@ impl Models {
     }
 
     fn attach(&self, ui: &AppWindow) {
+        ui.set_tabs(ModelRc::from(self.tabs.clone()));
         ui.set_markers(ModelRc::from(self.markers.clone()));
         ui.set_crosses(ModelRc::from(self.crosses.clone()));
         ui.set_cal_slots(ModelRc::from(self.slots.clone()));
@@ -151,9 +107,19 @@ struct ZoneView {
 }
 
 struct App {
-    session: Option<Session>,
-    mode: state::Mode,
-    drag: Drag,
+    /// The open tabs, each with its own Project and interaction state.
+    tabs: Tabs,
+    /// The first tab shown in the tab strip, once there are more than fit (see
+    /// [`view::tab_strip`]).
+    strip_first: usize,
+    /// The tabs saved in the Settings were read at start (or there were none): from then on the
+    /// Settings follow the tabs. Until then they are left as they are.
+    tabs_restored: bool,
+    /// The id of the tab whose metadata the window's fields show. A field commits when it loses
+    /// the focus, possibly after another tab was shown: the commit carries the owner it was typed
+    /// under and is dropped if that tab is no longer the active one, so text typed on one tab
+    /// can never be written into another.
+    fields_owner: Rc<Cell<u64>>,
     /// The Trace zone brush of Zone mode (not part of the Project).
     brush: Brush,
     /// The zone overlay last pushed to the window (`None`: none shown).
@@ -174,8 +140,6 @@ struct App {
     config_dir: Option<PathBuf>,
     status: String,
     status_error: bool,
-    selection: Selection,
-    calibrate: Calibrate,
     /// Texts last pushed to the four Calibration value fields. A field is set only when its text
     /// changes (or `force_cal_values`), so a refresh never overwrites what the user is typing.
     shown_cal_values: Option<[String; 4]>,
@@ -198,9 +162,6 @@ struct App {
     shown_fields: Option<Vec<String>>,
     /// A field to set again even if its text did not change (after the user edited it).
     refresh_field: Option<MetaField>,
-    /// The eyedropper is armed: the next click on the canvas reads a colour from the image. The
-    /// mode is unchanged, so it is the one the click returns to.
-    eyedropper: bool,
     /// Hex text last pushed to the colour field; set again only when it changes (or after a
     /// refused entry), so a refresh never overwrites what the user is typing.
     shown_hex: Option<String>,
@@ -218,9 +179,10 @@ impl App {
             .filter(|f| LOUPE_FACTORS.contains(f))
             .unwrap_or(DEFAULT_LOUPE_FACTOR);
         Self {
-            session: None,
-            mode: state::Mode::Navigate,
-            drag: Drag::None,
+            tabs: Tabs::new(),
+            strip_first: 0,
+            tabs_restored: false,
+            fields_owner: Rc::new(Cell::new(0)),
             brush: Brush::default(),
             shown_zones: None,
             shown_brush_radius: None,
@@ -233,8 +195,6 @@ impl App {
             config_dir,
             status: String::new(),
             status_error: false,
-            selection: Selection::default(),
-            calibrate: Calibrate::default(),
             shown_cal_values: None,
             force_cal_values: false,
             focus_cal_value: false,
@@ -245,7 +205,6 @@ impl App {
             shown_default_trace: None,
             shown_fields: None,
             refresh_field: None,
-            eyedropper: false,
             shown_hex: None,
             shown_recent: None,
             refresh_hex: false,
@@ -347,6 +306,7 @@ impl App {
     /// The Trace control's tolerance for the active Dataset (one undo step).
     fn set_trace_tolerance(&mut self, tolerance: f64) {
         let metric = self
+            .tab()
             .selection
             .active
             .and_then(|d| self.project()?.datasets.get(d))
@@ -358,11 +318,11 @@ impl App {
     }
 
     fn set_trace_settings(&mut self, metric: Option<ColourMetric>, tolerance: Option<f64>) {
-        let Some(d) = self.selection.active else {
+        let Some(d) = self.tab().selection.active else {
             self.error("No active Dataset: add or select one first.");
             return;
         };
-        let Some(s) = self.session.as_mut() else {
+        let Some(s) = self.session_mut() else {
             return;
         };
         let op = Operation::SetTraceSettings {
@@ -400,14 +360,32 @@ impl App {
         self.status_error = true;
     }
 
+    /// The active tab.
+    fn tab(&self) -> &Tab {
+        self.tabs.active()
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        self.tabs.active_mut()
+    }
+
+    /// The Project of the active tab (none on the Start page).
+    fn session(&self) -> Option<&Session> {
+        self.tabs.session()
+    }
+
+    fn session_mut(&mut self) -> Option<&mut Session> {
+        self.tabs.session_mut()
+    }
+
     fn project(&self) -> Option<&Project> {
-        self.session.as_ref().map(Session::project)
+        self.session().map(Session::project)
     }
 
     /// The detected axes of the image within the Project's Crop region, cached until either
     /// the image (a new Session) or the Crop region changes.
     fn axes(&mut self) -> Option<&DetectedAxes> {
-        let s = self.session.as_mut()?;
+        let s = self.session_mut()?;
         let crop = s.history.project().crop;
         if s.axes
             .as_ref()
@@ -421,7 +399,7 @@ impl App {
     /// Recompute the cached Image colours if the Crop region changed since they were computed
     /// (or they never were). Every Crop change and every load goes through [`App::frame`].
     fn refresh_colours(&mut self) {
-        if let Some(s) = &mut self.session {
+        if let Some(s) = self.session_mut() {
             let crop = s.project().crop;
             if s.colours_for != Some(crop) {
                 s.image_colours = digiplot_core::image_colours(&s.image, crop);
@@ -432,8 +410,7 @@ impl App {
 
     /// The cached Image colours (empty without a Project).
     fn image_colours(&self) -> Vec<[u8; 3]> {
-        self.session
-            .as_ref()
+        self.session()
             .map(|s| s.image_colours.clone())
             .unwrap_or_default()
     }
@@ -442,8 +419,8 @@ impl App {
     /// with the current Crop region outlined, so a new one can be dragged anywhere.
     fn frame(&mut self, ui: &AppWindow) {
         self.refresh_colours();
-        let mode = self.mode;
-        if let Some(s) = &mut self.session {
+        let mode = self.tab().mode;
+        if let Some(s) = self.session_mut() {
             let crop = match mode {
                 state::Mode::Crop => None,
                 _ => s.project().crop.map(Rect::from),
@@ -454,17 +431,18 @@ impl App {
     }
 
     fn set_mode(&mut self, ui: &AppWindow, mode: state::Mode) {
-        self.eyedropper = false;
+        self.tab_mut().eyedropper = false;
         self.end_nudge_run();
-        if self.session.is_none() || mode == self.mode {
+        if self.session().is_none() || mode == self.tab().mode {
             return;
         }
         // Only entering or leaving Crop mode changes the region shown; keep the zoom otherwise.
-        let reframe = (mode == state::Mode::Crop) != (self.mode == state::Mode::Crop);
-        self.mode = mode;
-        self.drag = Drag::None;
+        let reframe = (mode == state::Mode::Crop) != (self.tab().mode == state::Mode::Crop);
         // Leaving Calibrate mode drops a run; entering it starts one if there is no Calibration.
-        self.calibrate = match self.session.as_ref().map(Session::project) {
+        let tab = self.tabs.active_mut();
+        tab.mode = mode;
+        tab.drag = Drag::None;
+        tab.calibrate = match tab.session.as_ref().map(Session::project) {
             Some(p) if mode == state::Mode::Calibrate => Calibrate::start(&p.calibration),
             _ => Calibrate::default(),
         };
@@ -477,10 +455,11 @@ impl App {
 
     /// Apply a Project edit through the History; a refusal from core goes to the status line.
     fn edit<R, E: Display>(&mut self, f: impl FnOnce(&mut Project) -> Result<R, E>) -> Option<R> {
-        let s = self.session.as_mut()?;
+        let tab = self.tabs.active_mut();
+        let s = tab.session.as_mut()?;
         match s.history.edit(f) {
             Ok(r) => {
-                self.selection.normalise(s.project());
+                tab.selection.normalise(s.project());
                 Some(r)
             }
             Err(e) => {
@@ -492,10 +471,11 @@ impl App {
 
     /// Undo (`back`) or redo one step.
     fn history_step(&mut self, ui: &AppWindow, back: bool) {
-        if self.drag != Drag::None {
+        if self.tab().drag != Drag::None {
             return;
         }
-        let Some(s) = &mut self.session else {
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_mut() else {
             return;
         };
         let crop = s.project().crop;
@@ -506,11 +486,12 @@ impl App {
         };
         let crop_changed = s.project().crop != crop;
         // Indexes may now name other Points: drop the selected one.
-        self.selection.point = None;
-        self.selection.normalise(s.project());
+        tab.selection.point = None;
+        tab.selection.normalise(s.project());
         // A run's pending crosses are dropped (the value fields follow the Calibration again).
-        if self.mode == state::Mode::Calibrate {
-            self.calibrate.after_history(&s.project().calibration);
+        tab.calibrate.typed = None;
+        if tab.mode == state::Mode::Calibrate {
+            tab.calibrate.after_history(&s.project().calibration);
         }
         self.force_cal_values = true;
         if crop_changed {
@@ -526,13 +507,13 @@ impl App {
 
     /// Calibrate mode with a Calibration run active (see [`Scene::placing`]).
     fn placing(&self) -> bool {
-        self.mode == state::Mode::Calibrate && self.calibrate.placing()
+        self.tab().mode == state::Mode::Calibrate && self.tab().calibrate.placing()
     }
 
     /// End the run of arrow-key nudges: the next one is a new undo step. Called whenever the
     /// selection may change.
     fn end_nudge_run(&mut self) {
-        if let Some(s) = &mut self.session {
+        if let Some(s) = self.session_mut() {
             s.history.end_run();
         }
     }
@@ -541,21 +522,22 @@ impl App {
     /// Calibration cross (in Calibrate mode, or in Navigate mode when one is selected), by 1
     /// screen pixel (10 with `shift`). A run of nudges of the same target is one undo step.
     fn nudge(&mut self, dx: i32, dy: i32, shift: bool) {
-        if self.drag != Drag::None || self.eyedropper {
+        let tab = self.tabs.active_mut();
+        if tab.drag != Drag::None || tab.eyedropper {
             return;
         }
-        let Some(s) = &self.session else {
+        let Some(s) = tab.session.as_mut() else {
             return;
         };
         let Some(delta) = state::nudge_delta(dx, dy, shift, s.view.zoom()) else {
             return;
         };
-        let slot_selected = self.mode == state::Mode::Navigate && self.calibrate.slot.is_some();
-        if self.mode == state::Mode::Calibrate || slot_selected {
-            if self.calibrate.run {
+        let slot_selected = tab.mode == state::Mode::Navigate && tab.calibrate.slot.is_some();
+        if tab.mode == state::Mode::Calibrate || slot_selected {
+            if tab.calibrate.run {
                 return;
             }
-            let Some(slot) = self.calibrate.slot else {
+            let Some(slot) = tab.calibrate.slot else {
                 return;
             };
             let Some(old) = s.project().calibration.point(slot) else {
@@ -567,9 +549,6 @@ impl App {
                 value: old.value,
             };
             let key = format!("nudge:cal:{}", slot_name(slot));
-            let Some(s) = &mut self.session else {
-                return;
-            };
             match s
                 .history
                 .edit_merged(&key, |p| p.calibration.set_point(slot, point))
@@ -584,7 +563,7 @@ impl App {
             }
             return;
         }
-        let Some((d, i)) = self.selection.point else {
+        let Some((d, i)) = tab.selection.point else {
             return;
         };
         let Some(old) = s.project().datasets.get(d).and_then(|ds| ds.points.get(i)) else {
@@ -592,9 +571,6 @@ impl App {
         };
         let to = (old.px + delta.0, old.py + delta.1);
         let key = format!("nudge:point:{d}:{i}");
-        let Some(s) = &mut self.session else {
-            return;
-        };
         match s
             .history
             .edit_merged(&key, |p| p.move_point(d, i, to.0, to.1))
@@ -608,36 +584,43 @@ impl App {
     }
 
     fn drag_start(&mut self, ui: &AppWindow, pan: bool, button: i32, at: (f64, f64)) {
-        if self.drag != Drag::None {
+        if self.tab().drag != Drag::None {
             return;
         }
         self.end_nudge_run();
-        if self.eyedropper && !pan && button == state::BUTTON_LEFT {
+        if self.tab().eyedropper && !pan && button == state::BUTTON_LEFT {
             self.sample_colour(at);
             return;
         }
-        let Some(s) = &self.session else {
+        let (placing, marker_scale, brush) = (
+            self.placing(),
+            self.settings.marker_size.scale(),
+            self.brush,
+        );
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_ref() else {
             return;
         };
         let scene = Scene {
-            mode: self.mode,
+            mode: tab.mode,
             view: &s.view,
             project: s.project(),
-            active: self.selection.active,
-            placing: self.placing(),
-            marker_scale: self.settings.marker_size.scale(),
-            brush: self.brush,
+            active: tab.selection.active,
+            placing,
+            marker_scale,
+            brush,
         };
         let (drag, action) = Drag::press(&scene, pan, button, at);
-        self.drag = drag;
+        tab.drag = drag;
         self.apply(ui, action);
     }
 
     fn pointer_moved(&mut self, at: (f64, f64)) {
-        let Some(s) = &mut self.session else {
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_mut() else {
             return;
         };
-        if self.drag.moved(&mut s.view, at) {
+        if tab.drag.moved(&mut s.view, at) {
             s.auto_fit = false;
         }
         self.pointer = Some(at);
@@ -649,20 +632,26 @@ impl App {
 
     fn drag_end(&mut self, ui: &AppWindow, button: i32, at: (f64, f64), alt: bool) {
         self.alt = alt;
-        let Some(s) = &self.session else {
+        let (placing, marker_scale, brush) = (
+            self.placing(),
+            self.settings.marker_size.scale(),
+            self.brush,
+        );
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_ref() else {
             return;
         };
         let scene = Scene {
-            mode: self.mode,
+            mode: tab.mode,
             view: &s.view,
             project: s.project(),
-            active: self.selection.active,
-            placing: self.placing(),
-            marker_scale: self.settings.marker_size.scale(),
-            brush: self.brush,
+            active: tab.selection.active,
+            placing,
+            marker_scale,
+            brush,
         };
-        let (drag, action) = std::mem::take(&mut self.drag).release(&scene, button, at);
-        self.drag = drag;
+        let (drag, action) = std::mem::take(&mut tab.drag).release(&scene, button, at);
+        tab.drag = drag;
         self.apply(ui, action);
     }
 
@@ -670,11 +659,11 @@ impl App {
         match action {
             Action::None => {}
             Action::SelectPoint { dataset, point } => {
-                self.selection.select_point(dataset, point);
+                self.tab_mut().selection.select_point(dataset, point);
                 // A Point and a Calibration cross are never selected together.
-                self.calibrate.slot = None;
+                self.tab_mut().calibrate.slot = None;
                 let text = self.point_text(dataset, point);
-                let how = if self.mode == state::Mode::Pick {
+                let how = if self.tab().mode == state::Mode::Pick {
                     "Drag it to move it; Delete removes it."
                 } else {
                     "Delete removes it; the arrow keys nudge it."
@@ -696,8 +685,8 @@ impl App {
             Action::SelectSlot(slot) => self.select_slot(ui, slot),
             Action::Deselect => {
                 self.end_nudge_run();
-                self.selection.point = None;
-                self.calibrate.slot = None;
+                self.tab_mut().selection.point = None;
+                self.tab_mut().calibrate.slot = None;
             }
             Action::MoveCross { slot, to } => self.move_cross(slot, to),
             Action::Crop { start, end } => self.finish_crop(ui, start, end),
@@ -710,7 +699,8 @@ impl App {
     /// A finished stroke: one Trace zone stamp on the Dataset through the shared Operation, so
     /// it is one undo step.
     fn paint_zone(&mut self, dataset: usize, stamp: ZoneStamp) {
-        let Some(s) = self.session.as_mut() else {
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_mut() else {
             return;
         };
         let what = match stamp.mode {
@@ -720,7 +710,7 @@ impl App {
         };
         match state::add_zone_stamp(&mut s.history, dataset, stamp) {
             Ok(outcome) => {
-                self.selection.normalise(s.project());
+                tab.selection.normalise(s.project());
                 self.info(format!(
                     "Painted {what} zone: {}. Ctrl+Z undoes it.",
                     outcome.message
@@ -743,11 +733,11 @@ impl App {
 
     /// Remove every Trace zone of the active Dataset (one undo step).
     fn clear_zones(&mut self) {
-        let Some(d) = self.selection.active else {
+        let Some(d) = self.tab().selection.active else {
             self.error("No active Dataset: add or select one first.");
             return;
         };
-        let Some(s) = self.session.as_mut() else {
+        let Some(s) = self.session_mut() else {
             return;
         };
         match state::clear_zone_stamps(&mut s.history, d) {
@@ -776,9 +766,9 @@ impl App {
     /// Pick mode click: a Point in the active Dataset; without any Dataset, a first one named
     /// [`state::FIRST_DATASET`] is created with it, in one undo step.
     fn add_point(&mut self, at: (f64, f64)) {
-        let created = self.selection.active.is_none();
+        let created = self.tab().selection.active.is_none();
         let colours = self.image_colours();
-        let added = match self.selection.active {
+        let added = match self.tab().selection.active {
             Some(d) => self.edit(|p| p.add_point(d, at.0, at.1)).map(|i| (d, i)),
             None => self.edit(|p| {
                 let d = p.add_dataset_with_image_colours(state::FIRST_DATASET, &colours)?;
@@ -787,7 +777,7 @@ impl App {
             }),
         };
         if let Some((d, i)) = added {
-            self.selection.select_point(d, i);
+            self.tab_mut().selection.select_point(d, i);
             let text = self.point_text(d, i);
             if created {
                 self.info(format!(
@@ -803,17 +793,17 @@ impl App {
     fn delete_point(&mut self, dataset: usize, point: usize) {
         let text = self.point_text(dataset, point);
         if self.edit(|p| p.remove_point(dataset, point)).is_some() {
-            self.selection.point = None;
+            self.tab_mut().selection.point = None;
             self.info(format!("Deleted {text}. Ctrl+Z brings it back."));
         }
     }
 
     fn delete_selected(&mut self) {
         // A drag holds the index of the Point it moves: deleting now would move another one.
-        if self.drag != Drag::None {
+        if self.tab().drag != Drag::None {
             return;
         }
-        match self.selection.point {
+        match self.tab().selection.point {
             Some((d, i)) => self.delete_point(d, i),
             None => self.info("No Point selected: click one in Pick mode, or in the point list."),
         }
@@ -824,17 +814,17 @@ impl App {
     /// nothing but say what to do.
     fn place_calibration(&mut self, at: (f64, f64)) {
         // Snap to a detected tick (unless Alt): only for a click that will be taken.
-        let at = match self.calibrate.next_slot() {
+        let at = match self.tab().calibrate.next_slot() {
             Some(slot) => {
-                let zoom = self.session.as_ref().map_or(1.0, |s| s.view.zoom());
+                let zoom = self.session().map_or(1.0, |s| s.view.zoom());
                 let alt = self.alt;
                 state::snap_calibration(slot, at, zoom, alt, self.axes())
             }
             None => at,
         };
-        match self.calibrate.place(at) {
+        match self.tab_mut().calibrate.place(at) {
             Ok(slot) => {
-                let message = match self.calibrate.next_slot() {
+                let message = match self.tab().calibrate.next_slot() {
                     Some(next) => format!(
                         "{} placed at px {:.1}, py {:.1}. Next: click {}. Esc takes the last one back.",
                         slot_name(slot),
@@ -862,15 +852,15 @@ impl App {
     fn select_slot(&mut self, ui: &AppWindow, slot: CalibrationSlot) {
         self.end_nudge_run();
         // Navigate only selects: it stays in Navigate. Elsewhere a cross press means Calibrate.
-        if self.mode != state::Mode::Navigate {
+        if self.tab().mode != state::Mode::Navigate {
             self.set_mode(ui, state::Mode::Calibrate);
         }
-        if self.calibrate.run {
+        if self.tab().calibrate.run {
             return;
         }
-        self.calibrate.slot = Some(slot);
-        self.selection.point = None;
-        let how = if self.mode == state::Mode::Navigate {
+        self.tab_mut().calibrate.slot = Some(slot);
+        self.tab_mut().selection.point = None;
+        let how = if self.tab().mode == state::Mode::Navigate {
             "use the arrow keys (Shift for 10 pixels)"
         } else {
             "drag its cross, or use the arrow keys (Shift for 10 pixels)"
@@ -885,7 +875,7 @@ impl App {
         let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
             return;
         };
-        self.calibrate.recalibrate(&cal);
+        self.tab_mut().calibrate.recalibrate(&cal);
         self.force_cal_values = true;
         self.info("Recalibrate: click X1, X2, Y1 and Y2 in turn. Esc takes the last one back.");
     }
@@ -897,8 +887,8 @@ impl App {
         let Some(p) = self.project() else {
             return;
         };
-        let was_run = self.calibrate.run;
-        let built = self.calibrate.apply(&p.calibration, &texts);
+        let was_run = self.tab().calibrate.run;
+        let built = self.tab().calibrate.apply(&p.calibration, &texts);
         let cal = match built {
             Ok(cal) => cal,
             Err(message) => {
@@ -913,7 +903,7 @@ impl App {
         if edited.is_none() {
             return;
         }
-        self.calibrate.applied(&cal);
+        self.tab_mut().calibrate.applied(&cal);
         self.force_cal_values = true;
         self.focus_canvas = true;
         self.info(if was_run {
@@ -921,6 +911,17 @@ impl App {
         } else {
             "Calibration values applied."
         });
+    }
+
+    /// The user edited the four value fields: keep their texts with the tab, so they are still
+    /// there when it is shown again after another tab.
+    fn cal_values_edited(&mut self, texts: [String; 4]) {
+        if self.session().is_none() {
+            return;
+        }
+        // The fields already show these: `push` must not set them again under the user's cursor.
+        self.shown_cal_values = Some(texts.clone());
+        self.tab_mut().calibrate.edited(texts);
     }
 
     fn move_cross(&mut self, slot: CalibrationSlot, to: (f64, f64)) {
@@ -987,19 +988,32 @@ impl App {
         else {
             return;
         };
-        self.selection.select_dataset(index);
+        self.tab_mut().selection.select_dataset(index);
         self.info(format!("Active Dataset: {name}."));
     }
 
-    /// The Trace control: Auto-trace the active Dataset in its colour, through the same
-    /// Operation as the agent tool, so the result is one undo step. A refusal goes to the status
-    /// line. A non-empty Dataset is replaced only with `replace` (the user confirmed).
-    fn auto_trace(&mut self, kind: TraceKind, n: usize, replace: bool) {
-        let Some(d) = self.selection.active else {
+    /// The Trace control: Auto-trace the Dataset `dataset` (the active one when the button was
+    /// pressed) of tab `id` in its colour, through the same Operation as the agent tool, so the
+    /// result is one undo step. The tab is the one the button was pressed on, whatever tab is
+    /// shown by now (a dialog may have been open). A refusal goes to the status line. A non-empty
+    /// Dataset is replaced only with `replace` (the user confirmed).
+    fn auto_trace(
+        &mut self,
+        id: u64,
+        dataset: Option<usize>,
+        kind: TraceKind,
+        n: usize,
+        replace: bool,
+    ) {
+        let Some(d) = dataset else {
             self.error("No active Dataset: add or select one first.");
             return;
         };
-        let Some(s) = self.session.as_mut() else {
+        let Some(tab) = self.tabs.by_id_mut(id) else {
+            self.error("The tab was closed: nothing traced.");
+            return;
+        };
+        let Some(s) = tab.session.as_mut() else {
             return;
         };
         let op = Operation::AutoTrace {
@@ -1012,8 +1026,8 @@ impl App {
         };
         match apply_with_image(&mut s.history, op, Some(&s.image)) {
             Ok(outcome) => {
-                self.selection.point = None;
-                self.selection.normalise(s.project());
+                tab.selection.point = None;
+                tab.selection.normalise(s.project());
                 self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
             }
             Err(e) => self.error(format!("Refused: {e}")),
@@ -1026,7 +1040,7 @@ impl App {
         if let Some(i) =
             self.edit(|p| state::add_dataset_with_trace_defaults(p, name, &colours, trace))
         {
-            self.selection.select_dataset(i);
+            self.tab_mut().selection.select_dataset(i);
             self.clear_dataset_name = true;
             self.apply_trace_defaults = true;
             let name = self.project().map(|p| p.datasets[i].name.clone());
@@ -1039,7 +1053,7 @@ impl App {
 
     /// Set the colour of the active Dataset through the History (one undo step).
     fn set_colour(&mut self, colour: [u8; 3]) {
-        let Some(d) = self.selection.active else {
+        let Some(d) = self.tab().selection.active else {
             self.error("No active Dataset: add or select one first.");
             return;
         };
@@ -1070,7 +1084,7 @@ impl App {
 
     /// The typed `#rrggbb`: refused text leaves the colour as it is and the field shows it again.
     fn commit_colour_hex(&mut self, text: &str) {
-        let Some(d) = self.selection.active else {
+        let Some(d) = self.tab().selection.active else {
             return;
         };
         self.refresh_hex = true;
@@ -1083,20 +1097,20 @@ impl App {
 
     /// Arm the one-shot eyedropper (a second press disarms it).
     fn arm_eyedropper(&mut self) {
-        if self.eyedropper {
-            self.eyedropper = false;
+        if self.tab().eyedropper {
+            self.tab_mut().eyedropper = false;
             self.info("Eyedropper cancelled.");
-        } else if self.session.is_some() && self.selection.active.is_none() {
+        } else if self.session().is_some() && self.tab().selection.active.is_none() {
             self.error("No active Dataset: add or select one first.");
-        } else if self.session.is_some() {
-            self.eyedropper = true;
+        } else if self.session().is_some() {
+            self.tab_mut().eyedropper = true;
             self.info(EYEDROPPER_HINT);
         }
     }
 
     /// The armed eyedropper's click, at screen position `at`: read that pixel of the source image.
     fn sample_colour(&mut self, at: (f64, f64)) {
-        let Some(s) = &self.session else {
+        let Some(s) = self.session() else {
             return;
         };
         let pixel = s
@@ -1106,7 +1120,7 @@ impl App {
             .flatten();
         match pixel {
             Some(colour) => {
-                self.eyedropper = false;
+                self.tab_mut().eyedropper = false;
                 self.set_colour(colour);
             }
             None => self.error("Click on the image to read a colour. Esc cancels the eyedropper."),
@@ -1114,7 +1128,7 @@ impl App {
     }
 
     fn rename_dataset(&mut self, name: &str) {
-        let Some(d) = self.selection.active else {
+        let Some(d) = self.tab().selection.active else {
             return;
         };
         let old = self.project().map(|p| p.datasets[d].name.clone());
@@ -1130,11 +1144,11 @@ impl App {
     }
 
     fn delete_dataset(&mut self) {
-        let Some(d) = self.selection.active else {
+        let Some(d) = self.tab().selection.active else {
             return;
         };
         if let Some(removed) = self.edit(|p| p.remove_dataset(d)) {
-            self.selection.point = None;
+            self.tab_mut().selection.point = None;
             self.info(format!(
                 "Deleted Dataset `{}` ({} Points). Ctrl+Z brings it back.",
                 removed.name,
@@ -1145,22 +1159,31 @@ impl App {
 
     fn select_point(&mut self, point: usize) {
         self.end_nudge_run();
-        if let Some(d) = self.selection.active
+        if let Some(d) = self.tab().selection.active
             && self
                 .project()
                 .is_some_and(|p| point < p.datasets[d].points.len())
         {
-            self.selection.select_point(d, point);
+            self.tab_mut().selection.select_point(d, point);
         }
     }
 
-    fn commit_metadata(&mut self, key: &str, text: &str) {
+    /// A metadata field was committed. `owner` is the tab the field showed when it was typed
+    /// (see [`App::fields_owner`]): a commit for a tab that is not the active one is dropped.
+    fn commit_metadata(&mut self, owner: u64, key: &str, text: &str) {
+        if !self.tabs.is_active_id(owner) {
+            return;
+        }
         let Some(field) = MetaField::from_key(key) else {
             return;
         };
         let Some(before) = self.project().map(|p| p.metadata.clone()) else {
             return;
         };
+        if state::field_text(&before, field) == text {
+            // Nothing typed: the field already shows what the Project has.
+            return;
+        }
         self.refresh_field = Some(field);
         if self
             .edit(|p| state::set_field(&mut p.metadata, field, text))
@@ -1180,7 +1203,7 @@ impl App {
     }
 
     fn export_json(&mut self) {
-        let Some(s) = &self.session else {
+        let Some(s) = self.session() else {
             return;
         };
         match save_export(s.project(), s.folder()) {
@@ -1190,7 +1213,7 @@ impl App {
     }
 
     fn export_overlay(&mut self) {
-        let Some(s) = &self.session else {
+        let Some(s) = self.session() else {
             return;
         };
         match save_overlay(s.project(), s.folder()) {
@@ -1200,22 +1223,24 @@ impl App {
     }
 
     fn escape(&mut self, ui: &AppWindow) {
-        if self.eyedropper {
-            self.eyedropper = false;
-            self.drag = Drag::None;
+        if self.tab().eyedropper {
+            self.tab_mut().eyedropper = false;
+            self.tab_mut().drag = Drag::None;
             self.info("Eyedropper cancelled.");
             return;
         }
-        if self.drag != Drag::None {
-            self.drag = Drag::None;
+        if self.tab().drag != Drag::None {
+            self.tab_mut().drag = Drag::None;
             return;
         }
         self.end_nudge_run();
-        match self.mode {
+        match self.tab().mode {
             state::Mode::Crop => self.set_mode(ui, state::Mode::Navigate),
-            state::Mode::Calibrate if self.calibrate.run => self.escape_run(),
-            _ if self.selection.point.is_some() => self.selection.point = None,
-            state::Mode::Navigate if self.calibrate.slot.is_some() => self.calibrate.slot = None,
+            state::Mode::Calibrate if self.tab().calibrate.run => self.escape_run(),
+            _ if self.tab().selection.point.is_some() => self.tab_mut().selection.point = None,
+            state::Mode::Navigate if self.tab().calibrate.slot.is_some() => {
+                self.tab_mut().calibrate.slot = None
+            }
             _ => {}
         }
     }
@@ -1223,7 +1248,7 @@ impl App {
     /// Esc during a Calibration run: take back the last pending cross; with none left, end a
     /// run over an existing Calibration (the first one has nothing to go back to).
     fn escape_run(&mut self) {
-        if let Some(slot) = self.calibrate.step_back() {
+        if let Some(slot) = self.tab_mut().calibrate.step_back() {
             self.info(format!(
                 "{} taken back: click the image to place it again.",
                 slot_name(slot)
@@ -1234,7 +1259,7 @@ impl App {
             return;
         };
         if state::point_count(&cal) > 0 {
-            self.calibrate.cancel_run(&cal);
+            self.tab_mut().calibrate.cancel_run(&cal);
             self.force_cal_values = true;
             self.info("Recalibrate cancelled: the Calibration is as it was.");
         }
@@ -1242,7 +1267,7 @@ impl App {
 
     /// `start` in image pixels, `end` on the screen.
     fn finish_crop(&mut self, ui: &AppWindow, start: (f64, f64), end: (f64, f64)) {
-        let Some(s) = &self.session else {
+        let Some(s) = self.session() else {
             return;
         };
         let start = s.view.image_to_screen(start.0, start.1);
@@ -1258,7 +1283,7 @@ impl App {
             }
         };
         if self.edit(|p| p.set_crop(Some(crop))).is_some() {
-            self.mode = state::Mode::Navigate;
+            self.tab_mut().mode = state::Mode::Navigate;
             self.frame(ui);
             self.info(format!("Crop region set: {}.", crop_text(Some(crop))));
         }
@@ -1272,10 +1297,12 @@ impl App {
         }
     }
 
-    /// Save `project.json` through the two-writer guard; `overwrite` writes over a file changed
-    /// on disk, which only the user may agree to ([`Ctx::save`] asks).
-    fn save(&mut self, overwrite: bool) {
-        let Some(s) = &mut self.session else {
+    /// Save `project.json` of tab `id` (the one the user saved, whatever tab is shown by now)
+    /// through the two-writer guard; `overwrite` writes over a file changed on disk, which only
+    /// the user may agree to ([`Ctx::save`] asks).
+    fn save(&mut self, id: u64, overwrite: bool) {
+        let Some(s) = self.tabs.by_id_mut(id).and_then(|tab| tab.session.as_mut()) else {
+            self.error("The tab was closed: nothing saved.");
             return;
         };
         let folder = s.folder().display().to_string();
@@ -1297,32 +1324,158 @@ impl App {
         }
     }
 
-    /// Show the Session just made current (opened or created, by the user or the agent): its
-    /// image, a fitted view, Navigate mode and a fresh selection.
-    fn show_session(&mut self, ui: &AppWindow, message: String) {
-        let Some(s) = &self.session else {
-            return;
-        };
-        let (w, h) = s.image.dimensions();
-        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(s.image.as_raw(), w, h);
-        ui.set_source(Image::from_rgba8(pixels));
-        let mut selection = Selection::default();
-        selection.normalise(s.project());
-        let remembered = s.folder().to_path_buf();
-        self.mode = state::Mode::Navigate;
-        self.eyedropper = false;
-        self.drag = Drag::None;
+    /// The active tab changed (a Project opened into it, another tab shown, a tab closed or
+    /// added): push its image, drop what the window cached about the tab before, and fit its
+    /// view to the canvas (a view the user zoomed or panned is kept as it was).
+    fn show_active(&mut self, ui: &AppWindow) {
+        match self.session() {
+            Some(s) => {
+                let (w, h) = s.image.dimensions();
+                let pixels =
+                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(s.image.as_raw(), w, h);
+                ui.set_source(Image::from_rgba8(pixels));
+            }
+            None => ui.set_source(Image::default()),
+        }
         self.cursor = None;
         self.pointer = None;
-        self.selection = selection;
-        self.calibrate = Calibrate::default();
         self.force_cal_values = true;
         self.clear_dataset_name = true;
         self.shown_fields = None;
+        self.shown_trace = None;
+        self.shown_hex = None;
+        // The previous tab's Trace zone picture goes; `push` draws the shown tab's, if any.
         self.shown_zones = None;
-        self.frame(ui);
-        self.info(message);
-        self.remember_folder(&remembered);
+        ui.set_zone_visible(false);
+        self.sync_view(ui);
+    }
+
+    /// Give the active tab's view the canvas size as it is now, and frame it again if the user
+    /// has not zoomed or panned it since. A tab may have been in the background while the
+    /// canvas was resized, or never shown at all.
+    fn sync_view(&mut self, ui: &AppWindow) {
+        self.refresh_colours();
+        let tab = self.tabs.active_mut();
+        let mode = tab.mode;
+        if let Some(s) = tab.session.as_mut() {
+            let crop = match mode {
+                state::Mode::Crop => None,
+                _ => s.project().crop.map(Rect::from),
+            };
+            s.view.set_crop(crop);
+            s.view.set_viewport(
+                f64::from(ui.get_canvas_width()),
+                f64::from(ui.get_canvas_height()),
+            );
+            if s.auto_fit {
+                s.view.fit();
+            }
+        }
+    }
+
+    /// `+`, the New tab command: an empty tab with the Start page, made active.
+    fn new_tab(&mut self, ui: &AppWindow) {
+        self.tabs.new_tab();
+        self.show_active(ui);
+        self.focus_canvas = true;
+        self.info("New tab: open an image or a Project, or pick a Recent Project.");
+    }
+
+    /// Show tab `index`.
+    fn select_tab(&mut self, ui: &AppWindow, index: usize) {
+        if self.tabs.activate(index) {
+            self.show_active(ui);
+            self.focus_canvas = true;
+            let tab = self.tab();
+            let message = match tab.folder() {
+                Some(folder) => format!("{} ({})", tab.title(), folder.display()),
+                None => "New tab.".into(),
+            };
+            self.info(message);
+        }
+    }
+
+    /// Close the tab with `id` (the user agreed to discard its unsaved changes, if it had any).
+    fn close_tab(&mut self, ui: &AppWindow, id: u64) {
+        let Some(index) = self.tabs.index_of(id) else {
+            return;
+        };
+        let was_active = index == self.tabs.active_index();
+        let Some(closed) = self.tabs.close(index) else {
+            return;
+        };
+        if was_active {
+            self.show_active(ui);
+            self.focus_canvas = true;
+        }
+        self.info(format!("Closed {}.", closed.title()));
+    }
+
+    /// Put a Project just opened or created by the user in a tab (see [`Tabs::open`]) and show
+    /// it. `message` says what happened to it ("Opened …").
+    fn place_session(&mut self, ui: &AppWindow, session: Session, message: String) {
+        let folder = session.folder().to_path_buf();
+        let name = session.project().name.clone();
+        match self.tabs.open(session) {
+            Opened::Switched(_) => {
+                self.show_active(ui);
+                self.focus_canvas = true;
+                self.info(format!("{name} is already open: its tab is shown."));
+            }
+            Opened::Filled(_) | Opened::Added(_) => {
+                self.show_active(ui);
+                self.focus_canvas = true;
+                self.info(message);
+                self.remember_folder(&folder);
+            }
+        }
+    }
+
+    /// The user opened a Project that is open in tab `id`, has no unsaved changes, and whose
+    /// `project.json` changed on disk since: show that tab with the Project read again (its undo
+    /// history is dropped, as for an agent's open_project). `session` is the Project as it is on
+    /// disk now.
+    fn reload_tab(&mut self, ui: &AppWindow, id: u64, session: Session) {
+        let folder = session.folder().to_path_buf();
+        let Some(index) = self.tabs.index_of(id) else {
+            let message = format!("Opened {}.", folder.display());
+            self.place_session(ui, session, message);
+            return;
+        };
+        if self.tabs.get(index).is_some_and(Tab::is_dirty) {
+            // Edited since it was checked: keep the edits.
+            self.show_open_tab(ui, index);
+            return;
+        }
+        self.tabs.reopen(index, session);
+        self.show_active(ui);
+        self.focus_canvas = true;
+        let name = self.tab().title();
+        self.info(format!(
+            "{name} reloaded: project.json had changed on disk (the undo history of this tab is dropped)."
+        ));
+        self.remember_folder(&folder);
+    }
+
+    /// The Project of an open tab was asked for again: show its tab.
+    fn show_open_tab(&mut self, ui: &AppWindow, index: usize) {
+        self.tabs.activate(index);
+        self.show_active(ui);
+        self.focus_canvas = true;
+        let name = self.tab().title();
+        self.info(format!("{name} is already open: its tab is shown."));
+    }
+
+    /// Keep the Settings' list of open tabs and the active one in step with the window, so the
+    /// next start reopens them. Not before the saved ones were read at start.
+    fn persist_tabs(&mut self) {
+        if !self.tabs_restored {
+            return;
+        }
+        let (folders, active) = self.tabs.saved_state();
+        if self.settings.set_open_tabs(folders, active) {
+            self.save_settings();
+        }
     }
 
     /// Follow what an agent's request did (see [`control::dispatch`]), as after the user's own
@@ -1330,27 +1483,34 @@ impl App {
     fn after_agent(&mut self, ui: &AppWindow, change: control::Change, status: Option<String>) {
         match change {
             control::Change::None => {}
+            control::Change::Switched => {
+                self.show_active(ui);
+            }
             control::Change::Loaded => {
-                self.show_session(ui, status.unwrap_or_default());
-                return;
+                self.show_active(ui);
+                if let Some(folder) = self.tab().folder().map(Path::to_path_buf) {
+                    self.remember_folder(&folder);
+                }
             }
             control::Change::Edited { crop, calibration } => {
                 // A drag in progress holds indexes the agent may just have changed: drop it.
-                self.drag = Drag::None;
+                let tab = self.tabs.active_mut();
+                tab.drag = Drag::None;
                 // Indexes may now name other Points: drop the selected one.
-                self.selection.point = None;
-                if let Some(s) = &self.session {
-                    self.selection.normalise(s.project());
+                tab.selection.point = None;
+                if let Some(s) = &tab.session {
+                    tab.selection.normalise(s.project());
                     if calibration {
                         let cal = &s.project().calibration;
-                        if self.mode == state::Mode::Calibrate {
-                            self.calibrate.after_history(cal);
-                        } else if self
+                        tab.calibrate.typed = None;
+                        if tab.mode == state::Mode::Calibrate {
+                            tab.calibrate.after_history(cal);
+                        } else if tab
                             .calibrate
                             .slot
                             .is_some_and(|slot| cal.point(slot).is_none())
                         {
-                            self.calibrate.slot = None;
+                            tab.calibrate.slot = None;
                         }
                         self.force_cal_values = true;
                     }
@@ -1371,10 +1531,10 @@ const EYEDROPPER_HINT: &str =
 
 /// The hint under the canvas: the eyedropper's while it is armed, else the mode's.
 fn hint(app: &App) -> &'static str {
-    if app.eyedropper {
+    if app.tab().eyedropper {
         EYEDROPPER_HINT
     } else {
-        mode_hint(app.mode)
+        mode_hint(app.tab().mode)
     }
 }
 
@@ -1518,8 +1678,8 @@ fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -
 }
 
 fn calibration_prompt(app: &App, p: &Project) -> String {
-    let cal = &app.calibrate;
-    if app.mode == state::Mode::Calibrate && cal.run {
+    let cal = &app.tab().calibrate;
+    if app.tab().mode == state::Mode::Calibrate && cal.run {
         return match cal.next_slot() {
             Some(slot) => format!(
                 "Click the image to place {} ({} of 4 placed). Esc takes the last one back.",
@@ -1556,6 +1716,7 @@ fn set_meta_text(ui: &AppWindow, field: MetaField, text: SharedString) {
 /// Set the metadata fields from the Project: text fields only where their text changed (or the
 /// user just edited them), combo boxes always.
 fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Project>) {
+    app.fields_owner.set(app.tab().id);
     let meta = p.map(|p| p.metadata.clone()).unwrap_or_default();
     let texts: Vec<String> = MetaField::TEXT
         .iter()
@@ -1665,13 +1826,54 @@ fn push_zones(
     }
 }
 
+/// After every change: keep the Settings' tabs in step with the window, then show the App.
+fn refresh(ui: &AppWindow, app: &mut App) {
+    app.persist_tabs();
+    push(ui, app);
+    // The keyboard focus that what just changed asked for (a tab shown, a Project opened, Apply).
+    // Here, after `push` has set what the window shows, and not inside it, so it holds for the
+    // Start page as well as for a Project: the window then focuses whichever the tab needs.
+    if std::mem::take(&mut app.focus_canvas) {
+        ui.invoke_focus_canvas();
+    }
+}
+
+/// Set the tab strip: one row per tab, and how the strip lays them out.
+fn push_tabs(ui: &AppWindow, app: &mut App) {
+    let active = app.tabs.active_index();
+    let rows: Vec<TabItem> = app
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| TabItem {
+            title: t.title().into(),
+            dirty: t.is_dirty(),
+            active: i == active,
+        })
+        .collect();
+    let strip = tab_strip(
+        rows.len(),
+        active,
+        f64::from(ui.get_tab_strip_width()),
+        app.strip_first,
+    );
+    app.strip_first = strip.first;
+    ui.set_tab_button_width(TAB_BUTTON_WIDTH as f32);
+    ui.set_tab_width(strip.tab_width as f32);
+    ui.set_tab_first(strip.first as i32);
+    ui.set_tab_visible(strip.visible as i32);
+    ui.set_tab_overflow(strip.overflow);
+    sync(&app.models.tabs, rows);
+}
+
 /// Copy the App's state into the window (everything but the image itself).
 fn push(ui: &AppWindow, app: &mut App) {
+    push_tabs(ui, app);
     ui.set_status(app.status.as_str().into());
     ui.set_status_error(app.status_error);
-    ui.set_mode(ui_mode(app.mode));
+    ui.set_mode(ui_mode(app.tab().mode));
     ui.set_mode_hint(hint(app).into());
-    ui.set_eyedropper_armed(app.eyedropper);
+    ui.set_eyedropper_armed(app.tab().eyedropper);
     ui.set_loupe_factor(i32::from(app.loupe_factor));
     ui.set_loupe_always(app.loupe_always);
     ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
@@ -1687,7 +1889,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_show_metadata(app.settings.show_metadata);
     ui.set_marker_size(app.settings.marker_size.index());
     ui.set_marker_scale(app.settings.marker_size.scale() as f32);
-    ui.set_panning(app.drag.is_panning());
+    ui.set_panning(app.tab().drag.is_panning());
     if app.shown_recent.as_ref() != Some(&app.settings.recent) {
         let titles: Vec<SharedString> = app
             .settings
@@ -1726,7 +1928,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         app.shown_default_trace = Some(default_trace);
     }
 
-    let Some(s) = &app.session else {
+    let Some(s) = app.tabs.session() else {
         ui.set_window_title(format!("digiplot{}", port_tag(app.control_port)).into());
         ui.set_has_project(false);
         ui.set_has_crop(false);
@@ -1763,6 +1965,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         push_metadata(ui, app, None);
         return;
     };
+    let tab = app.tabs.active();
     let p = s.project();
     let dirty = if s.is_dirty() { "*" } else { "" };
     ui.set_window_title(
@@ -1797,11 +2000,11 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_offset_x(v.offset().0 as f32);
     ui.set_offset_y(v.offset().1 as f32);
     ui.set_region(image_rect(v.region()));
-    ui.set_show_crop(app.mode == state::Mode::Crop && p.crop.is_some());
+    ui.set_show_crop(tab.mode == state::Mode::Crop && p.crop.is_some());
     if let Some(c) = p.crop {
         ui.set_crop(image_rect(Rect::from(c)));
     }
-    let rubber = match app.drag {
+    let rubber = match tab.drag {
         Drag::Crop { start, current } => v.drag_area(
             v.image_to_screen(start.0, start.1),
             v.image_to_screen(current.0, current.1),
@@ -1812,7 +2015,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     if let Some(r) = rubber {
         ui.set_rubber(image_rect(r));
     }
-    let aiming = matches!(app.mode, state::Mode::Calibrate | state::Mode::Pick);
+    let aiming = matches!(tab.mode, state::Mode::Calibrate | state::Mode::Pick);
     let loupe_pointer = app
         .pointer
         .filter(|_| loupe_visible(app.loupe_factor, app.loupe_always, aiming, true));
@@ -1829,49 +2032,45 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui,
         s,
         &ZoneInputs {
-            selection: &app.selection,
-            drag: &app.drag,
+            selection: &tab.selection,
+            drag: &tab.drag,
             pointer: app.pointer,
-            mode: app.mode,
+            mode: tab.mode,
             brush: app.brush,
         },
         &mut app.shown_zones,
         &mut app.shown_brush_radius,
     );
-    sync(&app.models.markers, markers(p, &app.selection, &app.drag));
+    sync(&app.models.markers, markers(p, &tab.selection, &tab.drag));
     sync(
         &app.models.crosses,
-        crosses(p, &app.calibrate, app.mode, &app.drag),
+        crosses(p, &tab.calibrate, tab.mode, &tab.drag),
     );
 
     // Calibration panel: during a run the pending positions, else the Calibration's.
-    let calibrating = app.mode == state::Mode::Calibrate;
-    let run = calibrating && app.calibrate.run;
+    let calibrating = tab.mode == state::Mode::Calibrate;
+    let run = calibrating && tab.calibrate.run;
     let slots = SLOTS
         .iter()
         .enumerate()
         .map(|(i, slot)| SlotItem {
             name: slot_name(*slot).into(),
-            text: match (run, app.calibrate.pending.get(i)) {
+            text: match (run, tab.calibrate.pending.get(i)) {
                 (true, Some((x, y))) => format!("px {x:.1}, py {y:.1} (pending)"),
                 (true, None) => "click to place".into(),
                 (false, _) => state::slot_text(&p.calibration, *slot),
             }
             .into(),
             current: if run {
-                app.calibrate.next_slot() == Some(*slot)
+                tab.calibrate.next_slot() == Some(*slot)
             } else {
-                (calibrating || app.mode == state::Mode::Navigate)
-                    && app.calibrate.slot == Some(*slot)
+                (calibrating || tab.mode == state::Mode::Navigate)
+                    && tab.calibrate.slot == Some(*slot)
             },
         })
         .collect();
     sync(&app.models.slots, slots);
-    let values = if run {
-        app.calibrate.values.clone()
-    } else {
-        state::value_texts(&p.calibration)
-    };
+    let values = tab.calibrate.field_texts(&p.calibration);
     if app.shown_cal_values.as_ref() != Some(&values) || std::mem::take(&mut app.force_cal_values) {
         ui.set_cal_value_0(values[0].as_str().into());
         ui.set_cal_value_1(values[1].as_str().into());
@@ -1881,7 +2080,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     }
     ui.set_cal_prompt(calibration_prompt(app, p).into());
     ui.set_cal_run(run);
-    ui.set_cal_can_apply(app.calibrate.can_apply(&p.calibration));
+    ui.set_cal_can_apply(tab.calibrate.can_apply(&p.calibration));
     ui.set_cal_can_recalibrate(!run);
     ui.set_x_log(p.calibration.x_scale == AxisScale::Log10);
     ui.set_y_log(p.calibration.y_scale == AxisScale::Log10);
@@ -1897,7 +2096,7 @@ fn push(ui: &AppWindow, app: &mut App) {
             name: d.name.as_str().into(),
             count: d.points.len() as i32,
             color: colour(p, i),
-            active: app.selection.active == Some(i),
+            active: tab.selection.active == Some(i),
         })
         .collect();
     sync(&app.models.datasets, datasets);
@@ -1905,15 +2104,15 @@ fn push(ui: &AppWindow, app: &mut App) {
         &app.models.image_colours,
         s.image_colours.iter().copied().map(rgb_color).collect(),
     );
-    let active_colour = app.selection.active.map(|d| p.colour_of(d));
+    let active_colour = tab.selection.active.map(|d| p.colour_of(d));
     ui.set_dataset_colour(active_colour.map_or(Color::from_rgb_u8(0, 0, 0), rgb_color));
     let hex = active_colour.map(state::format_hex).unwrap_or_default();
     if app.shown_hex.as_ref() != Some(&hex) || std::mem::take(&mut app.refresh_hex) {
         ui.set_colour_hex(hex.as_str().into());
     }
     app.shown_hex = Some(hex);
-    ui.set_has_dataset(app.selection.active.is_some());
-    let trace = app
+    ui.set_has_dataset(tab.selection.active.is_some());
+    let trace = tab
         .selection
         .active
         .map(|d| &p.datasets[d])
@@ -1927,8 +2126,8 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_trace_tolerance(trace.1 as f32);
         app.shown_trace = Some(trace);
     }
-    ui.set_has_selection(app.selection.point.is_some());
-    let (title, rows) = match app.selection.active {
+    ui.set_has_selection(tab.selection.point.is_some());
+    let (title, rows) = match tab.selection.active {
         Some(d) => (
             format!(
                 "Points of {} ({})",
@@ -1941,7 +2140,7 @@ fn push(ui: &AppWindow, app: &mut App) {
                     pick: r.pick as i32,
                     x: r.x.into(),
                     y: r.y.into(),
-                    selected: app.selection.point == Some((d, r.pick)),
+                    selected: tab.selection.point == Some((d, r.pick)),
                 })
                 .collect(),
         ),
@@ -1968,9 +2167,6 @@ fn push(ui: &AppWindow, app: &mut App) {
     if std::mem::take(&mut app.focus_cal_value) {
         ui.invoke_focus_cal_value();
     }
-    if std::mem::take(&mut app.focus_canvas) {
-        ui.invoke_focus_canvas();
-    }
 }
 
 /// Shared handle for the callbacks: the window and the App state.
@@ -1994,27 +2190,43 @@ impl Ctx {
             return;
         };
         f(&ui, &mut app);
-        push(&ui, &mut app);
+        refresh(&ui, &mut app);
     }
 
-    /// Ask before dropping unsaved changes; true if there are none or the user agrees.
-    fn confirm_discard(&self) -> bool {
-        let name = {
-            let app = self.app.borrow();
-            match &app.session {
-                Some(s) if s.is_dirty() => s.project().name.clone(),
-                _ => return true,
-            }
-        };
+    /// Ask whether to drop the unsaved changes of a Project (its tab is closed, or the window).
+    fn ask_discard(&self, unsaved: &Unsaved) -> bool {
         let mut dialog = MessageDialog::new()
             .set_level(MessageLevel::Warning)
             .set_title("Unsaved changes")
-            .set_description(format!("{name} has unsaved changes. Discard them?"))
+            .set_description(format!(
+                "{} ({}) has unsaved changes. Discard them?",
+                unsaved.name,
+                unsaved.folder.display()
+            ))
             .set_buttons(MessageButtons::YesNo);
         if let Some(ui) = self.ui.upgrade() {
             dialog = dialog.set_parent(&ui.window().window_handle());
         }
         dialog.show() == MessageDialogResult::Yes
+    }
+
+    /// Commit what the user typed in the text fields that commit when they lose the focus (the
+    /// Metadata fields and the Dataset colour), now and to the tab it was typed on, before
+    /// anything reads or changes the state: a tab or a Project is shown, a file is saved, the
+    /// window closes. (Moving the focus would not do: the field's own commit runs after the
+    /// caller, when the tab has changed.) The focus itself stays where it is.
+    fn commit_fields(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.invoke_commit_fields();
+        }
+    }
+
+    /// Before the window closes: ask about each Project with unsaved changes (the first
+    /// refusal keeps the window); true if there is none or the user agreed to discard them all.
+    fn confirm_quit(&self) -> bool {
+        self.commit_fields();
+        let unsaved = self.app.borrow().tabs.unsaved();
+        tabs::confirm_all(&unsaved, |u| self.ask_discard(u))
     }
 
     fn file_dialog(&self, title: &str) -> FileDialog {
@@ -2027,9 +2239,7 @@ impl Ctx {
 
     /// Open image…: pick a PNG/JPEG, then the folder to create `<stem>.digiplot/` in.
     fn open_image(&self) {
-        if !self.confirm_discard() {
-            return;
-        }
+        self.commit_fields();
         let Some(image) = self
             .file_dialog("Open a figure image")
             .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
@@ -2085,9 +2295,7 @@ impl Ctx {
 
     /// Open Project…: pick a `<name>.digiplot` folder.
     fn open_project(&self) {
-        if !self.confirm_discard() {
-            return;
-        }
+        self.commit_fields();
         if let Some(folder) = self
             .file_dialog("Open a Project folder (<name>.digiplot)")
             .pick_folder()
@@ -2096,7 +2304,25 @@ impl Ctx {
         }
     }
 
+    /// Open a Project folder in a tab (see [`Tabs::open`]). One that is open already shows its
+    /// tab; if that tab has no unsaved changes and `project.json` changed on disk since (another
+    /// writer), the tab is reloaded from disk first, the rule of an agent's open_project. With
+    /// unsaved changes, nothing is read again.
     fn open_folder(&self, folder: PathBuf) {
+        let open = self.app.borrow().tabs.open_again(&folder);
+        if let Some(open) = open {
+            match open {
+                Ok(again) if again.reload => self.reload_tab(again.id, &folder),
+                Ok(again) => self.update(move |ui, app| app.show_open_tab(ui, again.index)),
+                Err(e) => self.update(move |_, app| {
+                    app.error(format!(
+                        "Could not check project.json in {}: {e}",
+                        folder.display()
+                    ))
+                }),
+            }
+            return;
+        }
         match ProjectFile::open(&folder) {
             Ok((file, project)) => self.load(file, project, "Opened"),
             Err(e) => self.update(move |_, app| {
@@ -2106,30 +2332,40 @@ impl Ctx {
         }
     }
 
-    /// Open Recent ▸ entry `index`: ask before discarding unsaved changes, then open it.
-    fn open_recent(&self, index: usize) {
-        let Some(folder) = self.app.borrow().settings.recent.get(index).cloned() else {
-            return;
-        };
-        if self.confirm_discard() {
-            self.open_folder(folder);
+    /// Read tab `id`'s Project again from `folder` (see [`Ctx::open_folder`]). If that fails the
+    /// tab stays as it is.
+    fn reload_tab(&self, id: u64, folder: &Path) {
+        let session = ProjectFile::open(folder)
+            .and_then(|(file, project)| Session::new(file, project))
+            .map_err(|e| format!("Could not reload {}: {e}", folder.display()));
+        match session {
+            Ok(session) => self.update(move |ui, app| app.reload_tab(ui, id, session)),
+            Err(message) => self.update(move |_, app| app.error(message)),
         }
     }
 
-    /// Quit: ask before discarding unsaved changes, then end the event loop.
+    /// Open Recent ▸ entry `index`.
+    fn open_recent(&self, index: usize) {
+        self.commit_fields();
+        let Some(folder) = self.app.borrow().settings.recent.get(index).cloned() else {
+            return;
+        };
+        self.open_folder(folder);
+    }
+
+    /// Quit: ask about each Project with unsaved changes, then end the event loop.
     fn quit(&self) {
-        if self.confirm_discard() {
+        if self.confirm_quit() {
             let _ = slint::quit_event_loop();
         }
     }
 
-    /// Show a Project: decode its image, reset the History, the view and the selection.
+    /// Put a Project in a tab: decode its image, with a fresh History, view and selection.
     fn load(&self, file: ProjectFile, project: Project, verb: &'static str) {
         let folder = file.folder().to_path_buf();
         match Session::new(file, project) {
             Ok(session) => self.update(move |ui, app| {
-                app.session = Some(session);
-                app.show_session(ui, format!("{verb} {}.", folder.display()));
+                app.place_session(ui, session, format!("{verb} {}.", folder.display()));
             }),
             Err(e) => self.update(move |_, app| {
                 app.forget_folder(&folder);
@@ -2141,9 +2377,12 @@ impl Ctx {
         }
     }
 
-    /// Save; when `project.json` changed on disk since it was opened or saved (an agent working
-    /// on the folder, another digiplot window), ask before overwriting it.
+    /// Save the active tab; when `project.json` changed on disk since it was opened or saved (an
+    /// agent working on the folder, another digiplot window), ask before overwriting it. The
+    /// tab is the one active when Save was pressed: another tab shown while the question is open
+    /// is not saved in its place.
     fn save(&self) {
+        self.commit_fields();
         let check = {
             // As in `update`: if the App is borrowed (a callback in progress), save right after.
             let Ok(app) = self.app.try_borrow() else {
@@ -2151,19 +2390,26 @@ impl Ctx {
                 slint::Timer::single_shot(Duration::ZERO, move || c.save());
                 return;
             };
-            app.session
-                .as_ref()
-                .map(|s| (s.file.changed_on_disk(), s.folder().display().to_string()))
+            let tab = app.tab();
+            tab.session.as_ref().map(|s| {
+                (
+                    tab.id,
+                    s.file.changed_on_disk(),
+                    s.folder().display().to_string(),
+                )
+            })
         };
-        let Some((changed, folder)) = check else {
+        let Some((id, changed, folder)) = check else {
             return;
         };
         match changed {
-            Ok(false) => self.update(|_, app| app.save(false)),
-            Ok(true) if self.confirm_overwrite(&folder) => self.update(|_, app| app.save(true)),
+            Ok(false) => self.update(move |_, app| app.save(id, false)),
+            Ok(true) if self.confirm_overwrite(&folder) => {
+                self.update(move |_, app| app.save(id, true))
+            }
             Ok(true) => self.update(move |_, app| {
                 app.info(format!(
-                    "Not saved: project.json in {folder} was changed by another program, and stays as it is. Reopen the Project to see that version (this window's changes would be lost), or save again to overwrite it."
+                    "Not saved: project.json in {folder} was changed by another program, and stays as it is. To see that version, close this tab (its changes would be lost) and open the Project again; or save again to overwrite it."
                 ))
             }),
             Err(e) => self.update(move |_, app| {
@@ -2181,12 +2427,16 @@ impl Ctx {
                 return;
             }
         };
-        let existing = {
+        // The tab and the Dataset the button was pressed on: the question below may stay open
+        // while another tab is shown, and the trace goes where it was asked.
+        let (id, dataset, existing) = {
             let app = self.app.borrow();
-            app.selection
-                .active
+            let tab = app.tab();
+            let dataset = tab.selection.active;
+            let existing = dataset
                 .and_then(|d| app.project()?.datasets.get(d))
-                .map(|d| (d.name.clone(), d.points.len()))
+                .map(|d| (d.name.clone(), d.points.len()));
+            (tab.id, dataset, existing)
         };
         let replace = match existing {
             Some((name, points)) if points > 0 => {
@@ -2207,7 +2457,7 @@ impl Ctx {
             }
             _ => false,
         };
-        self.update(move |_, app| app.auto_trace(kind, n, replace));
+        self.update(move |_, app| app.auto_trace(id, dataset, kind, n, replace));
     }
 
     /// Ask whether to write over a `project.json` another program changed.
@@ -2225,6 +2475,81 @@ impl Ctx {
         dialog.show() == MessageDialogResult::Yes
     }
 
+    /// `+`, File ▸ New tab.
+    fn new_tab(&self) {
+        self.commit_fields();
+        self.update(|ui, app| app.new_tab(ui));
+    }
+
+    fn select_tab(&self, index: usize) {
+        self.commit_fields();
+        self.update(move |ui, app| app.select_tab(ui, index));
+    }
+
+    /// Close tab `index`; one with unsaved changes asks first, and stays open on No.
+    fn close_tab(&self, index: usize) {
+        self.commit_fields();
+        let target = {
+            // As in `update`: if the App is borrowed (a callback in progress), close right after.
+            let Ok(app) = self.app.try_borrow() else {
+                let c = self.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || c.close_tab(index));
+                return;
+            };
+            app.tabs.get(index).map(|t| (t.id, t.unsaved()))
+        };
+        let Some((id, unsaved)) = target else {
+            return;
+        };
+        if let Some(unsaved) = unsaved
+            && !self.ask_discard(&unsaved)
+        {
+            return;
+        }
+        self.update(move |ui, app| app.close_tab(ui, id));
+    }
+
+    fn close_active_tab(&self) {
+        let index = match self.app.try_borrow() {
+            Ok(app) => app.tabs.active_index(),
+            Err(_) => {
+                let c = self.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || c.close_active_tab());
+                return;
+            }
+        };
+        self.close_tab(index);
+    }
+
+    /// At start: reopen the tabs of the last run, each read fresh from disk, with the active one
+    /// shown again. A saved tab whose folder is gone (or no longer a Project) is skipped, with a
+    /// notice. Call once, before the event loop runs: the Settings follow the tabs from here on.
+    fn start_tabs(&self) {
+        let (folders, active) = {
+            let app = self.app.borrow();
+            (
+                app.settings.open_tabs.clone(),
+                app.settings.active_tab.clone(),
+            )
+        };
+        let restored = tabs::restore(&folders, active.as_deref());
+        self.update(move |ui, app| {
+            app.tabs = restored.tabs;
+            app.tabs_restored = true;
+            app.show_active(ui);
+            app.focus_canvas = true;
+            // A skipped folder stays in the Recent Projects: its drive may only be unmounted.
+            if let Some(notice) = tabs::skipped_notice(&restored.skipped) {
+                app.error(notice);
+            } else if app.session().is_some() && app.control_port.is_none() {
+                app.info(format!(
+                    "Reopened {} tab(s) of the last run.",
+                    app.tabs.len()
+                ));
+            }
+        });
+    }
+
     /// Run one Control port request on the UI thread (see [`control::dispatch`]): change the
     /// Project through its History, refresh the window, and send the reply back. Never shows a
     /// dialog: what would need the user's consent is refused with a message for the agent.
@@ -2239,9 +2564,9 @@ impl Ctx {
             slint::Timer::single_shot(Duration::ZERO, move || c.agent(request, reply));
             return;
         };
-        let handled = control::dispatch(&mut app.session, request);
+        let handled = control::dispatch(&mut app.tabs, request);
         app.after_agent(&ui, handled.change, handled.status);
-        push(&ui, &mut app);
+        refresh(&ui, &mut app);
         let _ = reply.send(handled.reply);
     }
 }
@@ -2315,6 +2640,25 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_open_project(move || c.open_project());
     let c = ctx.clone();
+    ui.on_tab_new(move || c.new_tab());
+    let c = ctx.clone();
+    ui.on_tab_select(move |index| {
+        if let Ok(index) = usize::try_from(index) {
+            c.select_tab(index);
+        }
+    });
+    let c = ctx.clone();
+    ui.on_tab_close(move |index| {
+        if let Ok(index) = usize::try_from(index) {
+            c.close_tab(index);
+        }
+    });
+    let c = ctx.clone();
+    ui.on_tab_close_active(move || c.close_active_tab());
+    let c = ctx.clone();
+    // The strip's width changed: `push` lays the tabs out again.
+    ui.on_tab_strip_resized(move || c.update(|_, _| {}));
+    let c = ctx.clone();
     ui.on_open_recent(move |index| c.open_recent(usize::try_from(index).unwrap_or(usize::MAX)));
     let c = ctx.clone();
     ui.on_clear_recent(move || c.update(|_, app| app.clear_recent()));
@@ -2364,7 +2708,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_fit_view(move || {
         c.update(|ui, app| {
-            if let Some(s) = &mut app.session {
+            if let Some(s) = app.session_mut() {
                 fit(ui, s);
             }
         })
@@ -2372,7 +2716,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_canvas_resized(move || {
         c.update(|ui, app| {
-            if let Some(s) = &mut app.session {
+            if let Some(s) = app.session_mut() {
                 s.view.set_viewport(
                     f64::from(ui.get_canvas_width()),
                     f64::from(ui.get_canvas_height()),
@@ -2396,7 +2740,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         c.update(move |ui, app| app.drag_end(ui, button, (f64::from(x), f64::from(y)), alt))
     });
     let c = ctx.clone();
-    ui.on_canvas_drag_cancel(move || c.update(|_, app| app.drag = Drag::None));
+    ui.on_canvas_drag_cancel(move || c.update(|_, app| app.tab_mut().drag = Drag::None));
     let c = ctx.clone();
     ui.on_canvas_left(move || {
         c.update(|_, app| {
@@ -2407,7 +2751,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_canvas_wheel(move |x, y, delta| {
         c.update(move |_, app| {
-            if let Some(s) = &mut app.session {
+            if let Some(s) = app.session_mut() {
                 s.view
                     .zoom_at(f64::from(x), f64::from(y), wheel_factor(f64::from(delta)));
                 s.auto_fit = false;
@@ -2426,6 +2770,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         match command {
             // Saving may ask the user (project.json changed on disk): not inside `update`.
             Command::Save => c.save(),
+            Command::NewTab => c.new_tab(),
+            Command::CloseTab => c.close_active_tab(),
             Command::Undo => c.update(|ui, app| app.history_step(ui, true)),
             Command::Redo => c.update(|ui, app| app.history_step(ui, false)),
             Command::Delete => c.update(|_, app| app.delete_selected()),
@@ -2519,8 +2865,16 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_point_delete(move || c.update(|_, app| app.delete_selected()));
     let c = ctx.clone();
+    let owner = ctx.app.borrow().fields_owner.clone();
     ui.on_meta_commit(move |field, text| {
-        c.update(move |_, app| app.commit_metadata(&field, &text))
+        // The tab the fields showed when this was typed: read now, not when the update runs.
+        let owner = owner.get();
+        c.update(move |_, app| app.commit_metadata(owner, &field, &text))
+    });
+    let c = ctx.clone();
+    ui.on_cal_values_edited(move |x1, x2, y1, y2| {
+        let texts = [x1, x2, y1, y2].map(String::from);
+        c.update(move |_, app| app.cal_values_edited(texts));
     });
     let c = ctx.clone();
     ui.on_export_json(move || c.update(|_, app| app.export_json()));
@@ -2533,7 +2887,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
 
     let c = ctx.clone();
     ui.window().on_close_requested(move || {
-        if c.confirm_discard() {
+        if c.confirm_quit() {
             CloseRequestResponse::HideWindow
         } else {
             CloseRequestResponse::KeepWindowShown
@@ -2578,10 +2932,56 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(port) = command_line.control {
         start_control(&ctx, port);
     }
+    // The tabs of the last run first (an agent's request waits for the event loop, so it finds
+    // them), then the Project of the command line, in a tab of its own.
+    ctx.start_tabs();
     if let Some(folder) = command_line.folder {
         let c = ctx.clone();
         // After the event loop starts, so the canvas has its size for the first fit.
         slint::Timer::single_shot(Duration::ZERO, move || c.open_folder(folder));
     }
     ui.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body of the window's `commit-fields` function.
+    fn commit_fields_body() -> &'static str {
+        let slint = include_str!("../ui/app.slint");
+        let start = slint
+            .find("public function commit-fields()")
+            .expect("app.slint has commit-fields");
+        let body = &slint[start..];
+        &body[..body
+            .find(
+                "
+    }",
+            )
+            .expect("commit-fields ends")]
+    }
+
+    #[test]
+    fn commit_fields_commits_every_field_that_commits_when_it_loses_the_focus() {
+        let body = commit_fields_body();
+        // Every Metadata text field, with the property its row is bound to.
+        for field in MetaField::TEXT {
+            let key = field.key();
+            let call = format!("root.meta-commit(\"{key}\", root.meta-{key});");
+            assert!(body.contains(&call), "commit-fields lacks {call}");
+        }
+        // The Dataset colour field commits on focus loss too.
+        assert!(body.contains("root.colour-hex-commit(root.colour-hex);"));
+        // And no Metadata row that commits text on focus loss is missing from the list: each
+        // FieldRow in the window is one of the text fields.
+        let slint = include_str!("../ui/app.slint");
+        let rows: Vec<&str> = slint
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("commit(t) => { root.meta-commit(\""))
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        let text_keys: Vec<&str> = MetaField::TEXT.iter().map(|f| f.key()).collect();
+        assert_eq!(rows, text_keys, "FieldRows and MetaField::TEXT differ");
+    }
 }

@@ -102,8 +102,10 @@ fn instructions(mode: Mode) -> String {
              in project_state, `*` in the window title) until the save tool or the user saves \
              it. The user may edit at the same time: read project_state again before relying on \
              indices, and know that undo takes back the last change in the window, whoever made \
-             it. open_project and new_project replace what the window shows, and are refused \
-             while it has unsaved changes. If a tool says no window listens, ask the user to \
+             it. The window holds its Projects in tabs and every tool acts on the active tab; \
+             open_project and new_project open a tab, as the user's Open does (an empty tab is \
+             filled, a Project that is open already is shown), so no unsaved changes are \
+             replaced. If a tool says no window listens, ask the user to \
              start `digiplot --control {port}`."
         ),
     };
@@ -723,7 +725,8 @@ impl DigiplotMcp {
                        image) and make it the current Project; returns its state. Opening the \
                        current Project again reloads it from disk when project.json changed \
                        there (the undo history is then dropped). In Live mode the window shows \
-                       it, and opening is refused while the window has unsaved changes.",
+                       it in a tab (the active one if it is empty, else a new one; the tab \
+                       that already holds it, if open), so unsaved changes are never replaced.",
         annotations(read_only_hint = false)
     )]
     fn open_project(&self, Parameters(a): Parameters<OpenProjectArgs>) -> Result<String, String> {

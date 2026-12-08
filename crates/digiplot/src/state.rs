@@ -180,6 +180,10 @@ pub struct Calibrate {
     pub pending: Vec<(f64, f64)>,
     /// The texts the four value fields start with: the current values (empty if not set).
     pub values: [String; 4],
+    /// What the user typed in the four value fields and has not applied: kept here, per tab, so
+    /// it comes back when the tab is shown again. Dropped whenever the fields start afresh (a
+    /// run starts or ends, Apply, undo or redo, the mode changes).
+    pub typed: Option<[String; 4]>,
 }
 
 impl Calibrate {
@@ -190,7 +194,23 @@ impl Calibrate {
             run: point_count(cal) == 0,
             pending: Vec::new(),
             values: value_texts(cal),
+            typed: None,
         }
+    }
+
+    /// The four texts the value fields show: what was typed and not applied, else the run's start
+    /// texts in a run, else the current values of `cal`.
+    pub fn field_texts(&self, cal: &Calibration) -> [String; 4] {
+        match &self.typed {
+            Some(typed) => typed.clone(),
+            None if self.run => self.values.clone(),
+            None => value_texts(cal),
+        }
+    }
+
+    /// The user edited the value fields: these are their four texts now.
+    pub fn edited(&mut self, texts: [String; 4]) {
+        self.typed = Some(texts);
     }
 
     /// Start a run over an existing Calibration: its crosses stay in the Project until Apply, and
@@ -200,6 +220,7 @@ impl Calibrate {
         self.run = true;
         self.pending.clear();
         self.values = value_texts(cal);
+        self.typed = None;
     }
 
     /// Abandon the run, keeping the Calibration as it is.
@@ -207,6 +228,7 @@ impl Calibrate {
         self.run = false;
         self.pending.clear();
         self.values = value_texts(cal);
+        self.typed = None;
     }
 
     /// A run is active: every click on the image is for it, even on a cross (X1 and Y1 often
@@ -250,6 +272,7 @@ impl Calibrate {
         self.pending.clear();
         self.run = point_count(cal) == 0;
         self.values = value_texts(cal);
+        self.typed = None;
         if self.slot.is_some_and(|s| cal.point(s).is_none()) {
             self.slot = None;
         }
@@ -312,6 +335,7 @@ impl Calibrate {
         self.pending.clear();
         self.slot = None;
         self.values = value_texts(cal);
+        self.typed = None;
     }
 }
 
@@ -480,10 +504,14 @@ pub enum Command {
     Redo,
     Delete,
     Save,
+    /// Open an empty tab (the Start page).
+    NewTab,
+    /// Close the active tab.
+    CloseTab,
 }
 
-/// The command of a key press: Ctrl+Z undo; Ctrl+Y and Ctrl+Shift+Z redo; Ctrl+S save; Delete
-/// or Backspace delete. `text` is Slint's key text (`"z"`, `"Z"`, `"\u{7f}"` for Delete).
+/// The command of a key press: Ctrl+Z undo; Ctrl+Y and Ctrl+Shift+Z redo; Ctrl+S save; Ctrl+T
+/// new tab; Ctrl+W close the tab; Delete or Backspace delete. `text` is Slint's key text (`"z"`, `"Z"`, `"\u{7f}"` for Delete).
 pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
     let key = text.to_lowercase();
     match (ctrl, key.as_str()) {
@@ -491,6 +519,8 @@ pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
         (true, "z") => Some(Command::Undo),
         (true, "y") => Some(Command::Redo),
         (true, "s") if !shift => Some(Command::Save),
+        (true, "t") if !shift => Some(Command::NewTab),
+        (true, "w") if !shift => Some(Command::CloseTab),
         (false, "\u{7f}" | "\u{8}") => Some(Command::Delete),
         _ => None,
     }
@@ -1847,6 +1877,58 @@ mod tests {
     }
 
     #[test]
+    fn typed_value_texts_are_kept_until_the_fields_start_afresh() {
+        let p = project();
+        let typed = texts(["1", "2", "3", "4"]);
+        let mut cal = Calibrate::start(&p.calibration);
+        // Nothing typed: the Calibration's own values.
+        assert_eq!(
+            cal.field_texts(&p.calibration),
+            texts(["0", "100", "0", "30"])
+        );
+        // Typed and not applied: the fields keep it (a tab switch shows them again).
+        cal.edited(typed.clone());
+        assert_eq!(cal.field_texts(&p.calibration), typed);
+        // A refused Apply leaves the run and the typed texts as they were.
+        assert!(
+            cal.apply(&p.calibration, &texts(["1", "1", "3", "3"]))
+                .is_err()
+        );
+        assert_eq!(cal.field_texts(&p.calibration), typed);
+        // Esc and the arrow keys do not touch them either.
+        cal.slot = Some(X1);
+        assert_eq!(cal.step_back(), None);
+        assert_eq!(cal.field_texts(&p.calibration), typed);
+
+        // In a run, the typed texts win over the run's start texts.
+        cal.recalibrate(&p.calibration);
+        assert_eq!(
+            cal.field_texts(&p.calibration),
+            texts(["0", "100", "0", "30"])
+        );
+        cal.edited(typed.clone());
+        assert_eq!(cal.field_texts(&p.calibration), typed);
+        // Every fresh start drops them: end of a run, Apply, undo or redo.
+        cal.cancel_run(&p.calibration);
+        assert_eq!(cal.typed, None);
+        cal.edited(typed.clone());
+        cal.after_history(&p.calibration);
+        assert_eq!(
+            cal.field_texts(&p.calibration),
+            texts(["0", "100", "0", "30"])
+        );
+        cal.edited(typed);
+        cal.applied(&p.calibration);
+        assert_eq!(
+            cal.field_texts(&p.calibration),
+            texts(["0", "100", "0", "30"])
+        );
+        // A new Calibrate (mode change) has none.
+        assert_eq!(Calibrate::default().typed, None);
+        assert_eq!(Calibrate::start(&p.calibration).typed, None);
+    }
+
+    #[test]
     fn calibration_texts() {
         let mut c = Calibration::new();
         assert_eq!(calibration_status(&c), "Not calibrated.");
@@ -1889,6 +1971,10 @@ mod tests {
         assert_eq!(shortcut("Z", true, true), Some(Command::Redo));
         assert_eq!(shortcut("y", true, false), Some(Command::Redo));
         assert_eq!(shortcut("s", true, false), Some(Command::Save));
+        assert_eq!(shortcut("t", true, false), Some(Command::NewTab));
+        assert_eq!(shortcut("w", true, false), Some(Command::CloseTab));
+        assert_eq!(shortcut("t", false, false), None);
+        assert_eq!(shortcut("W", true, true), None);
         assert_eq!(shortcut("\u{7f}", false, false), Some(Command::Delete));
         assert_eq!(shortcut("\u{8}", false, false), Some(Command::Delete));
         assert_eq!(shortcut("z", false, false), None);

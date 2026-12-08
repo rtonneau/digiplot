@@ -1,0 +1,934 @@
+//! The window's tabs: each tab is one open Project with its own History, Save state (dirty mark),
+//! view and interaction state, or the Start page when it holds no Project. Pure Rust, no Slint, so
+//! it is unit-tested: where an opened Project goes (fills the empty tab you are on, else a new
+//! tab, or switches to the tab that already holds it), which tab stays active after a close, what
+//! closing or quitting must ask, and how the tabs saved in the Settings come back.
+//!
+//! `main.rs` wires this to the window; `control.rs` drives the active tab for an agent (Live
+//! mode). A change to the list of tabs or to the active tab is not saved here: the App keeps the
+//! Settings in step (see `App::persist_tabs`).
+
+use std::path::{Path, PathBuf};
+
+use digiplot_core::{CropRegion, DetectedAxes, History, IoError, Project, ProjectFile};
+
+use crate::state::{Calibrate, Drag, Mode, Selection};
+use crate::view::View;
+
+/// An open Project: its folder (with the stamp of `project.json` as last read or written, for
+/// the two-writer guard), its History, the state last saved, and the view of its image.
+pub struct Session {
+    pub file: ProjectFile,
+    pub history: History,
+    pub saved: Project,
+    pub view: View,
+    /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
+    /// through transient sizes while the window opens, so one fit at load time is not enough.
+    pub auto_fit: bool,
+    /// The full source image, kept to compute the Image colours.
+    pub image: digiplot_core::RgbaImage,
+    /// Image colours of the Crop region in `colours_for` (see `App::refresh_colours`).
+    pub image_colours: Vec<[u8; 3]>,
+    /// The Crop region `image_colours` was computed for; `None` until first computed.
+    pub colours_for: Option<Option<CropRegion>>,
+    /// Axis detection of the image within the Crop region it was run for: computed at the first
+    /// Calibration click, and again only when the Crop region changed (see `App::axes`).
+    pub axes: Option<(Option<CropRegion>, DetectedAxes)>,
+}
+
+impl Session {
+    /// A Project as opened or created, with its image decoded.
+    pub fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
+        let image = project.load_image(file.folder())?.to_rgba8();
+        let (w, h) = image.dimensions();
+        Ok(Self {
+            file,
+            history: History::new(project.clone()),
+            saved: project,
+            view: View::new(f64::from(w), f64::from(h)),
+            auto_fit: true,
+            image,
+            image_colours: Vec::new(),
+            colours_for: None,
+            axes: None,
+        })
+    }
+
+    pub fn folder(&self) -> &Path {
+        self.file.folder()
+    }
+
+    pub fn project(&self) -> &Project {
+        self.history.project()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.history.project() != &self.saved
+    }
+
+    /// Opening this Project again should reload it: it has no unsaved changes and `project.json`
+    /// changed on disk since it was read or saved (another writer). With unsaved changes, or
+    /// nothing changed, opening it again just shows it.
+    pub fn is_stale(&self) -> Result<bool, IoError> {
+        Ok(!self.is_dirty() && self.file.changed_on_disk()?)
+    }
+}
+
+/// A path as an absolute one (the working directory is not the user's, nor an agent's).
+pub fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// True if two paths name the same folder (resolved when they exist, else compared as absolute
+/// paths).
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => absolute(a) == absolute(b),
+    }
+}
+
+/// A Project with changes not saved: what closing its tab, or quitting, must ask about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsaved {
+    /// The tab's id (see [`Tab::id`]).
+    pub id: u64,
+    pub name: String,
+    pub folder: PathBuf,
+}
+
+/// One tab: a Project (none: the Start page) and the interaction state that belongs to it. What
+/// is not per Project (the brush, the Loupe, the settings) stays in the App.
+pub struct Tab {
+    /// Stable for the life of the tab (an index shifts when another tab closes).
+    pub id: u64,
+    pub session: Option<Session>,
+    pub mode: Mode,
+    pub drag: Drag,
+    /// The active Dataset and the selected Point.
+    pub selection: Selection,
+    /// The Calibration run in progress and the selected Calibration cross.
+    pub calibrate: Calibrate,
+    /// The eyedropper is armed: the next click on the canvas reads a colour from the image. The
+    /// mode is unchanged, so it is the one the click returns to.
+    pub eyedropper: bool,
+}
+
+impl Tab {
+    fn new(id: u64, session: Option<Session>) -> Self {
+        let mut selection = Selection::default();
+        if let Some(s) = &session {
+            selection.normalise(s.project());
+        }
+        Self {
+            id,
+            session,
+            mode: Mode::Navigate,
+            drag: Drag::None,
+            selection,
+            calibrate: Calibrate::default(),
+            eyedropper: false,
+        }
+    }
+
+    /// The tab holds no Project: it shows the Start page.
+    pub fn is_empty(&self) -> bool {
+        self.session.is_none()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::is_dirty)
+    }
+
+    pub fn folder(&self) -> Option<&Path> {
+        self.session.as_ref().map(Session::folder)
+    }
+
+    /// Name on the tab: the Project's, or "New tab" for the Start page.
+    pub fn title(&self) -> String {
+        match &self.session {
+            Some(s) => s.project().name.clone(),
+            None => "New tab".into(),
+        }
+    }
+
+    /// What closing this tab must ask about, if its Project has unsaved changes.
+    pub fn unsaved(&self) -> Option<Unsaved> {
+        let s = self.session.as_ref().filter(|s| s.is_dirty())?;
+        Some(Unsaved {
+            id: self.id,
+            name: s.project().name.clone(),
+            folder: s.folder().to_path_buf(),
+        })
+    }
+
+    /// The window moves to another tab: drop what only makes sense under the pointer (a drag, the
+    /// armed eyedropper) and end the run of arrow-key nudges.
+    fn leave(&mut self) {
+        self.drag = Drag::None;
+        self.eyedropper = false;
+        if let Some(s) = &mut self.session {
+            s.history.end_run();
+        }
+    }
+}
+
+/// Where [`Tabs::open`] put a Project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// The active tab was empty (the Start page): the Project fills it.
+    Filled(usize),
+    /// A new tab holds it.
+    Added(usize),
+    /// It was open already: its tab is the active one now, and nothing was loaded.
+    Switched(usize),
+}
+
+/// What the user's Open of a Project that is open already comes to: its tab (`index`, `id`) is
+/// shown, after being read again from disk if `reload`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenAgain {
+    pub index: usize,
+    pub id: u64,
+    /// The tab has no unsaved changes and `project.json` changed on disk since (see
+    /// [`Session::is_stale`]).
+    pub reload: bool,
+}
+
+/// The window's tabs and which one is active. There is always at least one: closing the last
+/// leaves an empty tab (the Start page).
+pub struct Tabs {
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u64,
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tabs {
+    /// One empty tab.
+    pub fn new() -> Self {
+        Self::from_sessions(Vec::new(), None)
+    }
+
+    /// A tab per session, the one at `active` (default: the last) active; one empty tab if there
+    /// is none.
+    pub fn from_sessions(sessions: Vec<Session>, active: Option<usize>) -> Self {
+        let mut tabs = Self {
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 0,
+        };
+        for session in sessions {
+            let tab = tabs.fresh(Some(session));
+            tabs.tabs.push(tab);
+        }
+        if tabs.tabs.is_empty() {
+            let tab = tabs.fresh(None);
+            tabs.tabs.push(tab);
+        }
+        tabs.active = active
+            .filter(|a| *a < tabs.tabs.len())
+            .unwrap_or(tabs.tabs.len() - 1);
+        tabs
+    }
+
+    fn fresh(&mut self, session: Option<Session>) -> Tab {
+        self.next_id += 1;
+        Tab::new(self.next_id, session)
+    }
+
+    /// Make `index` the active tab, leaving the one that was.
+    fn set_active(&mut self, index: usize) {
+        if index != self.active {
+            self.tabs[self.active].leave();
+            self.active = index;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    pub fn active(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub fn active_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Tab> {
+        self.tabs.get(index)
+    }
+
+    #[cfg(test)]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Tab> {
+        self.tabs.get_mut(index)
+    }
+
+    /// The tab with `id`, if it is still open: what a dialog that began on one tab acts on.
+    pub fn by_id_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The tab `id` is the active one: what a text field typed on that tab may still write to.
+    pub fn is_active_id(&self, id: u64) -> bool {
+        self.active().id == id
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter()
+    }
+
+    /// The Project of the active tab, if it has one.
+    pub fn session(&self) -> Option<&Session> {
+        self.active().session.as_ref()
+    }
+
+    pub fn session_mut(&mut self) -> Option<&mut Session> {
+        self.active_mut().session.as_mut()
+    }
+
+    /// The current index of the tab with `id`.
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// The tab that holds the Project in `folder`, if it is open.
+    pub fn find(&self, folder: &Path) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.folder().is_some_and(|f| same_folder(f, folder)))
+    }
+
+    /// If the Project in `folder` is open, what opening it again does (see [`OpenAgain`]).
+    pub fn open_again(&self, folder: &Path) -> Option<Result<OpenAgain, IoError>> {
+        let index = self.find(folder)?;
+        let tab = &self.tabs[index];
+        let session = tab.session.as_ref()?;
+        Some(session.is_stale().map(|reload| OpenAgain {
+            index,
+            id: tab.id,
+            reload,
+        }))
+    }
+
+    /// `+`: a new empty tab (the Start page), made active.
+    pub fn new_tab(&mut self) -> usize {
+        let tab = self.fresh(None);
+        self.tabs.push(tab);
+        let index = self.tabs.len() - 1;
+        self.set_active(index);
+        index
+    }
+
+    /// Show `index`; true if it was not the active tab already (false too for no such tab).
+    pub fn activate(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() || index == self.active {
+            return false;
+        }
+        self.set_active(index);
+        true
+    }
+
+    /// Put an opened Project in a tab and make it active: the active tab if it is empty (opening
+    /// from the Start page fills it), else a new one at the end. A Project that is open already
+    /// switches to its tab instead, and `session` is dropped.
+    pub fn open(&mut self, session: Session) -> Opened {
+        if let Some(index) = self.find(session.folder()) {
+            self.set_active(index);
+            return Opened::Switched(index);
+        }
+        if self.active().is_empty() {
+            let index = self.active;
+            self.replace(index, session);
+            return Opened::Filled(index);
+        }
+        let tab = self.fresh(Some(session));
+        self.tabs.push(tab);
+        let index = self.tabs.len() - 1;
+        self.set_active(index);
+        Opened::Added(index)
+    }
+
+    /// Replace the Project of tab `index` (it was reloaded from disk) with a fresh state, and make
+    /// the tab active.
+    pub fn reopen(&mut self, index: usize, session: Session) {
+        if index < self.tabs.len() {
+            self.replace(index, session);
+        }
+    }
+
+    fn replace(&mut self, index: usize, session: Session) {
+        self.set_active(index);
+        let id = self.tabs[index].id;
+        self.tabs[index] = Tab::new(id, Some(session));
+    }
+
+    /// Close tab `index` and return it. Asking about unsaved changes is the caller's (see
+    /// [`Tabs::unsaved`]). The active tab stays the same one, unless it is the one closed: then
+    /// the tab that followed it, else the one before. Closing the last tab leaves an empty one.
+    pub fn close(&mut self, index: usize) -> Option<Tab> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        if index == self.active {
+            self.tabs[index].leave();
+        }
+        let closed = self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            let tab = self.fresh(None);
+            self.tabs.push(tab);
+            self.active = 0;
+        } else if index < self.active || self.active >= self.tabs.len() {
+            self.active -= 1;
+        }
+        Some(closed)
+    }
+
+    /// The tabs with unsaved changes, in tab order.
+    pub fn unsaved(&self) -> Vec<Unsaved> {
+        self.tabs.iter().filter_map(Tab::unsaved).collect()
+    }
+
+    /// What the Settings keep to reopen the tabs at the next start: the folder of every tab with a
+    /// Project, in order, and the active tab's (none when the Start page is the active tab).
+    pub fn saved_state(&self) -> (Vec<PathBuf>, Option<PathBuf>) {
+        let folders = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.folder().map(absolute))
+            .collect();
+        (folders, self.active().folder().map(absolute))
+    }
+}
+
+/// Ask about each Project with unsaved changes, in tab order, and go on only if every answer
+/// agrees to discard: the first refusal stops the asking (and the quit).
+pub fn confirm_all(unsaved: &[Unsaved], ask: impl FnMut(&Unsaved) -> bool) -> bool {
+    unsaved.iter().all(ask)
+}
+
+/// A saved tab that did not come back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub folder: PathBuf,
+    pub reason: String,
+}
+
+/// The tabs read at start, and the saved ones that could not be opened.
+pub struct Restored {
+    pub tabs: Tabs,
+    pub skipped: Vec<Skipped>,
+}
+
+/// Reopen the tabs saved in the Settings, each Project read fresh from disk (no undo history, no
+/// unsaved changes). A folder that is gone, or that no longer holds a readable Project, is skipped
+/// with its reason; a folder listed twice opens once. `active` is the tab to show: the last one
+/// when it is `None` or was skipped.
+pub fn restore(folders: &[PathBuf], active: Option<&Path>) -> Restored {
+    let mut sessions: Vec<Session> = Vec::new();
+    let mut skipped = Vec::new();
+    for folder in folders {
+        if sessions.iter().any(|s| same_folder(s.folder(), folder)) {
+            continue;
+        }
+        match read_session(folder) {
+            Ok(session) => sessions.push(session),
+            Err(reason) => skipped.push(Skipped {
+                folder: folder.clone(),
+                reason,
+            }),
+        }
+    }
+    let active = active.and_then(|a| sessions.iter().position(|s| same_folder(s.folder(), a)));
+    Restored {
+        tabs: Tabs::from_sessions(sessions, active),
+        skipped,
+    }
+}
+
+fn read_session(folder: &Path) -> Result<Session, String> {
+    if !folder.is_dir() {
+        return Err("the folder no longer exists".into());
+    }
+    let (file, project) = ProjectFile::open(folder).map_err(|e| e.to_string())?;
+    Session::new(file, project).map_err(|e| format!("could not read its image: {e}"))
+}
+
+/// The notice for tabs that were not restored, `None` if all were.
+pub fn skipped_notice(skipped: &[Skipped]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let list = skipped
+        .iter()
+        .map(|s| format!("{} ({})", s.folder.display(), s.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let noun = match skipped.len() {
+        1 => "1 saved tab was".to_string(),
+        n => format!("{n} saved tabs were"),
+    };
+    Some(format!("{noun} not reopened: {list}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use digiplot_core::RgbaImage;
+
+    use super::*;
+
+    /// A Project made from a small PNG named `name`, in `parent`.
+    fn project(parent: &Path, name: &str) -> Session {
+        let image = parent.join(format!("{name}.png"));
+        RgbaImage::from_raw(8, 6, vec![255u8; 8 * 6 * 4])
+            .unwrap()
+            .save(&image)
+            .unwrap();
+        let (file, project) = ProjectFile::create(&image, parent).unwrap();
+        Session::new(file, project).unwrap()
+    }
+
+    fn titles(tabs: &Tabs) -> Vec<String> {
+        tabs.iter().map(Tab::title).collect()
+    }
+
+    fn make_dirty(session: &mut Session) {
+        session
+            .history
+            .edit(|p| p.add_dataset("OH").map(|_| ()))
+            .unwrap();
+        assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn a_window_starts_with_one_empty_tab_and_plus_adds_another_and_shows_it() {
+        let mut tabs = Tabs::new();
+        assert_eq!((tabs.len(), tabs.active_index()), (1, 0));
+        assert!(tabs.active().is_empty() && tabs.session().is_none());
+        assert_eq!(tabs.active().title(), "New tab");
+
+        let first = tabs.active().id;
+        assert_eq!(tabs.new_tab(), 1);
+        assert_eq!((tabs.len(), tabs.active_index()), (2, 1));
+        assert_ne!(tabs.active().id, first, "ids are never reused");
+        assert!(!tabs.activate(1), "already active: no change");
+        assert!(!tabs.activate(5), "no such tab: no change");
+        assert!(tabs.activate(0));
+        assert_eq!(tabs.active().id, first);
+    }
+
+    #[test]
+    fn opening_from_the_start_page_fills_that_tab_and_elsewhere_adds_a_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        // From the Start page: the same tab holds the Project.
+        let first = tabs.active().id;
+        assert_eq!(tabs.open(project(dir.path(), "a")), Opened::Filled(0));
+        assert_eq!((tabs.len(), tabs.active().id), (1, first));
+        assert_eq!(titles(&tabs), ["a"]);
+
+        // From a tab that holds a Project: a new tab, which becomes the active one.
+        assert_eq!(tabs.open(project(dir.path(), "b")), Opened::Added(1));
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(titles(&tabs), ["a", "b"]);
+
+        // An empty tab in the background does not take it: only the one you are on.
+        tabs.new_tab();
+        tabs.activate(0);
+        assert_eq!(tabs.open(project(dir.path(), "c")), Opened::Added(3));
+        assert_eq!(titles(&tabs), ["a", "b", "New tab", "c"]);
+        // On the empty tab: it is filled.
+        tabs.activate(2);
+        assert_eq!(tabs.open(project(dir.path(), "d")), Opened::Filled(2));
+        assert_eq!((tabs.len(), tabs.active_index()), (4, 2));
+    }
+
+    #[test]
+    fn opening_a_project_that_is_open_switches_to_its_tab_without_loading_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        tabs.open(project(dir.path(), "a"));
+        tabs.open(project(dir.path(), "b"));
+        make_dirty(tabs.get_mut(0).unwrap().session.as_mut().unwrap());
+        assert_eq!(tabs.active_index(), 1);
+
+        let folder = dir.path().join("a.digiplot");
+        assert_eq!(tabs.find(&folder), Some(0));
+        // Written another way, it is the same folder.
+        assert_eq!(tabs.find(&folder.join("..").join("a.digiplot")), Some(0));
+        assert_eq!(tabs.find(&dir.path().join("nope.digiplot")), None);
+
+        // Even from a fresh Session of that folder: the tab (and its unsaved changes) is kept.
+        let again = {
+            let (file, project) = ProjectFile::open(&folder).unwrap();
+            Session::new(file, project).unwrap()
+        };
+        assert_eq!(tabs.open(again), Opened::Switched(0));
+        assert_eq!((tabs.len(), tabs.active_index()), (2, 0));
+        assert!(
+            tabs.get(0).unwrap().is_dirty(),
+            "its History was not replaced"
+        );
+    }
+
+    #[test]
+    fn each_tab_keeps_its_own_history_dirty_mark_and_interaction_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        tabs.open(project(dir.path(), "a"));
+        tabs.open(project(dir.path(), "b"));
+        tabs.get_mut(0).unwrap().mode = Mode::Pick;
+        make_dirty(tabs.session_mut().unwrap());
+        tabs.active_mut().eyedropper = true;
+        tabs.active_mut().drag = Drag::Click { start: (1.0, 2.0) };
+
+        assert!(tabs.get(1).unwrap().is_dirty() && !tabs.get(0).unwrap().is_dirty());
+        assert!(tabs.session().unwrap().history.can_undo());
+        assert!(
+            !tabs
+                .get(0)
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .history
+                .can_undo()
+        );
+
+        // Leaving a tab drops what belongs under the pointer, keeps the rest.
+        tabs.activate(0);
+        let b = tabs.get(1).unwrap();
+        assert!(!b.eyedropper && b.drag == Drag::None && b.is_dirty());
+        assert_eq!(tabs.active().mode, Mode::Pick);
+        assert_eq!(tabs.session().unwrap().project().datasets.len(), 0);
+
+        // Calibration values typed and not applied stay with their tab across switches.
+        let typed = ["1", "2", "3", "4"].map(String::from);
+        tabs.active_mut().calibrate.edited(typed.clone());
+        tabs.activate(1);
+        assert_eq!(tabs.active().calibrate.typed, None);
+        tabs.activate(0);
+        assert_eq!(tabs.active().calibrate.typed, Some(typed));
+    }
+
+    #[test]
+    fn what_began_on_a_tab_follows_its_id_not_the_active_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        tabs.open(project(dir.path(), "a"));
+        tabs.open(project(dir.path(), "b"));
+        tabs.activate(0);
+        // A Save or a Trace asks a question on tab `a`, a metadata field is typed on `a` ...
+        let a = tabs.active().id;
+        assert!(tabs.is_active_id(a));
+        // ... and tab `b` is shown before the answer or the focus loss comes.
+        tabs.activate(1);
+        assert!(
+            !tabs.is_active_id(a),
+            "text typed on `a` is not written into `b`"
+        );
+        // The dialog still reaches `a`, not the tab that is shown.
+        let reached = tabs.by_id_mut(a).and_then(|t| t.session.as_ref());
+        assert_eq!(reached.unwrap().project().name, "a");
+        // Once `a` is closed, nothing is left to act on.
+        tabs.close(0);
+        assert!(tabs.by_id_mut(a).is_none());
+        assert!(!tabs.is_active_id(a));
+    }
+
+    #[test]
+    fn opening_an_open_project_again_reloads_a_clean_tab_whose_file_changed_and_only_shows_the_rest()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        tabs.open(project(dir.path(), "a"));
+        tabs.open(project(dir.path(), "b"));
+        let a = dir.path().join("a.digiplot");
+        let b = dir.path().join("b.digiplot");
+        let again = |tabs: &Tabs, folder: &Path| tabs.open_again(folder).map(|r| r.unwrap());
+
+        // Not open: nothing to switch to. Open and unchanged: just shown.
+        assert_eq!(again(&tabs, &dir.path().join("nope.digiplot")), None);
+        let shown = again(&tabs, &a).unwrap();
+        assert_eq!((shown.index, shown.reload), (0, false));
+        assert_eq!(shown.id, tabs.get(0).unwrap().id);
+
+        // Another writer changes both folders: the clean tab reloads, the one with unsaved
+        // changes is only shown (its edits are kept).
+        make_dirty(tabs.get_mut(1).unwrap().session.as_mut().unwrap());
+        for folder in [&a, &b] {
+            let mut theirs = Project::open(folder).unwrap();
+            theirs.add_dataset("theirs").unwrap();
+            theirs.save(folder).unwrap();
+        }
+        assert!(again(&tabs, &a).unwrap().reload);
+        assert!(!again(&tabs, &b).unwrap().reload);
+
+        // Reading it again puts the Project as it is on disk in that tab and shows the tab.
+        let (file, project) = ProjectFile::open(&a).unwrap();
+        tabs.reopen(0, Session::new(file, project).unwrap());
+        assert_eq!(tabs.active_index(), 0);
+        assert_eq!(tabs.session().unwrap().project().datasets[0].name, "theirs");
+        assert!(!again(&tabs, &a).unwrap().reload, "up to date now");
+    }
+
+    #[test]
+    fn a_clean_project_changed_on_disk_is_stale_and_one_with_unsaved_changes_never_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = project(dir.path(), "a");
+        let folder = session.folder().to_path_buf();
+        assert!(!session.is_stale().unwrap(), "nothing changed");
+
+        // Another writer saves the folder: a clean tab is stale, so opening it again reloads it.
+        let mut theirs = Project::open(&folder).unwrap();
+        theirs.add_dataset("theirs").unwrap();
+        theirs.save(&folder).unwrap();
+        assert!(session.is_stale().unwrap());
+
+        // With unsaved changes it is only shown, whatever is on disk.
+        make_dirty(&mut session);
+        assert!(!session.is_stale().unwrap());
+    }
+
+    #[test]
+    fn closing_the_active_tab_activates_the_next_one_else_the_previous_and_never_leaves_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        for name in ["a", "b", "c", "d"] {
+            tabs.open(project(dir.path(), name));
+        }
+        assert_eq!(titles(&tabs), ["a", "b", "c", "d"]);
+
+        // A tab before the active one: the active tab is the same, at a lower index.
+        tabs.activate(2);
+        assert_eq!(tabs.close(0).unwrap().title(), "a");
+        assert_eq!(
+            (tabs.active().title(), tabs.active_index()),
+            ("c".into(), 1)
+        );
+        // A tab after it: nothing moves.
+        tabs.close(2);
+        assert_eq!(
+            (tabs.active().title(), tabs.active_index()),
+            ("c".into(), 1)
+        );
+        // The active one: the tab that followed it takes its place.
+        tabs.open(project(dir.path(), "e"));
+        tabs.activate(1);
+        tabs.close(1);
+        assert_eq!(
+            (tabs.active().title(), tabs.active_index()),
+            ("e".into(), 1)
+        );
+        // The last in the row: the one before.
+        tabs.close(1);
+        assert_eq!(
+            (tabs.active().title(), tabs.active_index()),
+            ("b".into(), 0)
+        );
+        // The only tab: an empty one is left (the Start page).
+        let last = tabs.close(0).unwrap();
+        assert_eq!(last.title(), "b");
+        assert_eq!((tabs.len(), tabs.active_index()), (1, 0));
+        assert!(tabs.active().is_empty());
+        assert!(tabs.close(7).is_none(), "no such tab");
+    }
+
+    #[test]
+    fn closing_a_dirty_tab_is_asked_first_and_quitting_asks_about_each_unsaved_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        for name in ["a", "b", "c"] {
+            tabs.open(project(dir.path(), name));
+        }
+        tabs.new_tab();
+        assert!(
+            tabs.unsaved().is_empty(),
+            "nothing to ask: close or quit at once"
+        );
+        assert!(tabs.get(1).unwrap().unsaved().is_none());
+
+        make_dirty(tabs.get_mut(0).unwrap().session.as_mut().unwrap());
+        make_dirty(tabs.get_mut(2).unwrap().session.as_mut().unwrap());
+        // Closing one tab asks only about that tab, and only if it is dirty.
+        let a = tabs.get(0).unwrap().unsaved().unwrap();
+        assert_eq!((a.name.as_str(), a.id), ("a", tabs.get(0).unwrap().id));
+        assert!(a.folder.ends_with("a.digiplot"));
+        assert!(tabs.get(1).unwrap().unsaved().is_none());
+
+        // Quitting asks about each unsaved Project, in tab order, empty tabs left out.
+        let unsaved = tabs.unsaved();
+        assert_eq!(
+            unsaved.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        let mut asked = Vec::new();
+        assert!(confirm_all(&unsaved, |u| {
+            asked.push(u.name.clone());
+            true
+        }));
+        assert_eq!(asked, ["a", "c"], "all agreed: the quit goes on");
+        // The first refusal stops the asking and the quit.
+        let mut asked = Vec::new();
+        assert!(!confirm_all(&unsaved, |u| {
+            asked.push(u.name.clone());
+            false
+        }));
+        assert_eq!(asked, ["a"]);
+        assert!(
+            confirm_all(&[], |_| false),
+            "no unsaved Project: nothing to ask"
+        );
+
+        // Saved, a tab is clean again and is not asked about.
+        {
+            let s = tabs.get_mut(0).unwrap().session.as_mut().unwrap();
+            let project = s.project().clone();
+            s.file.save_checked(&project).unwrap();
+            s.saved = project;
+        }
+        assert_eq!(tabs.unsaved().len(), 1);
+    }
+
+    #[test]
+    fn the_saved_state_lists_the_folders_in_order_and_the_active_one_without_the_start_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        assert_eq!(tabs.saved_state(), (vec![], None));
+        tabs.open(project(dir.path(), "a"));
+        tabs.new_tab();
+        tabs.open(project(dir.path(), "b"));
+        tabs.new_tab();
+        let (folders, active) = tabs.saved_state();
+        assert_eq!(folders.len(), 2, "the empty tabs are not kept");
+        assert!(folders[0].ends_with("a.digiplot") && folders[1].ends_with("b.digiplot"));
+        assert_eq!(active, None, "the Start page is active");
+        tabs.activate(0);
+        assert_eq!(tabs.saved_state().1, Some(folders[0].clone()));
+        assert!(folders.iter().all(|f| f.is_absolute()));
+    }
+
+    #[test]
+    fn restoring_reads_each_project_fresh_from_disk_and_keeps_the_active_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = project(dir.path(), "a");
+        let b = project(dir.path(), "b");
+        let c = project(dir.path(), "c");
+        // `a` was saved with a Dataset, then edited again without saving.
+        a.history
+            .edit(|p| p.add_dataset("saved").map(|_| ()))
+            .unwrap();
+        let saved = a.project().clone();
+        a.file.save_checked(&saved).unwrap();
+        make_dirty(&mut a);
+        let folders = [&a, &b, &c].map(|s| s.folder().to_path_buf());
+
+        let restored = restore(&folders, Some(&folders[1]));
+        assert!(restored.skipped.is_empty());
+        let tabs = restored.tabs;
+        assert_eq!(titles(&tabs), ["a", "b", "c"]);
+        assert_eq!(tabs.active_index(), 1);
+        // The unsaved Dataset is gone; the saved one is there; no undo history, not dirty.
+        let a = tabs.get(0).unwrap().session.as_ref().unwrap();
+        assert_eq!(a.project().datasets.len(), 1);
+        assert_eq!(a.project().datasets[0].name, "saved");
+        assert!(!a.is_dirty() && !a.history.can_undo());
+        // Every restored tab starts in Navigate mode with a fresh selection.
+        assert!(
+            tabs.iter()
+                .all(|t| t.mode == Mode::Navigate && !t.is_dirty())
+        );
+    }
+
+    #[test]
+    fn the_tabs_kept_in_the_settings_come_back_at_the_next_start_less_a_folder_that_is_gone() {
+        use crate::settings::Settings;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut tabs = Tabs::new();
+        for name in ["a", "b", "c"] {
+            tabs.open(project(dir.path(), name));
+        }
+        tabs.new_tab();
+        tabs.activate(1);
+        // The window keeps its tabs and the active one in the Settings, which are saved ...
+        let mut settings = Settings::default();
+        let (folders, active) = tabs.saved_state();
+        assert!(settings.set_open_tabs(folders, active));
+        settings.save(&config).unwrap();
+        // With nothing deleted, the same tab is shown again.
+        let saved = Settings::load(&config);
+        let all = restore(&saved.open_tabs, saved.active_tab.as_deref());
+        assert!(all.skipped.is_empty() && all.tabs.active().title() == "b");
+        // ... the folder of the active tab is deleted before the next start ...
+        std::fs::remove_dir_all(dir.path().join("b.digiplot")).unwrap();
+        let settings = Settings::load(&config);
+        let restored = restore(&settings.open_tabs, settings.active_tab.as_deref());
+        // ... the others come back in order, the Start page tab does not, and a notice says why.
+        assert_eq!(titles(&restored.tabs), ["a", "c"]);
+        assert_eq!(restored.tabs.active().title(), "c", "the last tab is shown");
+        let notice = skipped_notice(&restored.skipped).unwrap();
+        assert!(notice.contains("b.digiplot"), "{notice}");
+    }
+
+    #[test]
+    fn restoring_skips_a_missing_folder_with_a_notice_and_still_opens_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = project(dir.path(), "a");
+        let b = project(dir.path(), "b");
+        let gone = dir.path().join("gone.digiplot");
+        let broken = dir.path().join("broken.digiplot");
+        std::fs::create_dir(&broken).unwrap();
+        let folders = [
+            a.folder().to_path_buf(),
+            gone.clone(),
+            broken.clone(),
+            b.folder().to_path_buf(),
+            a.folder().to_path_buf(),
+        ];
+
+        let restored = restore(&folders, Some(&gone));
+        // The missing and the unreadable folders are skipped, a repeated one opens once.
+        assert_eq!(titles(&restored.tabs), ["a", "b"]);
+        assert_eq!(
+            restored
+                .skipped
+                .iter()
+                .map(|s| &s.folder)
+                .collect::<Vec<_>>(),
+            [&gone, &broken]
+        );
+        assert!(restored.skipped[0].reason.contains("no longer exists"));
+        assert!(restored.skipped[1].reason.contains("project.json"));
+        // The saved active tab was skipped: the last tab is shown.
+        assert_eq!(restored.tabs.active_index(), 1);
+        let notice = skipped_notice(&restored.skipped).unwrap();
+        assert!(
+            notice.starts_with("2 saved tabs were not reopened")
+                && notice.contains("gone.digiplot")
+                && notice.contains("no longer exists"),
+            "{notice}"
+        );
+        let one = skipped_notice(&restored.skipped[..1]).unwrap();
+        assert!(one.starts_with("1 saved tab was not reopened"), "{one}");
+        assert_eq!(skipped_notice(&[]), None);
+
+        // Nothing could be restored: the window starts with its one empty tab.
+        let none = restore(&[gone], None);
+        assert_eq!((none.tabs.len(), none.skipped.len()), (1, 1));
+        assert!(none.tabs.active().is_empty());
+        assert_eq!(restore(&[], None).tabs.len(), 1);
+    }
+}
