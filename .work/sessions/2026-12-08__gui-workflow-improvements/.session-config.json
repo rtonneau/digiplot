@@ -114,6 +114,30 @@
         "ticket": "02-colour-metric-core",
         "commit": "817bca4"
       }
+    },
+    {
+      "at": "2026-12-08T08:45:56.170Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-colour-metric-gui.md",
+        "03-implement/03-colour-metric-gui/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-colour-metric-gui"
+      }
+    },
+    {
+      "at": "2026-12-08T08:52:02.164Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-colour-metric-gui/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-colour-metric-gui",
+        "commit": "2a88b27"
+      }
     }
   ],
   "current_phase": "ship",
