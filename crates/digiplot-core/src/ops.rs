@@ -148,6 +148,11 @@ pub enum Operation {
     SetRotationCorrection {
         on: bool,
     },
+    /// Turn Shared origin (X1 and Y1 at one pixel, each with its own value) on or off. On moves
+    /// Y1 to X1's pixel when both are set; off keeps every position.
+    SetSharedOrigin {
+        on: bool,
+    },
     /// Add an empty Dataset; without `colour` it takes the next unused palette colour.
     AddDataset {
         name: String,
@@ -469,11 +474,29 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
             py,
             value,
         } => {
+            let before = p.calibration.clone();
             p.calibration
                 .set_point(slot, CalibrationPoint { px, py, value })
                 .map_err(|error| cal_error(Some(slot), error))?;
+            // With Shared origin on, X1 and Y1 move together: say so when the other one moved.
+            let partner = match slot {
+                CalibrationSlot::X1 => Some(CalibrationSlot::Y1),
+                CalibrationSlot::Y1 => Some(CalibrationSlot::X1),
+                CalibrationSlot::X2 | CalibrationSlot::Y2 => None,
+            };
+            let moved = |q: &Calibration, s| q.point(s).map(|c| (c.px, c.py));
+            let note = match partner {
+                Some(other)
+                    if p.calibration.shared_origin
+                        && moved(&before, other).is_some()
+                        && moved(&before, other) != moved(&p.calibration, other) =>
+                {
+                    format!("; shared origin: {other} moved to the same pixel")
+                }
+                _ => String::new(),
+            };
             Ok(say(format!(
-                "calibration point {slot} set to ({px}, {py}) = {value}; {}",
+                "calibration point {slot} set to ({px}, {py}) = {value}; {}{note}",
                 calibration_note(&p.calibration)
             )))
         }
@@ -494,6 +517,8 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
             rotation_correction,
         } => {
             let mut next = Calibration::new();
+            // A Figure with Shared origin on keeps it: Y1 then takes X1's pixel.
+            let shared_origin = p.calibration.shared_origin;
             next.x_scale = x_scale.unwrap_or(p.calibration.x_scale);
             next.y_scale = y_scale.unwrap_or(p.calibration.y_scale);
             next.rotation_correction =
@@ -507,11 +532,19 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
                 next.set_point(slot, point)
                     .map_err(|error| cal_error(Some(slot), error))?;
             }
+            let mut note = String::new();
+            if shared_origin {
+                next.set_shared_origin(true)
+                    .map_err(|error| cal_error(Some(CalibrationSlot::Y1), error))?;
+                if next.y1 != Some(y1) {
+                    note = "; shared origin: y1 moved to x1's pixel".to_string();
+                }
+            }
             next.to_value(0.0, 0.0)
                 .map_err(|error| cal_error(None, error))?;
             p.calibration = next;
             Ok(say(format!(
-                "calibration replaced; {}",
+                "calibration replaced; {}{note}",
                 calibration_note(&p.calibration)
             )))
         }
@@ -539,6 +572,15 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
                 .map_err(|error| cal_error(None, error))?;
             Ok(say(format!(
                 "rotation correction {}",
+                if on { "on" } else { "off" }
+            )))
+        }
+        Operation::SetSharedOrigin { on } => {
+            p.calibration
+                .set_shared_origin(on)
+                .map_err(|error| cal_error(None, error))?;
+            Ok(say(format!(
+                "shared origin {}",
                 if on { "on" } else { "off" }
             )))
         }
@@ -859,6 +901,9 @@ pub struct CalibrationState {
     pub x_scale: AxisScale,
     pub y_scale: AxisScale,
     pub rotation_correction: bool,
+    /// X1 and Y1 share one pixel position (each keeps its value).
+    #[serde(default)]
+    pub shared_origin: bool,
     pub x1: Option<CalibrationPoint>,
     pub x2: Option<CalibrationPoint>,
     pub y1: Option<CalibrationPoint>,
@@ -888,6 +933,7 @@ impl CalibrationState {
             x_scale: cal.x_scale,
             y_scale: cal.y_scale,
             rotation_correction: cal.rotation_correction,
+            shared_origin: cal.shared_origin,
             x1: cal.x1,
             x2: cal.x2,
             y1: cal.y1,
@@ -1350,6 +1396,153 @@ mod tests {
     }
 
     #[test]
+    fn shared_origin_toggle_is_one_undo_step() {
+        let mut h = history();
+        for (slot, px, py, value) in [
+            ("x1", 100, 400, 0),
+            ("x2", 300, 400, 10),
+            ("y1", 90, 380, 5),
+            ("y2", 90, 200, 100),
+        ] {
+            run_json(
+                &mut h,
+                json!({"op": "set_calibration_point", "slot": slot, "px": px, "py": py, "value": value}),
+            );
+        }
+        let before = h.project().figures[0].calibration.clone();
+        assert!(!before.shared_origin);
+
+        let on = one_step(&mut h, op(json!({"op": "set_shared_origin", "on": true})));
+        assert!(on.message.contains("shared origin on"), "{}", on.message);
+        let c = h.project().figures[0].calibration.clone();
+        assert!(c.shared_origin);
+        let (x1, y1) = (c.x1.unwrap(), c.y1.unwrap());
+        assert_eq!((y1.px, y1.py), (x1.px, x1.py), "Y1 moved to X1's pixel");
+        assert_eq!((y1.value, x1.value), (5.0, 0.0), "the values stay apart");
+        assert_eq!(c.x2, before.x2);
+        assert_eq!(c.y2, before.y2);
+        assert!(CalibrationState::of(&c).shared_origin);
+
+        // Asking again changes nothing, and adds no step.
+        assert!(!run_json(&mut h, json!({"op": "set_shared_origin", "on": true})).changed);
+
+        // One undo undoes the whole change: the flag and the move.
+        assert!(h.undo());
+        assert_eq!(h.project().figures[0].calibration, before);
+
+        // Off keeps the positions, also in one step.
+        h.redo();
+        one_step(&mut h, op(json!({"op": "set_shared_origin", "on": false})));
+        let off = h.project().figures[0].calibration.clone();
+        assert!(!off.shared_origin);
+        assert_eq!((off.x1, off.y1), (c.x1, c.y1));
+    }
+
+    #[test]
+    fn set_calibration_point_says_when_the_shared_partner_moved() {
+        let mut h = calibrated(); // X1 and Y1 at (100, 400)
+        // Without Shared origin: no note, Y1 stays.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x1", "px": 110, "py": 410, "value": 0}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+        assert_eq!(h.project().figures[0].calibration.y1.unwrap().px, 100.0);
+        run_json(&mut h, json!({"op": "set_shared_origin", "on": true}));
+        // X1 moved: Y1 followed.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x1", "px": 120, "py": 420, "value": 0}),
+        );
+        assert!(
+            o.message
+                .contains("shared origin: y1 moved to the same pixel"),
+            "{}",
+            o.message
+        );
+        // Y1 moved: X1 followed.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "y1", "px": 130, "py": 430, "value": 0}),
+        );
+        assert!(
+            o.message
+                .contains("shared origin: x1 moved to the same pixel"),
+            "{}",
+            o.message
+        );
+        // X2 has no partner; X1 set to where Y1 already is moves nothing.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x2", "px": 310, "py": 400, "value": 10}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x1", "px": 130, "py": 430, "value": 1}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+    }
+
+    #[test]
+    fn shared_origin_is_refused_when_it_would_break_the_calibration() {
+        let mut h = history();
+        for (slot, px, py, value) in [
+            ("x1", 100, 200, 0),
+            ("x2", 300, 400, 10),
+            ("y1", 90, 380, 5),
+            ("y2", 90, 200, 100),
+        ] {
+            run_json(
+                &mut h,
+                json!({"op": "set_calibration_point", "slot": slot, "px": px, "py": py, "value": value}),
+            );
+        }
+        // Y1 would land on Y2's pixel row.
+        let err = refused(&mut h, op(json!({"op": "set_shared_origin", "on": true})));
+        assert!(err.to_string().contains("different pixel"), "{err}");
+    }
+
+    #[test]
+    fn set_calibration_keeps_shared_origin_and_aligns_y1() {
+        let mut h = calibrated();
+        run_json(&mut h, json!({"op": "set_shared_origin", "on": true}));
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration",
+                "x1": {"px": 50, "py": 300, "value": 1},
+                "x2": {"px": 250, "py": 300, "value": 11},
+                "y1": {"px": 40, "py": 290, "value": 2},
+                "y2": {"px": 50, "py": 100, "value": 99}}),
+        );
+        assert!(
+            o.message.contains("shared origin: y1 moved to x1's pixel"),
+            "{}",
+            o.message
+        );
+        // Points that already share the pixel need no note.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration",
+                "x1": {"px": 50, "py": 300, "value": 1},
+                "x2": {"px": 250, "py": 300, "value": 11},
+                "y1": {"px": 50, "py": 300, "value": 2},
+                "y2": {"px": 50, "py": 100, "value": 99}}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+        let c = &h.project().figures[0].calibration;
+        assert!(c.shared_origin);
+        assert_eq!(
+            c.y1,
+            Some(CalibrationPoint {
+                px: 50.0,
+                py: 300.0,
+                value: 2.0
+            })
+        );
+    }
+
+    #[test]
     fn rotation_correction_is_refused_when_it_would_break_the_calibration() {
         let mut h = history();
         // X points at one pixel along x with rotation correction off cannot exist; build parallel
@@ -1715,6 +1908,7 @@ mod tests {
                 "x_scale": "log10", "y_scale": null, "rotation_correction": true}),
             json!({"op": "set_axis_scales", "x_scale": "linear", "y_scale": null}),
             json!({"op": "set_rotation_correction", "on": false}),
+            json!({"op": "set_shared_origin", "on": true}),
             json!({"op": "add_dataset", "name": "OH", "colour": "#e6194b"}),
             json!({"op": "add_dataset", "name": "OH", "colour": [1, 2, 3]}),
             json!({"op": "add_dataset", "name": "OH", "colour": null}),

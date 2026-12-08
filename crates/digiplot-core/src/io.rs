@@ -1350,6 +1350,33 @@ mod tests {
     }
 
     #[test]
+    fn shared_origin_is_stored_per_figure_and_absent_means_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut p, folder) = sample(tmp.path());
+        let figure = &mut p.figures[0];
+        figure
+            .calibration
+            .set_point(X1, cp(5.0, 25.0, 0.0))
+            .unwrap();
+        figure.calibration.set_shared_origin(true).unwrap();
+        p.save(&folder).unwrap();
+        let text = fs::read_to_string(figure_folder(&p, &folder).join("figure.json")).unwrap();
+        assert!(text.contains("\"shared_origin\": true"), "{text}");
+        assert_eq!(Project::open(&folder).unwrap(), p);
+
+        // Off is not written, and a file without the field opens with it off.
+        p.figures[0].calibration.set_shared_origin(false).unwrap();
+        p.save(&folder).unwrap();
+        let text = fs::read_to_string(figure_folder(&p, &folder).join("figure.json")).unwrap();
+        assert!(!text.contains("shared_origin"), "{text}");
+        assert!(
+            !Project::open(&folder).unwrap().figures[0]
+                .calibration
+                .shared_origin
+        );
+    }
+
+    #[test]
     fn create_save_open_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut p, folder) = sample(tmp.path());

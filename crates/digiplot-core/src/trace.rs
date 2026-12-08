@@ -1382,6 +1382,7 @@ mod tests {
                 value: 100.0,
             }),
             rotation_correction: false,
+            shared_origin: false,
         }
     }
 

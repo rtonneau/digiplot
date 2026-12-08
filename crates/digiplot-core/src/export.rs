@@ -768,6 +768,19 @@ mod tests {
     }
 
     #[test]
+    fn shared_origin_export_is_unchanged_for_the_same_four_points() {
+        let mut off = figure();
+        // X1 and Y1 at one pixel, as a shared origin has them.
+        off.calibration
+            .set_point(Y1, cp(100.0, 420.0, 0.01))
+            .unwrap();
+        let mut on = off.clone();
+        on.calibration.set_shared_origin(true).unwrap();
+        assert!(on.calibration.shared_origin);
+        assert_eq!(export_wpd(&on).unwrap(), export_wpd(&off).unwrap());
+    }
+
+    #[test]
     fn export_matches_the_project_values() {
         let p = figure();
         let v: Value = serde_json::from_str(&export_wpd(&p).unwrap()).unwrap();

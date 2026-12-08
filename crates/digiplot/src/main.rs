@@ -48,7 +48,7 @@ use digiplot_core::{ColourMetric, Metadata, TraceKind, ZoneMode, ZoneStamp, rast
 use settings::{CsvLayoutSetting, MarkerSize, Settings};
 use state::{
     Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, SidePanel,
-    slot_name,
+    run_slot_name, slot_name,
 };
 use tabs::{Opened, Session, Tab, Tabs, Unsaved};
 use view::{
@@ -867,19 +867,24 @@ impl App {
             Some(slot) => {
                 let zoom = self.session().map_or(1.0, |s| s.view.zoom());
                 let alt = self.alt;
-                state::snap_calibration(slot, at, zoom, alt, self.axes())
+                if self.tab().calibrate.shared && slot == CalibrationSlot::X1 {
+                    state::snap_shared_calibration(at, zoom, alt, self.axes())
+                } else {
+                    state::snap_calibration(slot, at, zoom, alt, self.axes())
+                }
             }
             None => at,
         };
         match self.tab_mut().calibrate.place(at) {
             Ok(slot) => {
+                let shared = self.tab().calibrate.shared;
                 let message = match self.tab().calibrate.next_slot() {
                     Some(next) => format!(
                         "{} placed at px {:.1}, py {:.1}. Next: click {}. Esc takes the last one back.",
-                        slot_name(slot),
+                        run_slot_name(slot, shared),
                         at.0,
                         at.1,
-                        slot_name(next)
+                        run_slot_name(next, shared)
                     ),
                     None => {
                         self.focus_cal_value = true;
@@ -887,7 +892,7 @@ impl App {
                         self.side_panel = Some(SidePanel::Calibration);
                         format!(
                             "{} placed at px {:.1}, py {:.1}. Type the four values (Enter moves on), then Apply.",
-                            slot_name(slot),
+                            run_slot_name(slot, shared),
                             at.0,
                             at.1
                         )
@@ -928,7 +933,11 @@ impl App {
         };
         self.tab_mut().calibrate.recalibrate(&cal);
         self.force_cal_values = true;
-        self.info("Recalibrate: click X1, X2, Y1 and Y2 in turn. Esc takes the last one back.");
+        self.info(if cal.shared_origin {
+            "Recalibrate: click X1/Y1, X2 and Y2 in turn. Esc takes the last one back."
+        } else {
+            "Recalibrate: click X1, X2, Y1 and Y2 in turn. Esc takes the last one back."
+        });
     }
 
     /// Apply the four typed values: with a run, all four points (the pending positions) in one
@@ -1014,6 +1023,21 @@ impl App {
             let axis = if x_axis { "x" } else { "y" };
             let kind = if log { "log10" } else { "linear" };
             self.info(format!("The {axis} axis is {kind}."));
+        }
+    }
+
+    /// The "X1 = Y1 (shared origin)" checkbox: one Figure edit, so one undo step; on moves Y1 to
+    /// X1's pixel, off keeps the positions. A run's click order changes with it.
+    fn set_shared_origin(&mut self, on: bool) {
+        if self.edit(|p| p.calibration.set_shared_origin(on)).is_some() {
+            if let Some(cal) = self.figure().map(|p| p.calibration.clone()) {
+                self.tab_mut().calibrate.shared_origin_changed(&cal);
+            }
+            self.info(if on {
+                "Shared origin is on: X1 and Y1 share one pixel, with separate values."
+            } else {
+                "Shared origin is off."
+            });
         }
     }
 
@@ -1608,9 +1632,10 @@ impl App {
     /// run over an existing Calibration (the first one has nothing to go back to).
     fn escape_run(&mut self) {
         if let Some(slot) = self.tab_mut().calibrate.step_back() {
+            let shared = self.tab().calibrate.shared;
             self.info(format!(
                 "{} taken back: click the image to place it again.",
-                slot_name(slot)
+                run_slot_name(slot, shared)
             ));
             return;
         }
@@ -1933,7 +1958,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => {
-            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
+            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (with Shared origin: X1/Y1, X2 and Y2; Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
         }
         state::Mode::Pick => {
             "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
@@ -2037,26 +2062,39 @@ fn crosses(p: &Figure, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) ->
     let moving = drag.moving_cross();
     let mut out = Vec::new();
     for slot in SLOTS {
+        // With Shared origin on and X1 set, X1 and Y1 are drawn as one cross, tagged X1/Y1.
+        if state::shared_cross(cal) && slot == CalibrationSlot::Y1 {
+            continue;
+        }
         if let Some(pt) = cal.point(slot) {
             let (x, y) = match moving {
                 Some((s, at)) if s == slot => at,
                 _ => (pt.px, pt.py),
             };
+            let tag = match (state::shared_cross(cal), slot, cal.y1) {
+                (true, CalibrationSlot::X1, Some(y1)) => format!(
+                    "X1/Y1 = {} / {}",
+                    format_value(pt.value),
+                    format_value(y1.value)
+                ),
+                _ => format!("{} = {}", slot_name(slot), format_value(pt.value)),
+            };
             out.push(CalCross {
                 x: x as f32,
                 y: y as f32,
-                tag: format!("{} = {}", slot_name(slot), format_value(pt.value)).into(),
+                tag: tag.into(),
                 pending: false,
                 x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
             });
         }
     }
     if mode == state::Mode::Calibrate && calibrate.run {
-        for (slot, (x, y)) in SLOTS.into_iter().zip(calibrate.pending.iter().copied()) {
+        let slots = state::run_slots(calibrate.shared);
+        for (slot, (x, y)) in slots.iter().copied().zip(calibrate.pending.iter().copied()) {
             out.push(CalCross {
                 x: x as f32,
                 y: y as f32,
-                tag: format!("{} ?", slot_name(slot)).into(),
+                tag: format!("{} ?", run_slot_name(slot, calibrate.shared)).into(),
                 pending: true,
                 x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
             });
@@ -2070,18 +2108,22 @@ fn calibration_prompt(app: &App, p: &Figure) -> String {
     if app.tab().mode == state::Mode::Calibrate && cal.run {
         return match cal.next_slot() {
             Some(slot) => format!(
-                "Click the image to place {} ({} of 4 placed). Esc takes the last one back.",
-                slot_name(slot),
-                cal.pending.len()
+                "Click the image to place {} ({} of {} placed). Esc takes the last one back.",
+                run_slot_name(slot, cal.shared),
+                cal.pending.len(),
+                state::run_slots(cal.shared).len()
             ),
-            None => "All four placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
+            None => "All placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
                 .into(),
         };
     }
     match state::point_count(&p.calibration) {
+        0 if p.calibration.shared_origin => {
+            "Choose Calibrate, then click X1/Y1, X2 and Y2 on the image.".into()
+        }
         0 => "Choose Calibrate, then click X1, X2, Y1 and Y2 on the image.".into(),
         4 => {
-            "Drag a cross to move it, or edit a value and Apply. Recalibrate places all four again."
+            "Drag a cross to move it, or edit a value and Apply. Recalibrate places the points again."
                 .into()
         }
         _ => "Calibration incomplete: click Recalibrate to place all four points.".into(),
@@ -2477,19 +2519,30 @@ fn push(ui: &AppWindow, app: &mut App) {
     // Calibration panel: during a run the pending positions, else the Calibration's.
     let calibrating = tab.mode == state::Mode::Calibrate;
     let run = calibrating && tab.calibrate.run;
+    let shared_run = run && tab.calibrate.shared;
     let slots = SLOTS
         .iter()
         .enumerate()
         .map(|(i, slot)| SlotItem {
             name: slot_name(*slot).into(),
-            text: match (run, tab.calibrate.pending.get(i)) {
+            text: match (
+                run,
+                // With Shared origin the run has no Y1 click: Y1 reads X1's.
+                tab.calibrate
+                    .pending
+                    .get(if shared_run { [0, 1, 0, 2][i] } else { i }),
+            ) {
                 (true, Some((x, y))) => format!("px {x:.1}, py {y:.1} (pending)"),
                 (true, None) => "click to place".into(),
                 (false, _) => state::slot_text(&p.calibration, *slot),
             }
             .into(),
             current: if run {
-                tab.calibrate.next_slot() == Some(*slot)
+                let next = tab.calibrate.next_slot();
+                next == Some(*slot)
+                    || (shared_run
+                        && next == Some(CalibrationSlot::X1)
+                        && *slot == CalibrationSlot::Y1)
             } else {
                 (calibrating || tab.mode == state::Mode::Navigate)
                     && tab.calibrate.slot == Some(*slot)
@@ -2512,6 +2565,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_x_log(p.calibration.x_scale == AxisScale::Log10);
     ui.set_y_log(p.calibration.y_scale == AxisScale::Log10);
     ui.set_rotation_correction(p.calibration.rotation_correction);
+    ui.set_shared_origin(p.calibration.shared_origin);
     ui.set_cal_status(state::calibration_status(&p.calibration).into());
 
     // Datasets and point list.
@@ -3695,6 +3749,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_cal_scale(move |x_axis, log| c.update(move |_, app| app.set_scale(x_axis, log)));
     let c = ctx.clone();
     ui.on_cal_rotation(move |on| c.update(move |_, app| app.set_rotation_correction(on)));
+    let c = ctx.clone();
+    ui.on_cal_shared_origin(move |on| c.update(move |_, app| app.set_shared_origin(on)));
     let c = ctx.clone();
     ui.on_dataset_select(move |i| {
         if let Ok(i) = usize::try_from(i) {

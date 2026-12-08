@@ -798,6 +798,7 @@ export component AppWindow inherits Window {
     in-out property <bool> x-log;
     in-out property <bool> y-log;
     in-out property <bool> rotation-correction;
+    in-out property <bool> shared-origin;
     in property <string> cal-status;
 
     // Datasets and point list.
@@ -923,6 +924,7 @@ export component AppWindow inherits Window {
     callback cal-recalibrate();
     callback cal-scale(x-axis: bool, log: bool);
     callback cal-rotation(on: bool);
+    callback cal-shared-origin(on: bool);
     callback dataset-select(index: int);
     callback tree-select(row: int);
     callback dataset-add(name: string);
@@ -1554,6 +1556,12 @@ export component AppWindow inherits Window {
                                                         checked <=> root.y-log;
                                                         toggled => { root.cal-scale(false, self.checked); }
                                                     }
+                                                }
+                                                CheckBox {
+                                                    text: "X1 = Y1 (shared origin)";
+                                                    enabled: root.has-project;
+                                                    checked <=> root.shared-origin;
+                                                    toggled => { root.cal-shared-origin(self.checked); }
                                                 }
                                                 CheckBox {
                                                     text: "Correct rotation";

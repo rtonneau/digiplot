@@ -158,6 +158,33 @@ pub fn slot_name(slot: CalibrationSlot) -> &'static str {
     }
 }
 
+/// The Calibration points a run places, in click order: X1, X2, Y1, Y2, or with Shared origin on
+/// X1 (it places Y1 too), X2, Y2.
+pub fn run_slots(shared: bool) -> &'static [CalibrationSlot] {
+    if shared { &RUN_SLOTS_SHARED } else { &SLOTS }
+}
+
+const RUN_SLOTS_SHARED: [CalibrationSlot; 3] = [
+    CalibrationSlot::X1,
+    CalibrationSlot::X2,
+    CalibrationSlot::Y2,
+];
+
+/// How a run names the point a click places: `X1/Y1` for the shared click, else the slot's name.
+pub fn run_slot_name(slot: CalibrationSlot, shared: bool) -> &'static str {
+    if shared && slot == CalibrationSlot::X1 {
+        "X1/Y1"
+    } else {
+        slot_name(slot)
+    }
+}
+
+/// X1 and Y1 are drawn and hit as one cross: Shared origin is on and X1 is set (without X1, Y1
+/// stands alone, so it can still be seen and moved).
+pub fn shared_cross(cal: &Calibration) -> bool {
+    cal.shared_origin && cal.x1.is_some()
+}
+
 /// How many of the four Calibration points are set.
 pub fn point_count(cal: &Calibration) -> usize {
     SLOTS.iter().filter(|s| cal.point(**s).is_some()).count()
@@ -175,8 +202,8 @@ pub fn value_texts(cal: &Calibration) -> [String; 4] {
 
 /// Calibrate mode: the Calibration run and the Calibration cross selected for the arrow keys.
 ///
-/// A run is the four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of their
-/// four typed values. Until Apply the placed positions are `pending` and not in the Figure, so
+/// A run is the four clicks that place X1, X2, Y1 and Y2 in that order (three with Shared origin
+/// on: X1/Y1, X2, Y2), then one Apply of their four typed values. Until Apply the placed positions are `pending` and not in the Figure, so
 /// a refused Apply leaves the Figure and the run as they were. Without a run, the Calibration
 /// is only edited in place: a cross is dragged or nudged, or the four values are re-typed.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -185,8 +212,12 @@ pub struct Calibrate {
     pub slot: Option<CalibrationSlot>,
     /// A run is active: the clicks place the pending positions.
     pub run: bool,
-    /// Image pixels clicked so far in this run, in X1, X2, Y1, Y2 order (at most four).
+    /// Image pixels clicked so far in this run, in [`run_slots`] order (at most four; three with
+    /// Shared origin).
     pub pending: Vec<(f64, f64)>,
+    /// The Figure's Shared origin: it sets the run's click order. Kept in step with the Figure by
+    /// every method that takes its Calibration, and by [`Self::shared_origin_changed`].
+    pub shared: bool,
     /// The texts the four value fields start with: the current values (empty if not set).
     pub values: [String; 4],
     /// What the user typed in the four value fields and has not applied: kept here, per tab, so
@@ -202,9 +233,19 @@ impl Calibrate {
             slot: None,
             run: point_count(cal) == 0,
             pending: Vec::new(),
+            shared: cal.shared_origin,
             values: value_texts(cal),
             typed: None,
         }
+    }
+
+    /// Shared origin was turned on or off: a run's click order changes, so its pending positions
+    /// are dropped (the Figure's own Calibration is not touched).
+    pub fn shared_origin_changed(&mut self, cal: &Calibration) {
+        if self.shared != cal.shared_origin {
+            self.pending.clear();
+        }
+        self.shared = cal.shared_origin;
     }
 
     /// The four texts the value fields show: what was typed and not applied, else the run's start
@@ -228,6 +269,7 @@ impl Calibrate {
         self.slot = None;
         self.run = true;
         self.pending.clear();
+        self.shared = cal.shared_origin;
         self.values = value_texts(cal);
         self.typed = None;
     }
@@ -236,6 +278,7 @@ impl Calibrate {
     pub fn cancel_run(&mut self, cal: &Calibration) {
         self.run = false;
         self.pending.clear();
+        self.shared = cal.shared_origin;
         self.values = value_texts(cal);
         self.typed = None;
     }
@@ -249,7 +292,7 @@ impl Calibrate {
     /// The slot the next click places; `None` outside a run or once all four are placed.
     pub fn next_slot(&self) -> Option<CalibrationSlot> {
         if self.run {
-            SLOTS.get(self.pending.len()).copied()
+            run_slots(self.shared).get(self.pending.len()).copied()
         } else {
             None
         }
@@ -263,7 +306,7 @@ impl Calibrate {
             );
         }
         let Some(slot) = self.next_slot() else {
-            return Err("All four points are placed: type their values, then Apply.".into());
+            return Err("All points are placed: type the four values, then Apply.".into());
         };
         self.pending.push(at);
         Ok(slot)
@@ -272,7 +315,7 @@ impl Calibrate {
     /// Take back the last pending position; the slot it was for.
     pub fn step_back(&mut self) -> Option<CalibrationSlot> {
         self.pending.pop()?;
-        SLOTS.get(self.pending.len()).copied()
+        run_slots(self.shared).get(self.pending.len()).copied()
     }
 
     /// After an undo or redo: the pending positions are dropped, and a run goes on only while the
@@ -280,6 +323,7 @@ impl Calibrate {
     pub fn after_history(&mut self, cal: &Calibration) {
         self.pending.clear();
         self.run = point_count(cal) == 0;
+        self.shared = cal.shared_origin;
         self.values = value_texts(cal);
         self.typed = None;
         if self.slot.is_some_and(|s| cal.point(s).is_none()) {
@@ -291,7 +335,7 @@ impl Calibrate {
     /// outside one (the values change in place).
     pub fn can_apply(&self, cal: &Calibration) -> bool {
         if self.run {
-            self.pending.len() == SLOTS.len()
+            self.pending.len() == run_slots(self.shared).len()
         } else {
             point_count(cal) == SLOTS.len()
         }
@@ -304,13 +348,21 @@ impl Calibrate {
     pub fn apply(&self, base: &Calibration, texts: &[String; 4]) -> Result<Calibration, String> {
         let mut positions = [(0.0, 0.0); 4];
         if self.run {
-            if self.pending.len() < SLOTS.len() {
+            let needed = run_slots(self.shared).len();
+            if self.pending.len() < needed {
+                let all = if self.shared { "three" } else { "four" };
                 return Err(format!(
-                    "Place all four points first: {} of 4 placed.",
+                    "Place all {all} points first: {} of {needed} placed.",
                     self.pending.len()
                 ));
             }
-            positions.copy_from_slice(&self.pending[..SLOTS.len()]);
+            if self.shared {
+                // X1/Y1, X2, Y2: the first click is both X1 and Y1.
+                let p = &self.pending;
+                positions = [p[0], p[1], p[0], p[2]];
+            } else {
+                positions.copy_from_slice(&self.pending[..SLOTS.len()]);
+            }
         } else {
             for (at, slot) in positions.iter_mut().zip(SLOTS) {
                 let p = base.point(slot).ok_or_else(|| {
@@ -351,7 +403,8 @@ impl Calibrate {
 /// Where a Calibration click at image pixel `at` places `slot`: on the nearest detected tick
 /// within [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image pixel), unless `alt` is
 /// held or nothing is detected. Only the coordinate the slot reads moves (X1 and X2 read pixel x,
-/// Y1 and Y2 read pixel y); the other keeps where the user clicked.
+/// Y1 and Y2 read pixel y); the other keeps where the user clicked. The shared click of a run
+/// with Shared origin on is [`snap_shared_calibration`].
 pub fn snap_calibration(
     slot: CalibrationSlot,
     at: (f64, f64),
@@ -636,6 +689,19 @@ pub fn hit_point(
         .or_else(|| nearest(&mut (0..n).filter(|d| Some(*d) != active)))
 }
 
+/// Where the shared X1/Y1 click at image pixel `at` goes: x snaps as X1's does (to an X tick), y as
+/// Y1's does (to a Y tick).
+pub fn snap_shared_calibration(
+    at: (f64, f64),
+    zoom: f64,
+    alt: bool,
+    axes: Option<&DetectedAxes>,
+) -> (f64, f64) {
+    let x = snap_calibration(CalibrationSlot::X1, at, zoom, alt, axes).0;
+    let y = snap_calibration(CalibrationSlot::Y1, at, zoom, alt, axes).1;
+    (x, y)
+}
+
 /// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the
 /// nearest; of crosses equally near, the later slot).
 pub fn hit_cross(
@@ -646,6 +712,10 @@ pub fn hit_cross(
 ) -> Option<CalibrationSlot> {
     let mut best: Option<(CalibrationSlot, f64)> = None;
     for slot in SLOTS {
+        // With Shared origin on and X1 set, X1 and Y1 are one cross, and it is X1.
+        if shared_cross(cal) && slot == CalibrationSlot::Y1 {
+            continue;
+        }
         if let Some(p) = cal.point(slot) {
             let dist = distance(view.image_to_screen(p.px, p.py), at);
             if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
@@ -2702,6 +2772,231 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `figure()` with Shared origin on (its X1 and Y1 already share the pixel (100, 400)).
+    fn shared_figure() -> Figure {
+        let mut p = figure();
+        p.calibration.set_shared_origin(true).unwrap();
+        p
+    }
+
+    #[test]
+    fn shared_origin_run_is_three_clicks_then_apply() {
+        let mut shared = Calibration::new();
+        shared.set_shared_origin(true).unwrap();
+        let mut cal = Calibrate::start(&shared);
+        assert!(cal.run && cal.shared);
+        assert_eq!(run_slots(true), [X1, X2, Y2]);
+        assert_eq!(cal.next_slot(), Some(X1));
+        assert_eq!(run_slot_name(X1, true), "X1/Y1");
+        assert_eq!(run_slot_name(X1, false), "X1");
+        assert_eq!(run_slot_name(Y2, true), "Y2");
+        assert!(!cal.can_apply(&shared));
+        assert_eq!(cal.place((100.0, 400.0)), Ok(X1));
+        assert_eq!(cal.place((500.0, 400.0)), Ok(X2));
+        assert_eq!(cal.next_slot(), Some(Y2));
+        assert!(cal.apply(&shared, &texts(["0", "100", "0", "30"])).is_err());
+        assert_eq!(cal.place((100.0, 100.0)), Ok(Y2));
+        assert_eq!(cal.next_slot(), None);
+        assert!(cal.place((1.0, 1.0)).unwrap_err().contains("All points"));
+        assert_eq!(cal.pending.len(), 3);
+        assert!(cal.can_apply(&shared));
+
+        // Four typed values: X1 and Y1 at one pixel, each with its own value.
+        let built = cal
+            .apply(&shared, &texts(["0", "100", "-5", "30"]))
+            .expect("a usable Calibration");
+        assert!(built.shared_origin);
+        assert_eq!(built.point(X1), Some(cp(100.0, 400.0, 0.0)));
+        assert_eq!(built.point(Y1), Some(cp(100.0, 400.0, -5.0)));
+        assert_eq!(built.point(X2), Some(cp(500.0, 400.0, 100.0)));
+        assert_eq!(built.point(Y2), Some(cp(100.0, 100.0, 30.0)));
+
+        // The same four points a four-click run places map pixels to the same values.
+        let mut four = Calibrate::start(&Calibration::new());
+        for at in [
+            (100.0, 400.0),
+            (500.0, 400.0),
+            (100.0, 400.0),
+            (100.0, 100.0),
+        ] {
+            four.place(at).unwrap();
+        }
+        let plain = four
+            .apply(&Calibration::new(), &texts(["0", "100", "-5", "30"]))
+            .unwrap();
+        for at in [(100.0, 400.0), (250.0, 250.0), (500.0, 100.0)] {
+            assert_eq!(built.to_value(at.0, at.1), plain.to_value(at.0, at.1));
+        }
+
+        // Esc takes the last click back, then the shared one.
+        assert_eq!(cal.step_back(), Some(Y2));
+        assert_eq!(cal.step_back(), Some(X2));
+        assert_eq!(cal.step_back(), Some(X1));
+        assert_eq!(cal.step_back(), None);
+    }
+
+    #[test]
+    fn shared_origin_run_goes_through_history_in_one_step() {
+        let mut history = History::new(Project::new("fig"));
+        history
+            .edit_figure(0, |p| {
+                p.calibration
+                    .set_shared_origin(true)
+                    .map_err(ProjectError::from)
+            })
+            .unwrap();
+        let before = history.project().figures[0].calibration.clone();
+        let mut cal = Calibrate::start(&before);
+        for at in [(100.0, 400.0), (500.0, 400.0), (100.0, 100.0)] {
+            cal.place(at).unwrap();
+        }
+        let built = cal.apply(&before, &texts(["0", "100", "0", "30"])).unwrap();
+        history
+            .edit_figure(0, |p| {
+                p.calibration = built.clone();
+                Ok::<_, ProjectError>(())
+            })
+            .unwrap();
+        assert!(history.project().figures[0].calibration.is_complete());
+        assert!(history.undo());
+        assert_eq!(history.project().figures[0].calibration, before);
+    }
+
+    #[test]
+    fn shared_origin_toggle_mid_run_drops_pending_and_changes_the_order() {
+        let mut cal = Calibrate::start(&Calibration::new());
+        cal.place((1.0, 1.0)).unwrap();
+        cal.place((2.0, 2.0)).unwrap();
+        let mut on = Calibration::new();
+        on.set_shared_origin(true).unwrap();
+        cal.shared_origin_changed(&on);
+        assert!(cal.run && cal.pending.is_empty() && cal.shared);
+        assert_eq!(cal.next_slot(), Some(X1));
+        cal.place((1.0, 1.0)).unwrap();
+        cal.place((2.0, 2.0)).unwrap();
+        assert_eq!(cal.next_slot(), Some(Y2));
+        // The same setting again keeps the clicks.
+        cal.shared_origin_changed(&on);
+        assert_eq!(cal.pending.len(), 2);
+        // After an undo the run follows the Figure.
+        cal.after_history(&Calibration::new());
+        assert!(!cal.shared && cal.pending.is_empty());
+    }
+
+    #[test]
+    fn shared_origin_one_cross_and_a_drag_moves_x1_and_y1_together() {
+        let p = shared_figure();
+        let mut v = view();
+        // X1 and Y1 are one cross: a press on it is always X1.
+        assert_eq!(
+            hit_cross(&p.calibration, &v, screen(&v, 100.0, 400.0), 1.0),
+            Some(X1)
+        );
+        assert_eq!(
+            hit_cross(&figure().calibration, &v, screen(&v, 100.0, 400.0), 1.0),
+            Some(Y1),
+            "without Shared origin the later slot wins, as before"
+        );
+        let s = scene(Mode::Calibrate, &v, &p);
+        let on = screen(&v, 100.0, 400.0);
+        let (mut d, action) = Drag::press(&s, false, BUTTON_LEFT, on);
+        assert_eq!(action, Action::SelectSlot(X1));
+        let to = screen(&v, 130.0, 380.0);
+        d.moved(&mut v, to);
+        let to_image = match d
+            .release(&scene(Mode::Calibrate, &v, &p), BUTTON_LEFT, to)
+            .1
+        {
+            Action::MoveCross { slot: X1, to } => to,
+            other => panic!("{other:?}"),
+        };
+        assert!((to_image.0 - 130.0).abs() < 1e-9 && (to_image.1 - 380.0).abs() < 1e-9);
+
+        // What the window then does (`move_cross`): one Figure edit, one undo step.
+        let mut history = History::new(Project::new("fig"));
+        history
+            .edit_figure(0, |q| {
+                q.calibration = p.calibration.clone();
+                Ok::<_, ProjectError>(())
+            })
+            .unwrap();
+        let old = p.calibration.point(X1).unwrap();
+        let point = CalibrationPoint {
+            px: to_image.0,
+            py: to_image.1,
+            value: old.value,
+        };
+        history
+            .edit_figure(0, |q| {
+                q.calibration
+                    .set_point(X1, point)
+                    .map_err(ProjectError::from)
+            })
+            .unwrap();
+        let c = &history.project().figures[0].calibration;
+        assert_eq!(c.point(X1), Some(cp(130.0, 380.0, 0.0)));
+        assert_eq!(c.point(Y1), Some(cp(130.0, 380.0, 0.0)));
+        assert_eq!(c.point(X2), p.calibration.point(X2));
+        // Their values stay separate.
+        history
+            .edit_figure(0, |q| {
+                q.calibration
+                    .set_point(Y1, cp(130.0, 380.0, 7.0))
+                    .map_err(ProjectError::from)
+            })
+            .unwrap();
+        let c = &history.project().figures[0].calibration;
+        assert_eq!(c.point(X1).unwrap().value, 0.0);
+        assert_eq!(c.point(Y1).unwrap().value, 7.0);
+        assert!(history.undo());
+        assert_eq!(
+            history.project().figures[0].calibration.point(Y1),
+            Some(cp(130.0, 380.0, 0.0))
+        );
+        assert!(history.undo());
+        assert_eq!(
+            history.project().figures[0].calibration.point(Y1),
+            Some(cp(100.0, 400.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn shared_origin_click_snaps_x_like_x1_and_y_like_y1() {
+        let axes = ticks(); // x ticks 100.5, 200.5; y ticks 50.5, 250.5
+        assert_eq!(
+            snap_shared_calibration((101.0, 252.0), 1.0, false, Some(&axes)),
+            (100.5, 250.5)
+        );
+        // Each axis snaps on its own: a click far from a Y tick only snaps x.
+        assert_eq!(
+            snap_shared_calibration((101.0, 150.0), 1.0, false, Some(&axes)),
+            (100.5, 150.0)
+        );
+        assert_eq!(
+            snap_shared_calibration((101.0, 252.0), 1.0, true, Some(&axes)),
+            (101.0, 252.0),
+            "Alt keeps the click"
+        );
+        assert_eq!(
+            snap_shared_calibration((101.0, 252.0), 1.0, false, None),
+            (101.0, 252.0)
+        );
+    }
+
+    #[test]
+    fn shared_origin_y1_alone_is_drawn_and_hit_while_x1_is_missing() {
+        let v = view();
+        let mut cal = Calibration::new();
+        cal.set_shared_origin(true).unwrap();
+        cal.set_point(Y1, cp(100.0, 400.0, 0.0)).unwrap();
+        assert!(!shared_cross(&cal));
+        assert_eq!(hit_cross(&cal, &v, screen(&v, 100.0, 400.0), 1.0), Some(Y1));
+        // With X1 set the two are one cross, hit as X1.
+        cal.set_point(X1, cp(100.0, 400.0, 0.0)).unwrap();
+        assert!(shared_cross(&cal));
+        assert_eq!(hit_cross(&cal, &v, screen(&v, 100.0, 400.0), 1.0), Some(X1));
     }
 
     #[test]
