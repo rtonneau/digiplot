@@ -5,24 +5,28 @@
 //! and its listener thread hands each request to the UI thread (`slint::invoke_from_event_loop`),
 //! which runs [`dispatch`] on the window's tabs, follows the [`Change`], refreshes the window and
 //! sends the reply back. A request acts on the Project of the tab it names (`project`, a Project
-//! folder), else on the active tab's (an empty tab, the Start page, has none). A request on a
+//! folder), else on the active tab's (an empty tab, the Start page, has none), and, when it works
+//! on one Figure, on the Figure it names (`figure`, an index or a slug), else on the Figure the tab
+//! shows. A named Figure is acted on without being shown: the tab keeps showing the Figure it
+//! showed, whatever the request. A request on a
 //! background tab goes to that tab's History without showing it; a folder no tab holds is an error
 //! that lists the open tabs. A change goes through the tab's History exactly as a user's edit: one
 //! undo step that Ctrl+Z takes back (once the tab is shown), and the Project is unsaved until the
 //! agent's `save` or the user's Save. Opening a Project is opening a tab, as the user's Open does:
 //! it fills the active tab when that is empty, else a new tab, and a Project that is open already
 //! just becomes the active tab, so no unsaved work is ever replaced. Nothing here writes over a
-//! `project.json` changed on disk: such a request is refused with a message for the agent.
+//! Project file changed on disk: such a request is refused with a message for the agent.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use digiplot_core::control::{
-    DEFAULT_PORT, Exported, Hello, ProjectInfo, Reply, Request, Saved, Step, TabInfo, View,
-    unknown_project,
+    DEFAULT_PORT, Exported, ExportedAll, ExportedCsv, Hello, ProjectInfo, Reply, Request, Saved,
+    Step, TabInfo, View, add_figure_from_file, unknown_project,
 };
 use digiplot_core::{
-    IoError, Operation, Project, ProjectFile, apply_with_image, detect_axes, image_colours,
+    CsvLayout, FigureInfo, FigureRef, IoError, Operation, Project, ProjectFile, RgbaImage,
+    apply_with_image, detect_axes, image_colours, resolve_figure,
 };
 
 use crate::tabs::{Session, Tabs, absolute};
@@ -39,6 +43,11 @@ pub enum Change {
         crop: bool,
         calibration: bool,
     },
+    /// One History step on a Figure the tab does not show (a request named another one with
+    /// `figure`, or added one) of the tab with this id, which may be a background tab: the Project
+    /// changed (its unsaved mark, the Project panel) but not what the tab shows, so the window
+    /// refreshes and keeps its view, selection and Calibration run as they were.
+    OtherFigure { tab: u64 },
     /// An undo or a redo of the tab with this id changed another Figure than the one it showed
     /// (or removed that one): the tab shows that Figure now, as when the user picks it.
     FigureSwitched { tab: u64 },
@@ -85,31 +94,83 @@ pub fn dispatch(tabs: &mut Tabs, request: Request) -> Handled {
         Request::OpenProject { folder } => open_project(tabs, &folder),
         Request::NewProject { image, parent } => new_project(tabs, &image, &parent),
         Request::ListTabs => Handled::reply(Reply::Tabs(list_tabs(tabs))),
-        Request::State { project } => with(tabs, project.as_deref(), |s, _| {
-            Handled::reply(project_reply(s, None))
+        Request::State { project, figure } => {
+            with_figure(tabs, project.as_deref(), figure.as_ref(), |s, _, index| {
+                Handled::reply(project_reply(s, index, None))
+            })
+        }
+        Request::ListFigures { project } => with(tabs, project.as_deref(), |s, _| {
+            let figures = FigureInfo::list(s.project(), Some(s.active_figure));
+            Handled::reply(Reply::Figures(figures))
         }),
-        Request::Apply { op, project } => with(tabs, project.as_deref(), |s, at| apply(s, at, op)),
+        Request::AddFigure {
+            image,
+            name,
+            project,
+        } => with(tabs, project.as_deref(), |s, at| {
+            add_figure(s, at, &image, name.as_deref())
+        }),
+        Request::Apply {
+            op,
+            project,
+            figure,
+        } => with_figure(tabs, project.as_deref(), figure.as_ref(), |s, at, index| {
+            apply(s, at, index, op)
+        }),
         Request::View(request) => {
-            let project = request.project.clone();
-            with(tabs, project.as_deref(), |s, _| {
-                match View::render(s.figure(), &s.image, request) {
-                    Ok(view) => Handled::reply(Reply::View(view)),
-                    Err(e) => Handled::error(e),
+            let (project, figure) = (request.project.clone(), request.figure.clone());
+            with_figure(tabs, project.as_deref(), figure.as_ref(), |s, _, index| {
+                let figure = &s.project().figures[index];
+                match with_image(s, index, |image| View::render(figure, image, request)) {
+                    Ok(Ok(view)) => Handled::reply(Reply::View(view)),
+                    Ok(Err(e)) | Err(e) => Handled::error(e),
                 }
             })
         }
-        Request::DetectAxes { region, project } => with(tabs, project.as_deref(), |s, _| {
-            let region = region.or(s.figure().crop);
-            Handled::reply(Reply::Axes(detect_axes(&s.image, region)))
+        Request::DetectAxes {
+            region,
+            project,
+            figure,
+        } => with_figure(tabs, project.as_deref(), figure.as_ref(), |s, _, index| {
+            let region = region.or(s.project().figures[index].crop);
+            match with_image(s, index, |image| detect_axes(image, region)) {
+                Ok(axes) => Handled::reply(Reply::Axes(axes)),
+                Err(e) => Handled::error(e),
+            }
         }),
-        Request::ImageColours { region, project } => with(tabs, project.as_deref(), |s, _| {
-            let region = region.or(s.figure().crop);
-            Handled::reply(Reply::Colours(image_colours(&s.image, region)))
+        Request::ImageColours {
+            region,
+            project,
+            figure,
+        } => with_figure(tabs, project.as_deref(), figure.as_ref(), |s, _, index| {
+            let region = region.or(s.project().figures[index].crop);
+            match with_image(s, index, |image| image_colours(image, region)) {
+                Ok(colours) => Handled::reply(Reply::Colours(colours)),
+                Err(e) => Handled::error(e),
+            }
         }),
         Request::Undo { project } => with(tabs, project.as_deref(), |s, at| step(s, at, true)),
         Request::Redo { project } => with(tabs, project.as_deref(), |s, at| step(s, at, false)),
         Request::Save { project } => with(tabs, project.as_deref(), |s, _| save(s)),
-        Request::Export { project } => with(tabs, project.as_deref(), |s, _| export(s)),
+        Request::Export { project, figure } => {
+            with_figure(tabs, project.as_deref(), figure.as_ref(), |s, _, index| {
+                export(s, index)
+            })
+        }
+        Request::ExportCsv {
+            layout,
+            project,
+            figure,
+        } => with_figure(tabs, project.as_deref(), figure.as_ref(), |s, _, index| {
+            export_csv(s, index, layout)
+        }),
+        Request::ExportAll {
+            folder,
+            layout,
+            project,
+        } => with(tabs, project.as_deref(), |s, _| {
+            export_all(s, &folder, layout)
+        }),
     }
 }
 
@@ -146,6 +207,31 @@ fn with(
     }
 }
 
+/// Like [`with`], on Figure `index` of the Project: the one `figure` names, else the one the tab
+/// shows. A Figure the Project does not have is an error that lists the Figures.
+fn with_figure(
+    tabs: &mut Tabs,
+    project: Option<&Path>,
+    figure: Option<&FigureRef>,
+    f: impl FnOnce(&mut Session, Place, usize) -> Handled,
+) -> Handled {
+    with(tabs, project, |s, at| {
+        match resolve_figure(s.project(), figure, Some(s.active_figure)) {
+            Ok(index) => f(s, at, index),
+            Err(e) => Handled::error(e),
+        }
+    })
+}
+
+/// Run `f` on the image of Figure `index`: the one the tab holds when it shows that Figure, else
+/// one read for the request (see [`Session::image_of`]; the tab is not changed).
+fn with_image<R>(s: &Session, index: usize, f: impl FnOnce(&RgbaImage) -> R) -> Result<R, String> {
+    if s.shows_figure(index) {
+        return Ok(f(&s.image));
+    }
+    Ok(f(&s.image_of(index)?))
+}
+
 /// The tabs that hold a Project, in tab order (the Start page has nothing to act on).
 fn list_tabs(tabs: &Tabs) -> Vec<TabInfo> {
     let active = tabs.active_index();
@@ -176,9 +262,10 @@ fn agent_status(s: &Session, at: Place, what: &str) -> String {
     }
 }
 
-/// The reply that describes the Figure the tab shows.
-fn project_reply(s: &Session, note: Option<String>) -> Reply {
-    match ProjectInfo::new(&absolute(s.folder()), &s.history, s.active_figure) {
+/// The reply that describes the Figure at `index`: the one the tab shows, or the one a request
+/// named.
+fn project_reply(s: &Session, index: usize, note: Option<String>) -> Reply {
+    match ProjectInfo::new(&absolute(s.folder()), &s.history, index) {
         Ok(info) => Reply::Project(Box::new(ProjectInfo {
             unsaved: s.is_dirty(),
             note,
@@ -188,20 +275,66 @@ fn project_reply(s: &Session, note: Option<String>) -> Reply {
     }
 }
 
-fn apply(s: &mut Session, at: Place, op: Operation) -> Handled {
-    let (crop, calibration) = (s.figure().crop, s.figure().calibration.clone());
-    match apply_with_image(&mut s.history, s.active_figure, op, Some(&s.image)) {
-        Ok(outcome) if outcome.changed => Handled {
-            change: Change::Edited {
-                tab: at.id,
-                crop: s.figure().crop != crop,
-                calibration: s.figure().calibration != calibration,
-            },
-            status: Some(agent_status(s, at, &outcome.message)),
-            reply: Reply::Outcome(outcome),
-        },
+/// Apply `op` to the Figure at `index` as one undo step. When that is not the Figure the tab
+/// shows, the change is not followed on screen (the view, selection and Calibration run belong to
+/// the Figure shown) and the tab keeps showing what it showed.
+fn apply(s: &mut Session, at: Place, index: usize, op: Operation) -> Handled {
+    let shown = index == s.active_figure;
+    let (crop, calibration) = {
+        let figure = &s.project().figures[index];
+        (figure.crop, figure.calibration.clone())
+    };
+    // The image of a Figure that is not the shown one is read for this request only.
+    let other;
+    let image = if s.shows_figure(index) {
+        &s.image
+    } else {
+        match s.image_of(index) {
+            Ok(image) => {
+                other = image;
+                &other
+            }
+            Err(e) => return Handled::error(e),
+        }
+    };
+    match apply_with_image(&mut s.history, index, op, Some(image)) {
+        Ok(outcome) if outcome.changed => {
+            let figure = &s.project().figures[index];
+            let what = if shown {
+                outcome.message.clone()
+            } else {
+                format!("{} (Figure {})", outcome.message, figure.slug)
+            };
+            let change = if shown {
+                Change::Edited {
+                    tab: at.id,
+                    crop: figure.crop != crop,
+                    calibration: figure.calibration != calibration,
+                }
+            } else {
+                Change::OtherFigure { tab: at.id }
+            };
+            Handled {
+                change,
+                status: Some(agent_status(s, at, &what)),
+                reply: Reply::Outcome(outcome),
+            }
+        }
         Ok(outcome) => Handled::reply(Reply::Outcome(outcome)),
         Err(e) => Handled::error(e.to_string()),
+    }
+}
+
+/// Add a Figure from an image file as one undo step; the tab keeps showing the Figure it showed.
+fn add_figure(s: &mut Session, at: Place, image: &Path, name: Option<&str>) -> Handled {
+    let active = Some(s.active_figure);
+    match add_figure_from_file(&mut s.file, &mut s.history, image, name, active) {
+        Ok(added) => Handled {
+            change: Change::OtherFigure { tab: at.id },
+            status: Some(agent_status(s, at, &added.message)),
+            reply: Reply::FigureAdded(Box::new(added)),
+        },
+        Err(e) => Handled::error(e),
     }
 }
 
@@ -231,7 +364,7 @@ fn step(s: &mut Session, at: Place, back: bool) -> Handled {
     let saved = if s.is_dirty() {
         "not saved yet: call save, or the user saves"
     } else {
-        "the window now matches project.json"
+        "the window now matches the saved Project files"
     };
     Handled {
         reply: Reply::Step(Step {
@@ -277,7 +410,8 @@ fn save(s: &mut Session) -> Handled {
             s.saved_as(project);
             Handled {
                 reply: Reply::Saved(Saved {
-                    message: "project.json saved, as the user's Save does".into(),
+                    message: "Project files saved (project.json and each figure.json), as the user's Save does"
+                        .into(),
                     folder: folder.clone(),
                 }),
                 change: Change::None,
@@ -301,17 +435,58 @@ fn save(s: &mut Session) -> Handled {
             folder.display()
         )),
         Err(e) => Handled::error(format!(
-            "could not save project.json in `{}`: {e}",
+            "could not save the Project files in `{}`: {e}",
             folder.display()
         )),
     }
 }
 
-fn export(s: &Session) -> Handled {
-    match Exported::write(s.figure(), &absolute(&s.figure_folder())) {
+/// The folder of the Figure at `index`, absolute.
+fn figure_folder(s: &Session, index: usize) -> PathBuf {
+    absolute(&s.file.figure_folder(&s.project().figures[index]))
+}
+
+fn export(s: &Session, index: usize) -> Handled {
+    match Exported::write(&s.project().figures[index], &figure_folder(s, index)) {
         Ok(exported) => Handled {
             status: Some(format!("Agent exported {}.", exported.export.display())),
             reply: Reply::Exported(exported),
+            change: Change::None,
+        },
+        Err(e) => Handled::error(e),
+    }
+}
+
+fn export_csv(s: &Session, index: usize, layout: CsvLayout) -> Handled {
+    match ExportedCsv::write(
+        &s.project().figures[index],
+        &figure_folder(s, index),
+        layout,
+    ) {
+        Ok(exported) => Handled {
+            status: Some(format!("Agent wrote {}.", exported.csv.display())),
+            reply: Reply::CsvExported(exported),
+            change: Change::None,
+        },
+        Err(e) => Handled::error(e),
+    }
+}
+
+/// Export every calibrated Figure with Points of the window's Project, unsaved changes included.
+fn export_all(s: &Session, folder: &Path, layout: CsvLayout) -> Handled {
+    match ExportedAll::write(
+        s.project(),
+        &absolute(s.folder()),
+        &absolute(folder),
+        layout,
+    ) {
+        Ok(exported) => Handled {
+            status: Some(format!(
+                "Agent exported {} files to {}.",
+                exported.written.len(),
+                exported.folder.display()
+            )),
+            reply: Reply::AllExported(exported),
             change: Change::None,
         },
         Err(e) => Handled::error(e),
@@ -350,7 +525,7 @@ fn open_project(tabs: &mut Tabs, folder: &Path) -> Handled {
             (false, true) => None,
         };
         if let Some(kept) = kept {
-            let reply = project_reply(s, Some(kept.into()));
+            let reply = project_reply(s, s.active_figure, Some(kept.into()));
             let name = s.project().name.clone();
             let switched = tabs.activate(index);
             return Handled {
@@ -409,7 +584,7 @@ fn load(
             }
             match tabs.session() {
                 Some(s) => Handled {
-                    reply: project_reply(s, note),
+                    reply: project_reply(s, s.active_figure, note),
                     change: Change::Loaded,
                     status: Some(format!("{verb} {}.", folder.display())),
                 },
@@ -481,7 +656,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use digiplot_core::control::{Remote, TabInfo, ViewRequest, bind, serve};
-    use digiplot_core::{CalibrationPoint, ColourSpec, CropRegion, RgbaImage, TraceKind};
+    use digiplot_core::{
+        CalibrationPoint, ColourSpec, CropRegion, CsvLayout, FigureRef, RgbaImage, TraceKind,
+    };
 
     use super::*;
 
@@ -521,7 +698,11 @@ mod tests {
     }
 
     fn apply_op(op: Operation) -> Request {
-        Request::Apply { op, project: None }
+        Request::Apply {
+            op,
+            project: None,
+            figure: None,
+        }
     }
 
     /// The change of an edit of the active tab.
@@ -534,7 +715,10 @@ mod tests {
     }
 
     fn state() -> Request {
-        Request::State { project: None }
+        Request::State {
+            project: None,
+            figure: None,
+        }
     }
 
     fn add(name: &str) -> Request {
@@ -671,7 +855,7 @@ mod tests {
             Reply::Step(step) => {
                 assert!(!step.can_undo && step.can_redo);
                 assert!(
-                    step.message.contains("matches project.json"),
+                    step.message.contains("matches the saved Project files"),
                     "{}",
                     step.message
                 );
@@ -1053,6 +1237,7 @@ mod tests {
                     colour: Some(ColourSpec::Rgb(RED)),
                 },
                 project: Some(a.clone()),
+                figure: None,
             },
         );
         assert_eq!(
@@ -1079,7 +1264,15 @@ mod tests {
         assert!(s(&mut tabs).figure().datasets.is_empty());
 
         // The other requests follow the same Project, and the active tab's are left alone.
-        match dispatch(&mut tabs, named(&a, |project| Request::State { project })).reply {
+        match dispatch(
+            &mut tabs,
+            named(&a, |project| Request::State {
+                project,
+                figure: None,
+            }),
+        )
+        .reply
+        {
             Reply::Project(info) => {
                 assert_eq!(info.folder, absolute(&a));
                 assert!(info.unsaved && info.state.datasets.len() == 1);
@@ -1100,7 +1293,8 @@ mod tests {
                 &mut tabs,
                 named(&a, |project| Request::ImageColours {
                     region: None,
-                    project
+                    project,
+                    figure: None
                 })
             )
             .reply,
@@ -1111,7 +1305,8 @@ mod tests {
                 &mut tabs,
                 named(&a, |project| Request::DetectAxes {
                     region: None,
-                    project
+                    project,
+                    figure: None
                 })
             )
             .reply,
@@ -1148,7 +1343,10 @@ mod tests {
         assert!(on_disk(&b).figures[0].datasets.is_empty());
         let err = error(dispatch(
             &mut tabs,
-            named(&a, |project| Request::Export { project }),
+            named(&a, |project| Request::Export {
+                project,
+                figure: None,
+            }),
         ));
         assert!(err.contains("cannot export"), "{err}");
 
@@ -1158,6 +1356,7 @@ mod tests {
             &mut tabs,
             Request::State {
                 project: Some(spelled),
+                figure: None,
             },
         )
         .reply
@@ -1183,6 +1382,7 @@ mod tests {
                     height: 60.0,
                 },
                 project: Some(a),
+                figure: None,
             },
         );
         // The window learns which tab (by id) and that the crop changed: it frames the tab only
@@ -1207,10 +1407,12 @@ mod tests {
         let requests = [
             Request::State {
                 project: Some(nowhere.clone()),
+                figure: None,
             },
             Request::Apply {
                 op: Operation::ClearCrop,
                 project: Some(nowhere.clone()),
+                figure: None,
             },
             Request::View(ViewRequest {
                 project: Some(nowhere.clone()),
@@ -1243,6 +1445,7 @@ mod tests {
             &mut Tabs::new(),
             Request::State {
                 project: Some(nowhere),
+                figure: None,
             },
         ));
         assert!(err.contains("no Project is open"), "{err}");
@@ -1251,7 +1454,15 @@ mod tests {
         // Project of its own to fall back on.
         tabs.new_tab();
         assert!(error(dispatch(&mut tabs, state())).contains("no Project open"));
-        match dispatch(&mut tabs, named(&a, |project| Request::State { project })).reply {
+        match dispatch(
+            &mut tabs,
+            named(&a, |project| Request::State {
+                project,
+                figure: None,
+            }),
+        )
+        .reply
+        {
             Reply::Project(info) => assert_eq!(info.folder, absolute(&a)),
             other => panic!("{other:?}"),
         }
@@ -1282,6 +1493,7 @@ mod tests {
             Request::ImageColours {
                 region: None,
                 project: None,
+                figure: None,
             },
         )
         .reply
@@ -1294,6 +1506,7 @@ mod tests {
             Request::DetectAxes {
                 region: None,
                 project: None,
+                figure: None,
             },
         )
         .reply
@@ -1321,8 +1534,14 @@ mod tests {
         }
 
         assert!(
-            error(dispatch(&mut session, Request::Export { project: None }))
-                .contains("cannot export")
+            error(dispatch(
+                &mut session,
+                Request::Export {
+                    project: None,
+                    figure: None,
+                }
+            ))
+            .contains("cannot export")
         );
         let p = |px, py, value| CalibrationPoint { px, py, value };
         dispatch(
@@ -1337,7 +1556,13 @@ mod tests {
                 rotation_correction: None,
             }),
         );
-        let handled = dispatch(&mut session, Request::Export { project: None });
+        let handled = dispatch(
+            &mut session,
+            Request::Export {
+                project: None,
+                figure: None,
+            },
+        );
         assert!(handled.status.unwrap().contains("exported"));
         match handled.reply {
             Reply::Exported(e) => {
@@ -1363,12 +1588,18 @@ mod tests {
         });
 
         let mut remote = Remote::new(port);
-        assert!(remote.state(None).unwrap_err().contains("no Project open"));
+        assert!(
+            remote
+                .state(None, None)
+                .unwrap_err()
+                .contains("no Project open")
+        );
         let info = remote.new_project(&image, dir.path()).unwrap();
         assert!(info.folder.is_absolute() && info.folder.ends_with("fig.digiplot"));
         let folder = info.folder;
         let o = remote
             .apply(
+                None,
                 None,
                 Operation::AddDataset {
                     name: "OH".into(),
@@ -1379,6 +1610,7 @@ mod tests {
         assert_eq!(o.dataset, Some(0));
         let o = remote
             .apply(
+                None,
                 None,
                 Operation::AutoTrace {
                     dataset: 0.into(),
@@ -1392,7 +1624,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(o.new_points, [0]);
-        assert!(remote.state(None).unwrap().unsaved);
+        assert!(remote.state(None, None).unwrap().unsaved);
         let view = remote
             .view(ViewRequest {
                 zoom: Some(2.0),
@@ -1401,25 +1633,36 @@ mod tests {
             .unwrap();
         assert_eq!(&view.png[1..4], b"PNG");
         assert_eq!(view.info.output_width, 240);
-        assert!(remote.detect_axes(None, None).unwrap().x_axis.is_none());
+        assert!(
+            remote
+                .detect_axes(None, None, None)
+                .unwrap()
+                .x_axis
+                .is_none()
+        );
         assert_eq!(
-            remote.image_colours(None, None).unwrap().first(),
+            remote.image_colours(None, None, None).unwrap().first(),
             Some(&RED)
         );
 
         // The user presses Ctrl+Z in the window: the agent's last step is gone.
         assert!(shared.lock().unwrap().session_mut().unwrap().history.undo());
-        let state = remote.state(None).unwrap().state;
+        let state = remote.state(None, None).unwrap().state;
         assert!(state.datasets[0].points.is_empty() && state.can_redo);
         remote.redo(None).unwrap();
 
         let saved = remote.save(None).unwrap();
         assert_eq!(saved.folder, folder);
-        assert!(!remote.state(None).unwrap().unsaved);
+        assert!(!remote.state(None, None).unwrap().unsaved);
         assert_eq!(on_disk(&folder).figures[0].datasets[0].points.len(), 1);
         let step = remote.undo(None).unwrap();
         assert!(step.message.contains("not saved yet"), "{}", step.message);
-        assert!(remote.export(None).unwrap_err().contains("cannot export"));
+        assert!(
+            remote
+                .export(None, None)
+                .unwrap_err()
+                .contains("cannot export")
+        );
         let err = remote
             .open_project(&dir.path().join("nowhere.digiplot"))
             .unwrap_err();
@@ -1441,6 +1684,7 @@ mod tests {
         let o = remote
             .apply(
                 Some(&folder),
+                None,
                 Operation::AddDataset {
                     name: "H2O2".into(),
                     colour: None,
@@ -1449,8 +1693,16 @@ mod tests {
             .unwrap();
         assert_eq!(o.dataset, Some(1));
         assert_eq!(shared.lock().unwrap().active_index(), 1, "not switched");
-        assert_eq!(remote.state(Some(&folder)).unwrap().state.datasets.len(), 2);
-        assert!(remote.state(None).unwrap().state.datasets.is_empty());
+        assert_eq!(
+            remote
+                .state(Some(&folder), None)
+                .unwrap()
+                .state
+                .datasets
+                .len(),
+            2
+        );
+        assert!(remote.state(None, None).unwrap().state.datasets.is_empty());
         let err = remote.undo(Some(&dir.path().join("nowhere.digiplot")));
         assert!(err.unwrap_err().contains("no open tab holds"));
         assert_eq!(
@@ -1459,6 +1711,319 @@ mod tests {
             "a background tab is saved by its folder"
         );
         assert_eq!(on_disk(&folder).figures[0].datasets.len(), 2);
+    }
+
+    /// A 100 x 60 PNG, white with a blue 10 px block at (20, 10), as `name` in `dir`.
+    fn blue_plot(dir: &Path, name: &str) -> PathBuf {
+        let (w, h) = (100u32, 60u32);
+        let mut pixels = vec![255u8; (w * h * 4) as usize];
+        for y in 10..20 {
+            for x in 20..30 {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i..i + 3].copy_from_slice(&[0, 0, 255]);
+            }
+        }
+        let path = dir.join(name);
+        RgbaImage::from_raw(w, h, pixels)
+            .unwrap()
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    /// Undo steps the tab's History has.
+    fn depth(tabs: &mut Tabs) -> usize {
+        let mut copy = s(tabs).history.clone();
+        let mut n = 0;
+        while copy.undo() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Live mode with two Figures, end to end: the real `Remote` client of `digiplot-mcp` against
+    /// the real dispatcher. A call with `figure` acts on that Figure as one undo step and never
+    /// changes the Figure the window shows.
+    #[test]
+    fn a_figure_argument_acts_on_that_figure_without_changing_the_one_the_window_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared: Arc<Mutex<Tabs>> = Arc::new(Mutex::new(Tabs::new()));
+        let window = Arc::clone(&shared);
+        let listener = bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve(listener, move |request| {
+            dispatch(&mut window.lock().unwrap(), request).reply
+        });
+        let mut remote = Remote::new(port);
+        let folder = remote
+            .new_project(&plot(dir.path()), dir.path())
+            .unwrap()
+            .folder;
+
+        // A second Figure from a file: one undo step, with the Shared metadata, and the window
+        // keeps showing the first one.
+        let steps = depth(&mut shared.lock().unwrap());
+        let added = remote
+            .add_figure(None, &blue_plot(dir.path(), "second.png"), Some("Fig. 2"))
+            .unwrap();
+        assert_eq!(
+            (added.figure.index, added.figure.slug.as_str()),
+            (1, "second")
+        );
+        assert!(!added.figure.active);
+        assert_eq!(added.metadata.figure.as_deref(), Some("Fig. 2"));
+        {
+            let mut tabs = shared.lock().unwrap();
+            assert_eq!(depth(&mut tabs), steps + 1, "one undo step");
+            assert_eq!(s(&mut tabs).active_figure, 0);
+            assert!(s(&mut tabs).is_dirty());
+        }
+        let figures = remote.list_figures(None).unwrap();
+        assert_eq!(figures.len(), 2);
+        assert!(figures[0].active && !figures[1].active, "{figures:?}");
+        assert_eq!(figures[1].name.as_deref(), Some("Fig. 2"));
+
+        // An Operation with `figure`, by slug: Figure 1 changes, Figure 0 and the shown Figure do
+        // not, and it is one undo step. auto_trace reads Figure 1's own image (the blue block),
+        // not the shown one's (the red block).
+        let second: FigureRef = "second".into();
+        let steps = depth(&mut shared.lock().unwrap());
+        let o = remote
+            .apply(
+                None,
+                Some(&second),
+                Operation::AddDataset {
+                    name: "blob".into(),
+                    colour: Some(ColourSpec::Hex("#0000ff".into())),
+                },
+            )
+            .unwrap();
+        assert!(o.changed && o.dataset == Some(0));
+        {
+            let mut tabs = shared.lock().unwrap();
+            assert_eq!(depth(&mut tabs), steps + 1, "one undo step");
+            assert_eq!(
+                s(&mut tabs).active_figure,
+                0,
+                "the window still shows Figure 0"
+            );
+            assert!(s(&mut tabs).project().figures[0].datasets.is_empty());
+            assert_eq!(s(&mut tabs).project().figures[1].datasets.len(), 1);
+        }
+        let traced = remote
+            .apply(
+                None,
+                Some(&1.into()),
+                Operation::AutoTrace {
+                    dataset: "blob".into(),
+                    kind: TraceKind::Markers,
+                    n: None,
+                    metric: None,
+                    tolerance: None,
+                    replace: false,
+                    sampling: digiplot_core::LineSampling::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(traced.new_points, [0]);
+        let state = remote.state(None, Some(&second)).unwrap().state;
+        let point = &state.datasets[0].points[0];
+        assert!(
+            (point.px - 25.0).abs() < 1.0 && (point.py - 15.0).abs() < 1.0,
+            "{point:?}"
+        );
+        assert_eq!(
+            (state.figure, state.figure_slug.as_str(), state.figure_count),
+            (1, "second", 2)
+        );
+        assert_eq!(
+            remote
+                .image_colours(None, Some(&second), None)
+                .unwrap()
+                .first(),
+            Some(&[0, 0, 255])
+        );
+        assert_eq!(
+            remote.image_colours(None, None, None).unwrap().first(),
+            Some(&RED),
+            "no `figure`: the Figure the window shows"
+        );
+        let view = remote
+            .view(ViewRequest {
+                figure: Some(second.clone()),
+                ..ViewRequest::default()
+            })
+            .unwrap();
+        assert_eq!((view.info.width, view.info.height), (100, 60));
+        assert!(
+            remote
+                .detect_axes(None, Some(&second), None)
+                .unwrap()
+                .x_axis
+                .is_none()
+        );
+
+        // Without `figure` the shown Figure is acted on, as an older client always did.
+        let o = remote
+            .apply(
+                None,
+                None,
+                Operation::AddDataset {
+                    name: "OH".into(),
+                    colour: Some(ColourSpec::Rgb(RED)),
+                },
+            )
+            .unwrap();
+        assert_eq!(o.dataset, Some(0));
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .session_mut()
+                .unwrap()
+                .project()
+                .figures[0]
+                .datasets
+                .len(),
+            1
+        );
+        assert_eq!(remote.state(None, None).unwrap().state.figure, 0);
+
+        // A Figure the Project does not have is refused with the Figures listed, and nothing
+        // changes.
+        let before = shared
+            .lock()
+            .unwrap()
+            .session_mut()
+            .unwrap()
+            .history
+            .clone();
+        for wrong in [FigureRef::Index(2), FigureRef::from("nope")] {
+            let err = remote
+                .apply(None, Some(&wrong), Operation::ClearCrop)
+                .unwrap_err();
+            assert!(
+                err.contains("0 `fig`") && err.contains("1 `second`"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            shared.lock().unwrap().session_mut().unwrap().history,
+            before
+        );
+
+        // One more request with `figure`: the next undo is exactly that step. Undo shows the
+        // Figure the step changed, as the user's Ctrl+Z does.
+        remote
+            .apply(
+                None,
+                Some(&second),
+                Operation::RenameDataset {
+                    dataset: 0.into(),
+                    name: "blob2".into(),
+                },
+            )
+            .unwrap();
+        remote.undo(None).unwrap();
+        {
+            let mut tabs = shared.lock().unwrap();
+            let session = s(&mut tabs);
+            assert_eq!(session.project().figures[1].datasets[0].name, "blob");
+            assert_eq!(
+                session.active_figure, 1,
+                "the undone step's Figure is shown"
+            );
+        }
+
+        // CSV of one Figure, and Export all of the Project, in the window's unsaved state.
+        let p = |px, py, value| digiplot_core::CalibrationPoint { px, py, value };
+        remote
+            .apply(
+                None,
+                Some(&second),
+                Operation::SetCalibration {
+                    x1: p(0.0, 60.0, 0.0),
+                    x2: p(100.0, 60.0, 10.0),
+                    y1: p(0.0, 60.0, 0.0),
+                    y2: p(0.0, 0.0, 6.0),
+                    x_scale: None,
+                    y_scale: None,
+                    rotation_correction: None,
+                },
+            )
+            .unwrap();
+        let csv = remote
+            .export_csv(None, Some(&second), CsvLayout::Long)
+            .unwrap();
+        assert!(csv.csv.is_absolute() && csv.csv.is_file());
+        assert!(
+            csv.csv.starts_with(folder.join("figures/second")),
+            "{:?}",
+            csv.csv
+        );
+        assert!(
+            csv.text.starts_with("dataset,x,y\nblob,2.5,"),
+            "{}",
+            csv.text
+        );
+        let out = dir.path().join("all");
+        let all = remote.export_all(None, &out, CsvLayout::Wpd).unwrap();
+        assert_eq!(all.written.len(), 3, "{all:?}");
+        assert_eq!(all.skipped.len(), 1, "Figure 0 is not calibrated: {all:?}");
+        assert_eq!(all.skipped[0].figure, "fig");
+        let exported = remote.export(None, Some(&second)).unwrap();
+        assert!(exported.export.starts_with(folder.join("figures/second")));
+
+        // An old client's request, with no `figure` field, parses and acts on the shown Figure.
+        let old: Request = serde_json::from_str(
+            r#"{"request": "apply", "op": {"op": "add_dataset", "name": "OLD"}}"#,
+        )
+        .unwrap();
+        let handled = dispatch(&mut shared.lock().unwrap(), old);
+        assert!(
+            matches!(handled.reply, Reply::Outcome(_)),
+            "{:?}",
+            handled.reply
+        );
+    }
+
+    #[test]
+    fn a_change_to_a_figure_the_tab_does_not_show_is_not_followed_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = window(dir.path());
+        let id = tabs.active().id;
+        let handled = dispatch(
+            &mut tabs,
+            Request::AddFigure {
+                image: blue_plot(dir.path(), "second.png"),
+                name: None,
+                project: None,
+            },
+        );
+        assert_eq!(handled.change, Change::OtherFigure { tab: id });
+        assert!(handled.status.unwrap().contains("Ctrl+Z"));
+        let on = |figure: usize| Request::Apply {
+            op: Operation::SetCrop {
+                x: 5.0,
+                y: 5.0,
+                width: 30.0,
+                height: 20.0,
+            },
+            project: None,
+            figure: Some(figure.into()),
+        };
+        // The Figure shown is an ordinary edit (the window frames it); the other one is not.
+        let handled = dispatch(&mut tabs, on(1));
+        assert_eq!(handled.change, Change::OtherFigure { tab: id });
+        assert!(handled.status.unwrap().contains("Figure second"));
+        assert_eq!(s(&mut tabs).project().figures[1].crop.unwrap().x, 5.0);
+        assert!(s(&mut tabs).figure().crop.is_none());
+        let handled = dispatch(&mut tabs, on(0));
+        assert_eq!(handled.change, edited(&tabs, true, false));
+        // A no-op on the other Figure is no change either.
+        let handled = dispatch(&mut tabs, on(1));
+        assert_eq!(handled.change, Change::None);
+        assert_eq!(s(&mut tabs).active_figure, 0);
     }
 
     fn parse(args: &[&str]) -> Result<CommandLine, String> {

@@ -2061,6 +2061,10 @@ impl App {
     fn after_agent(&mut self, ui: &AppWindow, change: control::Change, status: Option<String>) {
         match change {
             control::Change::None => {}
+            // A Figure the tab does not show was changed (or added): `refresh` shows the new
+            // counts and the unsaved mark; the view, selection and Calibration run of the Figure
+            // shown are as the user left them.
+            control::Change::OtherFigure { .. } => {}
             control::Change::Switched => {
                 self.show_active(ui);
                 self.focus_canvas = true;

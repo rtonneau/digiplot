@@ -148,6 +148,29 @@ impl Session {
                 .is_some_and(|f| self.shown.is_figure_of(f))
     }
 
+    /// The decoded image of the Figure at `index`, for a request (an agent's) that names a Figure
+    /// without showing it: the shown image, a parked one, else read from the Figure's folder. The
+    /// Session is not changed: the Figure shown stays shown and nothing is parked.
+    pub fn image_of(&self, index: usize) -> Result<digiplot_core::RgbaImage, String> {
+        let target = self
+            .history
+            .project()
+            .figure(index)
+            .map_err(|e| e.to_string())?;
+        if self.shows_figure(index) {
+            return Ok(self.image.clone());
+        }
+        let folder = self.file.figure_folder(target);
+        let key = FigureKey::of(target, &folder);
+        if let Some((_, parked)) = self.parked.iter().find(|(k, _)| *k == key) {
+            return Ok(parked.image.clone());
+        }
+        target
+            .load_image(&folder)
+            .map(|image| image.to_rgba8())
+            .map_err(|e| format!("cannot read the image of Figure `{}`: {e}", target.slug))
+    }
+
     /// Drop what is kept for the Figure with `slug` while it is not shown (its view and image):
     /// to call when that Figure is removed, or its add undone, so a Figure that later takes the
     /// slug starts afresh. (A kept entry is checked against the Figure's image before it is

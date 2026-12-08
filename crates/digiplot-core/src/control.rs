@@ -20,10 +20,13 @@
 //! ```
 //!
 //! A request that acts on a Project names it with an optional `project` folder (none: the active
-//! tab), and [`Request::ListTabs`] lists what is open ([`TabInfo`]).
+//! tab), and [`Request::ListTabs`] lists what is open ([`TabInfo`]). One that works on a single
+//! Figure also takes an optional `figure` (an index or a slug; none: the Figure the window shows),
+//! and [`Request::ListFigures`] lists them ([`FigureInfo`]).
 //!
 //! The results shared by both modes of `digiplot-mcp` ([`ProjectInfo`], [`View`], [`Step`],
-//! [`Saved`], [`Exported`]) are defined here, so the window and the server read the same shapes.
+//! [`Saved`], [`Exported`], [`ExportedCsv`], [`ExportedAll`], [`FigureAdded`]) are
+//! defined here, so the window and the server read the same shapes.
 
 use std::io::{self, BufRead, BufReader, Cursor, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -37,11 +40,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_view::{AgentViewInfo, render_agent_view_with_zones};
 use crate::axes::DetectedAxes;
-use crate::export::{digitise_command, save_export};
+use crate::export::{
+    CsvLayout, digitise_command, export_all, export_csv, export_name, save_export,
+};
 use crate::history::History;
-use crate::ops::{DatasetRef, OpOutcome, Operation, ProjectState, resolve};
+use crate::io::ProjectFile;
+use crate::metadata::{MetaField, Metadata, set_field};
+use crate::ops::{
+    self, DatasetRef, FigureInfo, FigureRef, OpOutcome, Operation, ProjectState, resolve,
+};
 use crate::overlay::save_overlay;
-use crate::project::{CropRegion, Figure, ProjectError};
+use crate::project::{CropRegion, Figure, Project, ProjectError};
 
 /// The Control port when `--control` / `--connect` are given without one.
 pub const DEFAULT_PORT: u16 = 7994;
@@ -74,8 +83,8 @@ pub struct ProjectInfo {
     pub folder: PathBuf,
     #[serde(flatten)]
     pub state: ProjectState,
-    /// Live mode: the window has changes that are not in `project.json` yet (they are written by
-    /// the `save` tool or the user's Save). Never set in Headless mode, which saves at once.
+    /// Live mode: the window has changes that are not in the Project files yet (they are written
+    /// by the `save` tool or the user's Save). Never set in Headless mode, which saves at once.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unsaved: bool,
     /// What happened on opening (a reload, a switch), if worth saying.
@@ -104,9 +113,10 @@ impl ProjectInfo {
 /// else the whole image), `zoom` in output pixels per image pixel, `max_size` the cap on the
 /// output's long side, `zones_of` a Dataset whose Trace zones are tinted on the picture.
 ///
-/// `project` is not part of the picture: it names the Project (folder) a window should render, as
-/// on every request that acts on a Project; none means the active tab. It is left out of the
-/// wire when none, so a window older than the field still understands the request.
+/// `project` and `figure` are not part of the picture: they name the Project (folder) and the
+/// Figure a window should render, as on every request that acts on a Project; none means the
+/// active tab and, in it, the Figure the window shows. They are left out of the wire when none, so
+/// a window older than the fields still understands the request.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewRequest {
@@ -117,6 +127,8 @@ pub struct ViewRequest {
     pub zones_of: Option<DatasetRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figure: Option<FigureRef>,
 }
 
 /// A rendered Agent view: PNG bytes (base64 text in JSON) and what they show.
@@ -197,6 +209,130 @@ impl Exported {
     }
 }
 
+/// A Figure added to a Project from an image file (`add_figure`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureAdded {
+    pub message: String,
+    /// The new Figure: pass its `index` or `slug` as `figure`.
+    pub figure: FigureInfo,
+    /// Its metadata, which starts as a copy of the Project's Shared metadata (Paper, Source, Record
+    /// type, X condition, X unit, Y unit) plus the `name`, if one was given.
+    pub metadata: Metadata,
+}
+
+/// Add the Figure of the image file `image` to the Project of `history`, as one undo step:
+/// `file` copies the image into the Figure's own folder, [`ops::add_figure`] adds the Figure
+/// (with a copy of the Shared metadata). `name` is the Figure's name, its metadata `figure`.
+/// The Figure folder is made at once and stays on disk until a Save decides (see
+/// [`ProjectFile::new_figure_from_file`]). `active` is the Figure a window shows, if any.
+pub fn add_figure_from_file(
+    file: &mut ProjectFile,
+    history: &mut History,
+    image: &Path,
+    name: Option<&str>,
+    active: Option<usize>,
+) -> Result<FigureAdded, String> {
+    let mut figure = file
+        .new_figure_from_file(history.project(), image)
+        .map_err(|e| format!("cannot add `{}`: {e}", image.display()))?;
+    if let Some(name) = name {
+        set_field(&mut figure.metadata, MetaField::Figure, name)
+            .map_err(|e| format!("cannot name the Figure `{name}`: {e}"))?;
+    }
+    let index = ops::add_figure(history, figure).map_err(|e| e.to_string())?;
+    let info = FigureInfo::at(history.project(), index, active)
+        .ok_or_else(|| "the added Figure is not in the Project".to_string())?;
+    Ok(FigureAdded {
+        message: format!(
+            "Figure {} `{}` added from {}, with the Project's Shared metadata as its own copy",
+            info.index,
+            info.slug,
+            image.display()
+        ),
+        metadata: history.project().figures[index].metadata.clone(),
+        figure: info,
+    })
+}
+
+/// The CSV of one Figure, written beside its Export (`export_csv`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportedCsv {
+    /// The file written, `<export name>.csv` in the Figure's folder.
+    pub csv: PathBuf,
+    pub layout: CsvLayout,
+    /// What the file holds.
+    pub text: String,
+}
+
+impl ExportedCsv {
+    /// Write the CSV of `figure` in `layout` into `folder` (the Figure's folder, see
+    /// [`crate::ProjectFile::figure_folder`]).
+    pub fn write(figure: &Figure, folder: &Path, layout: CsvLayout) -> Result<Self, String> {
+        let text = export_csv(figure, layout).map_err(|e| e.to_string())?;
+        let csv = folder.join(format!("{}.csv", export_name(figure)));
+        std::fs::write(&csv, &text)
+            .map_err(|e| format!("cannot write `{}`: {e}", csv.display()))?;
+        Ok(Self { csv, layout, text })
+    }
+}
+
+/// A Figure that `export_all` left out, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedFigure {
+    pub figure: String,
+    pub reason: String,
+}
+
+/// What `export_all` wrote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportedAll {
+    pub folder: PathBuf,
+    pub layout: CsvLayout,
+    /// Every file written (the JSON, CSV and Overlay of each Figure), in Figure order.
+    pub written: Vec<PathBuf>,
+    /// The Figures left out (not calibrated, no points, image missing, or a refused Export).
+    pub skipped: Vec<SkippedFigure>,
+}
+
+impl ExportedAll {
+    /// Export every calibrated Figure with Points of `project` (its files in `project_folder`)
+    /// into `out_folder`, see [`export_all`]. An error when nothing could be exported.
+    pub fn write(
+        project: &Project,
+        project_folder: &Path,
+        out_folder: &Path,
+        layout: CsvLayout,
+    ) -> Result<Self, String> {
+        let report = export_all(project, project_folder, out_folder, layout)
+            .map_err(|e| format!("cannot export all: {e}"))?;
+        let skipped: Vec<SkippedFigure> = report
+            .skipped
+            .iter()
+            .map(|(slug, why)| SkippedFigure {
+                figure: slug.clone(),
+                reason: why.to_string(),
+            })
+            .collect();
+        if report.written.is_empty() {
+            let why: Vec<String> = skipped
+                .iter()
+                .map(|s| format!("{} ({})", s.figure, s.reason))
+                .collect();
+            return Err(format!(
+                "nothing exported to `{}`: no Figure is calibrated with points. Left out: {}",
+                out_folder.display(),
+                why.join(", ")
+            ));
+        }
+        Ok(Self {
+            folder: out_folder.to_path_buf(),
+            layout,
+            written: report.written,
+            skipped,
+        })
+    }
+}
+
 /// What a window says it is, in answer to [`Request::Hello`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -229,7 +365,7 @@ pub struct TabInfo {
     pub name: String,
     /// The tab the user is on; requests without a `project` act on it.
     pub active: bool,
-    /// The Project has changes that are not in `project.json` yet.
+    /// The Project has changes that are not in the Project files yet.
     pub dirty: bool,
 }
 
@@ -269,7 +405,11 @@ pub fn unknown_project(folder: &Path, tabs: &[TabInfo]) -> String {
 /// A request that acts on a Project carries an optional `project`, the folder of the tab to act
 /// on: none means the active tab (so a client that never heard of the field keeps working), and a
 /// request on a background tab applies to that tab's History without showing it. A folder that no
-/// tab holds is an error that lists the open tabs. The field is left out of the wire when none.
+/// tab holds is an error that lists the open tabs. A request that acts on one Figure (`state`,
+/// `apply`, `view`, `detect_axes`, `image_colours`, `export`, `export_csv`) carries an optional
+/// `figure` too, an index or a slug: none means the Figure the window shows, and a named one is
+/// acted on without being shown. A Figure the Project does not have is an error that lists the
+/// Figures. Both fields are left out of the wire when none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -285,10 +425,28 @@ pub enum Request {
     State {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigureRef>,
     },
     /// Apply one Operation as one undo step ([`Reply::Outcome`]).
     Apply {
         op: Operation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigureRef>,
+    },
+    /// The Figures of a Project ([`Reply::Figures`]).
+    ListFigures {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
+    /// Add a Figure from an image file, as one undo step ([`Reply::FigureAdded`]); `name` is its
+    /// metadata `figure`. The window keeps showing the Figure it showed.
+    AddFigure {
+        image: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
     },
@@ -299,6 +457,8 @@ pub enum Request {
         region: Option<CropRegion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigureRef>,
     },
     /// The saturated colours in `region`, else the Crop region, else the whole image
     /// ([`Reply::Colours`]).
@@ -306,6 +466,8 @@ pub enum Request {
         region: Option<CropRegion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigureRef>,
     },
     /// One undo step ([`Reply::Step`]).
     Undo {
@@ -317,13 +479,32 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
     },
-    /// Write `project.json` ([`Reply::Saved`]), refused when it changed on disk.
+    /// Write the Project files ([`Reply::Saved`]), refused when they changed on disk.
     Save {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
     },
-    /// Write the Export and the Overlay ([`Reply::Exported`]).
+    /// Write the Export and the Overlay of a Figure ([`Reply::Exported`]).
     Export {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigureRef>,
+    },
+    /// Write the CSV of a Figure in `layout`, beside its Export ([`Reply::CsvExported`]).
+    ExportCsv {
+        #[serde(default)]
+        layout: CsvLayout,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<FigureRef>,
+    },
+    /// Export every calibrated Figure with Points into `folder` ([`Reply::AllExported`]).
+    ExportAll {
+        folder: PathBuf,
+        #[serde(default)]
+        layout: CsvLayout,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
     },
@@ -338,6 +519,8 @@ pub enum Reply {
     /// Boxed: by far the largest result.
     Project(Box<ProjectInfo>),
     Tabs(Vec<TabInfo>),
+    Figures(Vec<FigureInfo>),
+    FigureAdded(Box<FigureAdded>),
     Outcome(OpOutcome),
     View(View),
     Axes(DetectedAxes),
@@ -345,6 +528,8 @@ pub enum Reply {
     Step(Step),
     Saved(Saved),
     Exported(Exported),
+    CsvExported(ExportedCsv),
+    AllExported(ExportedAll),
     Error(String),
 }
 
@@ -355,6 +540,8 @@ impl Reply {
             Self::Hello(_) => "hello",
             Self::Project(_) => "project",
             Self::Tabs(_) => "tabs",
+            Self::Figures(_) => "figures",
+            Self::FigureAdded(_) => "figure_added",
             Self::Outcome(_) => "outcome",
             Self::View(_) => "view",
             Self::Axes(_) => "axes",
@@ -362,6 +549,8 @@ impl Reply {
             Self::Step(_) => "step",
             Self::Saved(_) => "saved",
             Self::Exported(_) => "exported",
+            Self::CsvExported(_) => "csv_exported",
+            Self::AllExported(_) => "all_exported",
             Self::Error(_) => "error",
         }
     }
@@ -687,16 +876,59 @@ impl Remote {
     }
 
     /// The Project of the tab holding `project`, else of the active tab.
-    pub fn state(&mut self, project: Option<&Path>) -> Result<ProjectInfo, String> {
+    pub fn state(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+    ) -> Result<ProjectInfo, String> {
+        let (project, figure) = (project.map(absolute), figure.cloned());
+        expect!(self.call(&Request::State { project, figure })?, Project).map(|p| *p)
+    }
+
+    /// The Figures of the Project of the tab holding `project`, else of the active tab.
+    pub fn list_figures(&mut self, project: Option<&Path>) -> Result<Vec<FigureInfo>, String> {
         let project = project.map(absolute);
-        expect!(self.call(&Request::State { project })?, Project).map(|p| *p)
+        expect!(self.call(&Request::ListFigures { project })?, Figures)
+    }
+
+    /// Add a Figure from an image file to the Project of the tab holding `project`, else of the
+    /// active tab (one undo step; the window keeps showing the Figure it showed).
+    pub fn add_figure(
+        &mut self,
+        project: Option<&Path>,
+        image: &Path,
+        name: Option<&str>,
+    ) -> Result<FigureAdded, String> {
+        let (project, image) = (project.map(absolute), absolute(image));
+        let name = name.map(str::to_string);
+        expect!(
+            self.call(&Request::AddFigure {
+                image,
+                name,
+                project
+            })?,
+            FigureAdded
+        )
+        .map(|a| *a)
     }
 
     /// Apply one Operation in the window, as one undo step of the tab holding `project`, else of
     /// the active tab.
-    pub fn apply(&mut self, project: Option<&Path>, op: Operation) -> Result<OpOutcome, String> {
-        let project = project.map(absolute);
-        expect!(self.call(&Request::Apply { op, project })?, Outcome)
+    pub fn apply(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+        op: Operation,
+    ) -> Result<OpOutcome, String> {
+        let (project, figure) = (project.map(absolute), figure.cloned());
+        expect!(
+            self.call(&Request::Apply {
+                op,
+                project,
+                figure
+            })?,
+            Outcome
+        )
     }
 
     /// Render the Agent view of the tab named by `request.project`, else of the active tab.
@@ -708,20 +940,33 @@ impl Remote {
     pub fn detect_axes(
         &mut self,
         project: Option<&Path>,
+        figure: Option<&FigureRef>,
         region: Option<CropRegion>,
     ) -> Result<DetectedAxes, String> {
-        let project = project.map(absolute);
-        expect!(self.call(&Request::DetectAxes { region, project })?, Axes)
+        let (project, figure) = (project.map(absolute), figure.cloned());
+        expect!(
+            self.call(&Request::DetectAxes {
+                region,
+                project,
+                figure
+            })?,
+            Axes
+        )
     }
 
     pub fn image_colours(
         &mut self,
         project: Option<&Path>,
+        figure: Option<&FigureRef>,
         region: Option<CropRegion>,
     ) -> Result<Vec<[u8; 3]>, String> {
-        let project = project.map(absolute);
+        let (project, figure) = (project.map(absolute), figure.cloned());
         expect!(
-            self.call(&Request::ImageColours { region, project })?,
+            self.call(&Request::ImageColours {
+                region,
+                project,
+                figure
+            })?,
             Colours
         )
     }
@@ -741,23 +986,72 @@ impl Remote {
         expect!(self.call(&Request::Save { project })?, Saved)
     }
 
-    pub fn export(&mut self, project: Option<&Path>) -> Result<Exported, String> {
-        let project = project.map(absolute);
-        expect!(self.call(&Request::Export { project })?, Exported)
+    pub fn export(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+    ) -> Result<Exported, String> {
+        let (project, figure) = (project.map(absolute), figure.cloned());
+        expect!(self.call(&Request::Export { project, figure })?, Exported)
+    }
+
+    /// Write the CSV of a Figure, in `layout`, beside its Export.
+    pub fn export_csv(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+        layout: CsvLayout,
+    ) -> Result<ExportedCsv, String> {
+        let (project, figure) = (project.map(absolute), figure.cloned());
+        expect!(
+            self.call(&Request::ExportCsv {
+                layout,
+                project,
+                figure
+            })?,
+            CsvExported
+        )
+    }
+
+    /// Export every calibrated Figure with Points into `folder`.
+    pub fn export_all(
+        &mut self,
+        project: Option<&Path>,
+        folder: &Path,
+        layout: CsvLayout,
+    ) -> Result<ExportedAll, String> {
+        let (project, folder) = (project.map(absolute), absolute(folder));
+        expect!(
+            self.call(&Request::ExportAll {
+                folder,
+                layout,
+                project
+            })?,
+            AllExported
+        )
     }
 }
 
-/// A window that does not know a request or field of this client (`list_tabs`, `project`)
-/// refuses it as "not a digiplot control request"; say that the window is older, not the request
-/// wrong. Any other message is returned as it is.
+/// A window that does not know a request or field of this client (`list_tabs`, `project`,
+/// `figure`, `list_figures`...) refuses it as "not a digiplot control request"; say that the window
+/// is older, not the request wrong. Any other message is returned as it is.
 fn older_window_hint(message: String) -> String {
+    const KNOWN_LATER: [&str; 7] = [
+        "list_tabs",
+        "`project`",
+        "`figure`",
+        "list_figures",
+        "add_figure",
+        "export_csv",
+        "export_all",
+    ];
     if message.starts_with("not a digiplot control request")
-        && (message.contains("list_tabs") || message.contains("`project`"))
+        && KNOWN_LATER.iter().any(|name| message.contains(name))
     {
         format!(
             "{message}. The digiplot window is probably older than this digiplot-mcp (it does not \
-             know list_tabs or the `project` argument): restart the window from the same build \
-             as digiplot-mcp"
+             know list_tabs, list_figures, add_figure, export_csv, export_all or the `project` \
+             and `figure` arguments): restart the window from the same build as digiplot-mcp"
         )
     } else {
         message
@@ -832,6 +1126,7 @@ mod tests {
                 colour: Some(ColourSpec::Hex("#e6194b".into())),
             },
             project: None,
+            figure: None,
         })
         .unwrap();
         assert!(!line.contains('\n'));
@@ -841,7 +1136,10 @@ mod tests {
         );
         assert_eq!(
             request(json!({"request": "state"})),
-            Ok(Request::State { project: None })
+            Ok(Request::State {
+                project: None,
+                figure: None
+            })
         );
         assert_eq!(
             request(json!({"request": "view", "zoom": 4})),
@@ -854,7 +1152,8 @@ mod tests {
             request(json!({"request": "detect_axes"})),
             Ok(Request::DetectAxes {
                 region: None,
-                project: None
+                project: None,
+                figure: None
             })
         );
         let every = [
@@ -867,8 +1166,18 @@ mod tests {
                 parent: ".".into(),
             },
             Request::ListTabs,
-            Request::State { project: None },
             Request::State {
+                project: None,
+                figure: None,
+            },
+            Request::State {
+                project: Some("a.digiplot".into()),
+                figure: Some("fig-2".into()),
+            },
+            Request::ListFigures { project: None },
+            Request::AddFigure {
+                image: "b.png".into(),
+                name: Some("Fig. 2".into()),
                 project: Some("a.digiplot".into()),
             },
             Request::Apply {
@@ -882,24 +1191,39 @@ mod tests {
                     sampling: crate::LineSampling::default(),
                 },
                 project: Some("b.digiplot".into()),
+                figure: Some(1.into()),
             },
             Request::View(ViewRequest::default()),
             Request::View(ViewRequest {
                 project: Some("b.digiplot".into()),
+                figure: Some("fig-2".into()),
                 ..ViewRequest::default()
             }),
             Request::DetectAxes {
                 region: Some(CropRegion::new(1.0, 2.0, 3.0, 4.0).unwrap()),
                 project: None,
+                figure: Some(0.into()),
             },
             Request::ImageColours {
                 region: None,
                 project: Some("b.digiplot".into()),
+                figure: None,
             },
             Request::Undo { project: None },
             Request::Redo { project: None },
             Request::Save { project: None },
             Request::Export {
+                project: Some("b.digiplot".into()),
+                figure: Some("fig-2".into()),
+            },
+            Request::ExportCsv {
+                layout: CsvLayout::Wpd,
+                project: None,
+                figure: Some(1.into()),
+            },
+            Request::ExportAll {
+                folder: "out".into(),
+                layout: CsvLayout::Long,
                 project: Some("b.digiplot".into()),
             },
         ];
@@ -907,12 +1231,39 @@ mod tests {
             let line = serde_json::to_string(&r).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), r, "{line}");
         }
-        // `project` is left out when none, so a window older than the field reads the request;
-        // and a request without it (an old client) acts on the active tab.
+        // `project` and `figure` are left out when none, so a window older than the fields reads
+        // the request; and a request without them (an old client) acts on the active tab, on the
+        // Figure it shows.
         for (r, wire) in [
             (
-                Request::State { project: None },
+                Request::State {
+                    project: None,
+                    figure: None,
+                },
                 json!({"request": "state"}),
+            ),
+            (
+                Request::State {
+                    project: None,
+                    figure: Some("fig-2".into()),
+                },
+                json!({"request": "state", "figure": "fig-2"}),
+            ),
+            (
+                Request::Apply {
+                    op: Operation::ClearCrop,
+                    project: None,
+                    figure: Some(1.into()),
+                },
+                json!({"request": "apply", "op": {"op": "clear_crop"}, "figure": 1}),
+            ),
+            (
+                Request::ExportCsv {
+                    layout: CsvLayout::Long,
+                    project: None,
+                    figure: None,
+                },
+                json!({"request": "export_csv", "layout": "long"}),
             ),
             (Request::Undo { project: None }, json!({"request": "undo"})),
             (
@@ -934,7 +1285,27 @@ mod tests {
             request(json!({"request": "apply", "op": {"op": "clear_crop"}})),
             Ok(Request::Apply {
                 op: Operation::ClearCrop,
-                project: None
+                project: None,
+                figure: None
+            })
+        );
+        // The older client's requests, written before `figure` and the Figure requests existed,
+        // still parse; the new ones take their defaults.
+        for old in [
+            json!({"request": "state", "project": "a.digiplot"}),
+            json!({"request": "view", "region": null, "zoom": null, "max_size": null,
+                   "zones_of": null, "project": "a.digiplot"}),
+            json!({"request": "export"}),
+            json!({"request": "image_colours", "region": null}),
+        ] {
+            assert!(request(old.clone()).is_ok(), "{old}");
+        }
+        assert_eq!(
+            request(json!({"request": "export_csv"})),
+            Ok(Request::ExportCsv {
+                layout: CsvLayout::Long,
+                project: None,
+                figure: None
             })
         );
         let err = request(json!({"request": "fly"})).unwrap_err();
@@ -956,7 +1327,9 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert!(tabs[0].active && !tabs[0].dirty && tabs[0].name == "a");
         // A named Project is made absolute (the window's working directory is not ours).
-        remote.state(Some(Path::new("rel.digiplot"))).unwrap_err();
+        remote
+            .state(Some(Path::new("rel.digiplot")), Some(&"fig-2".into()))
+            .unwrap_err();
         remote
             .view(ViewRequest {
                 project: Some("rel.digiplot".into()),
@@ -969,12 +1342,14 @@ mod tests {
             (
                 Request::State {
                     project: Some(state),
+                    figure: Some(FigureRef::Slug(slug)),
                 },
                 Request::View(ViewRequest {
                     project: Some(view),
                     ..
                 }),
             ) => {
+                assert_eq!(slug, "fig-2");
                 assert!(state.is_absolute() && state.ends_with("rel.digiplot"));
                 assert!(view.is_absolute() && view.ends_with("rel.digiplot"));
             }
@@ -1116,7 +1491,7 @@ mod tests {
     #[test]
     fn nothing_listening_says_how_to_start_the_window() {
         let port = free_port();
-        let err = Remote::new(port).state(None).unwrap_err();
+        let err = Remote::new(port).state(None, None).unwrap_err();
         assert!(
             err.contains(&format!("digiplot --control {port}")) && err.contains("no digiplot"),
             "{err}"
@@ -1127,7 +1502,7 @@ mod tests {
     fn a_remote_gets_typed_results_and_the_windows_errors() {
         let port = listen(echo_state);
         let mut remote = Remote::new(port);
-        assert_eq!(remote.state(None).unwrap_err(), "no Project open");
+        assert_eq!(remote.state(None, None).unwrap_err(), "no Project open");
         let step = remote.undo(None).unwrap();
         assert!(step.can_redo);
         // A reply of the wrong kind is named, not misread.
@@ -1304,7 +1679,7 @@ mod tests {
             BufReader::new(stream).read_line(&mut line).unwrap();
             out.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
         });
-        let err = Remote::new(port).state(None).unwrap_err();
+        let err = Remote::new(port).state(None, None).unwrap_err();
         assert!(err.contains("not a digiplot window"), "{err}");
     }
 
@@ -1315,7 +1690,7 @@ mod tests {
             echo_state(request)
         });
         let err = Remote::with_timeout(port, Duration::from_millis(150))
-            .state(None)
+            .state(None, None)
             .unwrap_err();
         assert!(
             err.contains("did not answer") && err.contains("nothing was sent"),
@@ -1370,6 +1745,148 @@ mod tests {
             exported
                 .digitise_command
                 .starts_with("literarthur digitise")
+        );
+    }
+
+    fn write_png(path: &Path, width: u32, height: u32) {
+        image::RgbaImage::from_pixel(width, height, image::Rgba([255, 255, 255, 255]))
+            .save(path)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_figure_is_added_from_a_file_in_one_undo_step_with_the_shared_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("fig 3.png");
+        write_png(&src, 40, 30);
+        let (mut file, project) = ProjectFile::create(&src, tmp.path()).unwrap();
+        let mut history = History::new(project);
+        ops::set_shared_field(&mut history, MetaField::Paper, "Doe2020").unwrap();
+        let second = tmp.path().join("second.png");
+        write_png(&second, 20, 10);
+
+        let steps = |h: &History| {
+            let mut copy = h.clone();
+            let mut n = 0;
+            while copy.undo() {
+                n += 1;
+            }
+            n
+        };
+        let before = steps(&history);
+        let added = add_figure_from_file(&mut file, &mut history, &second, Some("Fig. 2"), Some(0))
+            .unwrap();
+        assert_eq!(steps(&history), before + 1, "one undo step");
+        assert_eq!(
+            (added.figure.index, added.figure.slug.as_str()),
+            (1, "second")
+        );
+        assert!(
+            !added.figure.active,
+            "the Figure the window shows is Figure 0"
+        );
+        assert_eq!(added.figure.name.as_deref(), Some("Fig. 2"));
+        assert_eq!(added.metadata.paper.as_deref(), Some("Doe2020"));
+        assert!(file.has_images(history.project()));
+
+        // A bad name or image is refused and adds nothing.
+        let count = history.project().figures.len();
+        let err = add_figure_from_file(
+            &mut file,
+            &mut history,
+            &tmp.path().join("nope.png"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("nope.png"), "{err}");
+        assert_eq!(history.project().figures.len(), count);
+    }
+
+    #[test]
+    fn export_csv_and_export_all_write_files_and_say_what_was_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("fig.png");
+        write_png(&src, 40, 30);
+        let (mut file, project) = ProjectFile::create(&src, tmp.path()).unwrap();
+        let mut history = History::new(project);
+        let other = tmp.path().join("other.png");
+        write_png(&other, 40, 30);
+        add_figure_from_file(&mut file, &mut history, &other, None, None).unwrap();
+        file.save_checked(history.project()).unwrap();
+
+        // Nothing is calibrated: nothing to export, and the reasons are given.
+        let err = ExportedAll::write(
+            history.project(),
+            file.folder(),
+            &tmp.path().join("out"),
+            CsvLayout::Long,
+        )
+        .unwrap_err();
+        assert!(err.contains("not calibrated"), "{err}");
+        let err = ExportedCsv::write(
+            &history.project().figures[0],
+            &file.figure_folder(&history.project().figures[0]),
+            CsvLayout::Long,
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+
+        // Figure 1 is calibrated and has a Point.
+        let p = |px, py, value| CalibrationPoint { px, py, value };
+        ops::apply(
+            &mut history,
+            1,
+            Operation::SetCalibration {
+                x1: p(0.0, 30.0, 0.0),
+                x2: p(40.0, 30.0, 4.0),
+                y1: p(0.0, 30.0, 0.0),
+                y2: p(0.0, 0.0, 3.0),
+                x_scale: None,
+                y_scale: None,
+                rotation_correction: None,
+            },
+        )
+        .unwrap();
+        ops::apply(
+            &mut history,
+            1,
+            Operation::AddDataset {
+                name: "OH".into(),
+                colour: None,
+            },
+        )
+        .unwrap();
+        ops::apply(
+            &mut history,
+            1,
+            Operation::AddPoints {
+                dataset: 0.into(),
+                points: vec![crate::Point { px: 10.0, py: 20.0 }],
+            },
+        )
+        .unwrap();
+        let figure = &history.project().figures[1];
+        let csv = ExportedCsv::write(figure, &file.figure_folder(figure), CsvLayout::Wpd).unwrap();
+        assert!(
+            csv.csv.is_file() && csv.csv.ends_with("other.csv"),
+            "{:?}",
+            csv.csv
+        );
+        assert_eq!(std::fs::read_to_string(&csv.csv).unwrap(), csv.text);
+        assert!(csv.text.starts_with("OH,\nX,Y\n"), "{}", csv.text);
+
+        let out = tmp.path().join("out");
+        let all =
+            ExportedAll::write(history.project(), file.folder(), &out, CsvLayout::Long).unwrap();
+        assert_eq!(all.written.len(), 3);
+        assert!(all.written.iter().all(|p| p.is_file()));
+        assert_eq!(
+            all.skipped,
+            [SkippedFigure {
+                figure: "fig".into(),
+                reason: "not calibrated".into()
+            }]
         );
     }
 }

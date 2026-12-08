@@ -63,6 +63,139 @@ impl From<&str> for DatasetRef {
     }
 }
 
+/// A Figure of a Project, by its index (from 0, as in [`FigureInfo`]) or by its exact slug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FigureRef {
+    Index(usize),
+    Slug(String),
+}
+
+impl From<usize> for FigureRef {
+    fn from(index: usize) -> Self {
+        Self::Index(index)
+    }
+}
+
+impl From<&str> for FigureRef {
+    fn from(slug: &str) -> Self {
+        Self::Slug(slug.to_string())
+    }
+}
+
+/// One Figure of a Project, as `list_figures` gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureInfo {
+    /// The index to pass as `figure` (from 0).
+    pub index: usize,
+    /// The Figure's slug, which also names its folder `figures/<slug>/`: the other way to pass
+    /// `figure`.
+    pub slug: String,
+    /// The Figure's name (its metadata `figure`, e.g. "Fig. 3"), if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The window shows this Figure, so a call with no `figure` acts on it (Live mode only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub active: bool,
+    pub image_width: u32,
+    pub image_height: u32,
+    /// The Calibration is complete and usable.
+    pub calibrated: bool,
+    pub datasets: usize,
+    /// Points in all its Datasets.
+    pub points: usize,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl FigureInfo {
+    /// The Figures of `project` in order; `active` is the one the window shows, if any.
+    pub fn list(project: &Project, active: Option<usize>) -> Vec<Self> {
+        (0..project.figures.len())
+            .map(|i| Self::of(project, i, active == Some(i)))
+            .collect()
+    }
+
+    fn of(project: &Project, index: usize, active: bool) -> Self {
+        let f = &project.figures[index];
+        Self {
+            index,
+            slug: f.slug.clone(),
+            name: f.metadata.figure.clone().filter(|n| !n.trim().is_empty()),
+            active,
+            image_width: f.image_width,
+            image_height: f.image_height,
+            calibrated: f.calibration.to_value(0.0, 0.0).is_ok(),
+            datasets: f.datasets.len(),
+            points: f.datasets.iter().map(|d| d.points.len()).sum(),
+        }
+    }
+
+    /// The Figure at `index` of `project`; `None` if there is no such Figure.
+    pub fn at(project: &Project, index: usize, active: Option<usize>) -> Option<Self> {
+        (index < project.figures.len()).then(|| Self::of(project, index, active == Some(index)))
+    }
+
+    /// `0 `fig` ("Fig. 2")`: how an error names a Figure.
+    fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{} `{}` (\"{}\")", self.index, self.slug, name),
+            None => format!("{} `{}`", self.index, self.slug),
+        }
+    }
+}
+
+/// The Figures of `project`, in a sentence part for an error: ``0 `fig`; 1 `fig-2` ("Fig. 3")``.
+fn figure_labels(project: &Project) -> String {
+    FigureInfo::list(project, None)
+        .iter()
+        .map(FigureInfo::label)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The index of the Figure a call acts on. With `figure`, that Figure (an index, or an exact
+/// slug), or an error listing the Figures there are. Without it, `default` (Live mode: the Figure
+/// the window shows), else the Project's only Figure; a Project of several Figures with no
+/// default is an error that lists them, so a call never guesses which one was meant.
+pub fn resolve_figure(
+    project: &Project,
+    figure: Option<&FigureRef>,
+    default: Option<usize>,
+) -> Result<usize, String> {
+    let count = project.figures.len();
+    match figure {
+        Some(FigureRef::Index(i)) if *i < count => Ok(*i),
+        Some(FigureRef::Slug(slug)) => project
+            .figures
+            .iter()
+            .position(|f| f.slug == slug.trim())
+            .ok_or_else(|| {
+                format!(
+                    "no Figure with slug `{slug}`: the Figures are {}. Pass `figure` as one of \
+                     these indices or slugs",
+                    figure_labels(project)
+                )
+            }),
+        Some(FigureRef::Index(i)) => Err(format!(
+            "no Figure with index {i}: the Figures are {}. Pass `figure` as one of these \
+             indices or slugs",
+            figure_labels(project)
+        )),
+        None => match default {
+            Some(i) if i < count => Ok(i),
+            _ if count == 1 => Ok(0),
+            _ => Err(format!(
+                "this Project has {count} Figures, so say which one with `figure` (an index or \
+                 a slug): {}",
+                figure_labels(project)
+            )),
+        },
+    }
+}
+
 /// A colour: `"#rrggbb"` (the `#` is optional) or `[r, g, b]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -877,6 +1010,14 @@ fn calibration_note(cal: &Calibration) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectState {
     pub name: String,
+    /// Index of the Figure this state describes (from 0), and its slug: pass either as `figure`.
+    #[serde(default)]
+    pub figure: usize,
+    #[serde(default)]
+    pub figure_slug: String,
+    /// How many Figures the Project has (`list_figures` names them).
+    #[serde(default)]
+    pub figure_count: usize,
     /// Pixel size of the image (0 for a Figure not yet created on disk).
     pub image_width: u32,
     pub image_height: u32,
@@ -979,7 +1120,8 @@ impl ProjectState {
         can_undo: bool,
         can_redo: bool,
     ) -> Result<Self, ProjectError> {
-        let figure = project.figure(figure)?;
+        let index = figure;
+        let figure = project.figure(index)?;
         let calibration = CalibrationState::of(&figure.calibration);
         let datasets = figure
             .datasets
@@ -1009,6 +1151,9 @@ impl ProjectState {
             .collect();
         Ok(Self {
             name: project.name.clone(),
+            figure: index,
+            figure_slug: figure.slug.clone(),
+            figure_count: project.figures.len(),
             image_width: figure.image_width,
             image_height: figure.image_height,
             crop: figure.crop,
@@ -2807,5 +2952,59 @@ mod tests {
         assert_eq!(h.project().figures.len(), 1);
         assert_eq!(h.redo_step(), Some(StepReport { figure: Some(1) }));
         assert_eq!(h.project().figures[1].slug, "second");
+    }
+
+    #[test]
+    fn a_figure_is_named_by_index_or_slug_and_the_default_never_guesses() {
+        let mut p = Project::new("paper");
+        p.figures[0].slug = "fig-a".into();
+        p.add_figure(Figure::new("fig-b")).unwrap();
+        p.figures[1].metadata.figure = Some("Fig. 2".into());
+
+        assert_eq!(resolve_figure(&p, Some(&1.into()), None), Ok(1));
+        assert_eq!(resolve_figure(&p, Some(&"fig-a".into()), None), Ok(0));
+        // The window's Figure is the default; a named Figure wins over it.
+        assert_eq!(resolve_figure(&p, None, Some(1)), Ok(1));
+        assert_eq!(resolve_figure(&p, Some(&0.into()), Some(1)), Ok(0));
+
+        // Two Figures and no default: an error that lists them with index, slug and name.
+        let err = resolve_figure(&p, None, None).unwrap_err();
+        assert!(
+            err.contains("2 Figures")
+                && err.contains("0 `fig-a`")
+                && err.contains("1 `fig-b` (\"Fig. 2\")"),
+            "{err}"
+        );
+        for wrong in [FigureRef::Index(2), FigureRef::from("nope")] {
+            let err = resolve_figure(&p, Some(&wrong), Some(0)).unwrap_err();
+            assert!(
+                err.contains("0 `fig-a`") && err.contains("1 `fig-b`"),
+                "{err}"
+            );
+        }
+        // One Figure: it is the default.
+        let one = Project::new("one");
+        assert_eq!(resolve_figure(&one, None, None), Ok(0));
+
+        // In JSON: a number is an index, text is a slug.
+        assert_eq!(
+            serde_json::from_value::<FigureRef>(json!(3)).unwrap(),
+            FigureRef::Index(3)
+        );
+        assert_eq!(
+            serde_json::from_value::<FigureRef>(json!("fig-b")).unwrap(),
+            FigureRef::from("fig-b")
+        );
+
+        let list = FigureInfo::list(&p, Some(1));
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].active && list[1].active);
+        assert_eq!(list[1].name.as_deref(), Some("Fig. 2"));
+        assert!(!list[0].calibrated);
+        let state = ProjectState::of(&History::new(p), 1).unwrap();
+        assert_eq!(
+            (state.figure, state.figure_slug.as_str(), state.figure_count),
+            (1, "fig-b", 2)
+        );
     }
 }

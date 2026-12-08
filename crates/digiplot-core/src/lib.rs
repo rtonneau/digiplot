@@ -58,9 +58,9 @@ pub use metadata::{
     format_snap_x, parse_snap_x, parse_value, set_field,
 };
 pub use ops::{
-    CalibrationState, ColourSpec, DatasetRef, DatasetState, MetaValue, OpError, OpOutcome,
-    Operation, PointState, ProjectState, add_figure, apply, apply_shared_field, apply_with_image,
-    remove_figure, rename_figure, set_shared_field,
+    CalibrationState, ColourSpec, DatasetRef, DatasetState, FigureInfo, FigureRef, MetaValue,
+    OpError, OpOutcome, Operation, PointState, ProjectState, add_figure, apply, apply_shared_field,
+    apply_with_image, remove_figure, rename_figure, resolve_figure, set_shared_field,
 };
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
 pub use project::{

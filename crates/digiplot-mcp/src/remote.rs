@@ -11,7 +11,10 @@
 use std::path::Path;
 
 pub use digiplot_core::control::Remote;
-use digiplot_core::{CropRegion, DetectedAxes, OpOutcome, Operation};
+use digiplot_core::control::{ExportedAll, ExportedCsv, FigureAdded};
+use digiplot_core::{
+    CropRegion, CsvLayout, DetectedAxes, FigureInfo, FigureRef, OpOutcome, Operation,
+};
 
 use crate::tools::{
     ExecResult, Executor, Exported, Mode, ProjectInfo, Saved, Step, TabInfo, View, ViewRequest,
@@ -35,12 +38,34 @@ impl Executor for Remote {
         Remote::list_tabs(self)
     }
 
-    fn state(&mut self, project: Option<&Path>) -> ExecResult<ProjectInfo> {
-        Remote::state(self, project)
+    fn state(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+    ) -> ExecResult<ProjectInfo> {
+        Remote::state(self, project, figure)
     }
 
-    fn apply(&mut self, project: Option<&Path>, op: Operation) -> ExecResult<OpOutcome> {
-        Remote::apply(self, project, op)
+    fn list_figures(&mut self, project: Option<&Path>) -> ExecResult<Vec<FigureInfo>> {
+        Remote::list_figures(self, project)
+    }
+
+    fn add_figure(
+        &mut self,
+        project: Option<&Path>,
+        image: &Path,
+        name: Option<&str>,
+    ) -> ExecResult<FigureAdded> {
+        Remote::add_figure(self, project, image, name)
+    }
+
+    fn apply(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+        op: Operation,
+    ) -> ExecResult<OpOutcome> {
+        Remote::apply(self, project, figure, op)
     }
 
     fn view(&mut self, request: ViewRequest) -> ExecResult<View> {
@@ -50,17 +75,19 @@ impl Executor for Remote {
     fn detect_axes(
         &mut self,
         project: Option<&Path>,
+        figure: Option<&FigureRef>,
         region: Option<CropRegion>,
     ) -> ExecResult<DetectedAxes> {
-        Remote::detect_axes(self, project, region)
+        Remote::detect_axes(self, project, figure, region)
     }
 
     fn image_colours(
         &mut self,
         project: Option<&Path>,
+        figure: Option<&FigureRef>,
         region: Option<CropRegion>,
     ) -> ExecResult<Vec<[u8; 3]>> {
-        Remote::image_colours(self, project, region)
+        Remote::image_colours(self, project, figure, region)
     }
 
     fn undo(&mut self, project: Option<&Path>) -> ExecResult<Step> {
@@ -75,8 +102,30 @@ impl Executor for Remote {
         Remote::save(self, project)
     }
 
-    fn export(&mut self, project: Option<&Path>) -> ExecResult<Exported> {
-        Remote::export(self, project)
+    fn export(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+    ) -> ExecResult<Exported> {
+        Remote::export(self, project, figure)
+    }
+
+    fn export_csv(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+        layout: CsvLayout,
+    ) -> ExecResult<ExportedCsv> {
+        Remote::export_csv(self, project, figure, layout)
+    }
+
+    fn export_all(
+        &mut self,
+        project: Option<&Path>,
+        folder: &Path,
+        layout: CsvLayout,
+    ) -> ExecResult<ExportedAll> {
+        Remote::export_all(self, project, folder, layout)
     }
 }
 
@@ -134,11 +183,12 @@ mod tests {
         let mut remote: Box<dyn Executor> = Box::new(Remote::new(port));
         assert_eq!(remote.mode(), Mode::Live { port });
 
-        let info = remote.state(None).unwrap();
+        let info = remote.state(None, None).unwrap();
         assert!(info.unsaved);
         assert_eq!(info.state.name, "fig");
         let outcome = remote
             .apply(
+                None,
                 None,
                 Operation::AddDataset {
                     name: "OH".into(),
@@ -154,11 +204,19 @@ mod tests {
         // A named Project is forwarded as an absolute folder; none is left out of the request.
         let tabs = remote.list_tabs().unwrap();
         assert!(tabs[0].active && tabs[0].dirty && tabs[0].name == "fig");
-        remote.state(Some(Path::new("rel.digiplot"))).unwrap();
+        remote
+            .state(Some(Path::new("rel.digiplot")), Some(&"fig-2".into()))
+            .unwrap();
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0], Request::Hello, "greets the window first");
-        assert_eq!(seen[1], Request::State { project: None });
+        assert_eq!(
+            seen[1],
+            Request::State {
+                project: None,
+                figure: None
+            }
+        );
         assert!(matches!(seen[2], Request::Apply { .. }));
         assert_eq!(seen[3], Request::Save { project: None });
         match &seen[4] {
@@ -172,7 +230,11 @@ mod tests {
         match &seen[6] {
             Request::State {
                 project: Some(folder),
-            } => assert!(folder.is_absolute() && folder.ends_with("rel.digiplot")),
+                figure: Some(figure),
+            } => {
+                assert!(folder.is_absolute() && folder.ends_with("rel.digiplot"));
+                assert_eq!(figure, &FigureRef::from("fig-2"));
+            }
             other => panic!("{other:?}"),
         }
         assert_eq!(seen.len(), 7, "one connection, one request per call");
@@ -186,7 +248,7 @@ mod tests {
             .find_map(|_| {
                 let port = bind(0).unwrap().local_addr().unwrap().port();
                 let mut remote = Remote::new(port);
-                let err = Executor::state(&mut remote, None).unwrap_err();
+                let err = Executor::state(&mut remote, None, None).unwrap_err();
                 err.contains(&format!("digiplot --control {port}"))
                     .then_some((port, Remote::new(port)))
             })
@@ -200,5 +262,64 @@ mod tests {
             instructions.contains("Live mode") && instructions.contains(&format!(":{port}")),
             "{instructions}"
         );
+    }
+
+    #[test]
+    fn the_figure_requests_reach_the_window_with_absolute_paths() {
+        let (port, seen) = window();
+        let mut remote: Box<dyn Executor> = Box::new(Remote::new(port));
+        let second: FigureRef = "second".into();
+        // The stand-in answers these with an error; what matters is what it was sent.
+        remote.list_figures(None).unwrap_err();
+        remote
+            .add_figure(None, Path::new("b.png"), Some("Fig. 2"))
+            .unwrap_err();
+        remote
+            .apply(None, Some(&second), Operation::ClearCrop)
+            .unwrap();
+        remote
+            .export_csv(None, Some(&1.into()), CsvLayout::Wpd)
+            .unwrap_err();
+        remote
+            .export_all(None, Path::new("out"), CsvLayout::Long)
+            .unwrap_err();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[1], Request::ListFigures { project: None });
+        match &seen[2] {
+            Request::AddFigure {
+                image,
+                name,
+                project: None,
+            } => {
+                assert!(image.is_absolute() && image.ends_with("b.png"));
+                assert_eq!(name.as_deref(), Some("Fig. 2"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            seen[3],
+            Request::Apply {
+                op: Operation::ClearCrop,
+                project: None,
+                figure: Some(second)
+            }
+        );
+        assert_eq!(
+            seen[4],
+            Request::ExportCsv {
+                layout: CsvLayout::Wpd,
+                project: None,
+                figure: Some(1.into())
+            }
+        );
+        match &seen[5] {
+            Request::ExportAll {
+                folder,
+                layout: CsvLayout::Long,
+                project: None,
+            } => assert!(folder.is_absolute() && folder.ends_with("out")),
+            other => panic!("{other:?}"),
+        }
     }
 }

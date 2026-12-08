@@ -258,13 +258,17 @@ fn digitises_a_synthetic_plot_over_stdio() {
         names,
         [
             "add_dataset",
+            "add_figure",
             "add_points",
             "add_zone",
             "auto_trace",
             "clear_zones",
             "detect_axes",
             "export",
+            "export_all",
+            "export_csv",
             "image_colours",
+            "list_figures",
             "list_tabs",
             "move_point",
             "new_project",
@@ -280,6 +284,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "set_crop",
             "set_metadata",
             "set_rotation_correction",
+            "set_shared_origin",
             "set_trace_settings",
             "undo",
             "view",
@@ -298,9 +303,24 @@ fn digitises_a_synthetic_plot_over_stdio() {
         assert_eq!(takes_project, on_a_project, "{t}");
         let required = t["inputSchema"]["required"].as_array();
         assert!(
-            required.is_none_or(|r| !r.iter().any(|n| n == "project")),
+            required.is_none_or(|r| !r.iter().any(|n| n == "project" || n == "figure")),
             "{t}"
         );
+        // The tools that work on one Figure take the optional `figure`; the others do not.
+        let takes_figure = t["inputSchema"]["properties"].get("figure").is_some();
+        let on_a_figure = !matches!(
+            name,
+            "list_tabs"
+                | "new_project"
+                | "open_project"
+                | "list_figures"
+                | "add_figure"
+                | "export_all"
+                | "undo"
+                | "redo"
+                | "save"
+        );
+        assert_eq!(takes_figure, on_a_figure, "{t}");
         // The descriptions are one line of single-spaced text (no continuation indent).
         assert!(
             !t["description"].as_str().unwrap().contains("  "),
@@ -801,6 +821,223 @@ fn headless_lists_the_opened_projects_and_acts_on_a_named_one() {
     c.shutdown();
 }
 
+/// A 200 x 120 white plot with a blue 20 px block at (60, 40), for the second Figure.
+fn write_blue_plot(path: &Path) {
+    let mut img = RgbaImage::from_pixel(200, 120, Rgba([255, 255, 255, 255]));
+    for x in 60..80 {
+        for y in 40..60 {
+            img.put_pixel(x, y, Rgba([0, 0, 255, 255]));
+        }
+    }
+    img.save(path).expect("write the blue PNG");
+}
+
+#[test]
+fn headless_works_on_two_figures_named_by_figure() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fig2.png");
+    write_plot(&image);
+    let blue = dir.path().join("blue.png");
+    write_blue_plot(&blue);
+
+    let mut c = Client::start();
+    c.handshake();
+    let info = c
+        .call(
+            "new_project",
+            json!({"image": image.to_str().unwrap(), "parent": dir.path().to_str().unwrap()}),
+        )
+        .json();
+    let folder = PathBuf::from(info["folder"].as_str().unwrap());
+    assert_eq!(info["figure_count"], 1, "{info}");
+
+    // One Figure: it is the default.
+    let figures = c.call("list_figures", json!({})).json();
+    assert_eq!(figures["figures"][0]["slug"], "fig2", "{figures}");
+    assert_eq!(figures["figures"][0]["calibrated"], false);
+    c.call("add_dataset", json!({"name": "OH", "colour": "#e6194b"}))
+        .json();
+
+    // add_figure: saved at once, with the Figure's own folder and the name.
+    let added = c
+        .call(
+            "add_figure",
+            json!({"image": blue.to_str().unwrap(), "name": "Fig. 2"}),
+        )
+        .json();
+    assert_eq!(added["figure"]["index"], 1, "{added}");
+    assert_eq!(added["figure"]["slug"], "blue");
+    assert_eq!(added["metadata"]["figure"], "Fig. 2");
+    assert!(folder.join("figures/blue/image.png").is_file());
+    assert_eq!(
+        read_json(&folder.join("figures/blue/figure.json"))["metadata"]["figure"],
+        "Fig. 2"
+    );
+    let figures = c.call("list_figures", json!({})).json();
+    let slugs: Vec<&str> = figures["figures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(slugs, ["fig2", "blue"], "{figures}");
+    assert_eq!(figures["figures"][1]["name"], "Fig. 2");
+
+    // Two Figures and no `figure`: every tool that acts on one fails with the list.
+    for (tool, args) in [
+        ("project_state", json!({})),
+        ("add_dataset", json!({"name": "H2O2"})),
+        ("view", json!({})),
+        ("detect_axes", json!({})),
+        ("image_colours", json!({})),
+        ("export", json!({})),
+        ("export_csv", json!({})),
+        ("set_shared_origin", json!({"on": true})),
+    ] {
+        let err = c.call(tool, args);
+        let text = err.error();
+        assert!(
+            text.contains("2 Figures")
+                && text.contains("0 `fig2`")
+                && text.contains("1 `blue` (\"Fig. 2\")")
+                && text.contains("`figure`"),
+            "{tool}: {text}"
+        );
+    }
+    let err = c.call("project_state", json!({"figure": "nope"}));
+    assert!(err.error().contains("`blue`"), "{}", err.text());
+    let err = c.call("project_state", json!({"figure": 2}));
+    assert!(err.error().contains("index 2"), "{}", err.text());
+    let err = c.call("project_state", json!({"figure": {"x": 1}}));
+    assert!(err.error().contains("Figure index"), "{}", err.text());
+
+    // An Operation on the second Figure, by slug and by index: it lands there only.
+    c.call(
+        "add_dataset",
+        json!({"name": "blob", "colour": "#0000ff", "figure": "blue"}),
+    )
+    .json();
+    let traced = c
+        .call(
+            "auto_trace",
+            json!({"dataset": "blob", "kind": "markers", "figure": 1}),
+        )
+        .json();
+    assert_eq!(traced["new_points"], json!([0]), "{traced}");
+    let second = c.call("project_state", json!({"figure": "blue"})).json();
+    assert_eq!(second["figure"], 1, "{second}");
+    assert_eq!(second["figure_slug"], "blue");
+    let point = &second["datasets"][0]["points"][0];
+    assert!(
+        (point["px"].as_f64().unwrap() - 70.0).abs() < 1.0
+            && (point["py"].as_f64().unwrap() - 50.0).abs() < 1.0,
+        "{point}"
+    );
+    let first = c.call("project_state", json!({"figure": 0})).json();
+    assert_eq!(first["datasets"].as_array().map(Vec::len), Some(1));
+    assert_eq!(first["datasets"][0]["name"], "OH");
+    let disk = read_json(&folder.join("figures/blue/figure.json"));
+    assert_eq!(
+        disk["datasets"][0]["points"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        read_json(&folder.join("figures/fig2/figure.json"))["datasets"][0]["points"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // Calibrate both (Shared origin on the second), trace the first, then export.
+    let cal = json!({
+        "x1": {"px": 50, "py": 250, "value": 0}, "x2": {"px": 350, "py": 250, "value": 30},
+        "y1": {"px": 50, "py": 250, "value": 0}, "y2": {"px": 50, "py": 50, "value": 100}
+    });
+    for figure in [json!("fig2"), json!("blue")] {
+        let mut args = cal.clone();
+        args["figure"] = figure;
+        c.call("set_calibration", args).json();
+    }
+    let origin = c
+        .call("set_shared_origin", json!({"on": true, "figure": "blue"}))
+        .json();
+    assert!(
+        origin["message"].as_str().unwrap().contains("origin"),
+        "{origin}"
+    );
+    let state = c.call("project_state", json!({"figure": "blue"})).json();
+    assert_eq!(state["calibration"]["shared_origin"], true, "{state}");
+    let state = c.call("project_state", json!({"figure": "fig2"})).json();
+    assert_eq!(state["calibration"]["shared_origin"], false, "{state}");
+    c.call(
+        "auto_trace",
+        json!({"dataset": "OH", "kind": "line", "n": 5, "figure": 0}),
+    )
+    .json();
+
+    let csv = c
+        .call("export_csv", json!({"figure": "blue", "layout": "wpd"}))
+        .json();
+    let csv_path = PathBuf::from(csv["csv"].as_str().unwrap());
+    assert_eq!(csv_path, folder.join("figures/blue/fig-2.csv"));
+    assert!(
+        csv["text"].as_str().unwrap().starts_with("blob,\nX,Y\n"),
+        "{csv}"
+    );
+    let exported = c.call("export", json!({"figure": 1})).json();
+    assert_eq!(
+        PathBuf::from(exported["export"].as_str().unwrap()),
+        folder.join("figures/blue/fig-2.json")
+    );
+
+    let out = dir.path().join("all");
+    let all = c
+        .call("export_all", json!({"folder": out.to_str().unwrap()}))
+        .json();
+    let written: Vec<&str> = all["written"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(written.len(), 6, "{all}");
+    for name in [
+        "fig2.json",
+        "fig2.csv",
+        "fig2.overlay.png",
+        "fig-2.json",
+        "fig-2.csv",
+        "fig-2.overlay.png",
+    ] {
+        assert!(out.join(name).is_file(), "{name} in {all}");
+    }
+    assert_eq!(all["skipped"], json!([]));
+
+    // Undoing an add_figure is saved at once: the Figure and its folder are gone, and so is the
+    // redo that would bring back a Figure with no image.
+    let uncalibrated = dir.path().join("plain.png");
+    write_blue_plot(&uncalibrated);
+    c.call(
+        "add_figure",
+        json!({"image": uncalibrated.to_str().unwrap()}),
+    )
+    .json();
+    assert!(folder.join("figures/plain/image.png").is_file());
+    let figures = c.call("list_figures", json!({})).json();
+    assert_eq!(figures["figures"].as_array().map(Vec::len), Some(3));
+    c.call("undo", json!({})).json();
+    assert!(!folder.join("figures/plain").exists());
+    assert_eq!(
+        read_json(&folder.join("project.json"))["figures"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    let err = c.call("redo", json!({}));
+    assert_eq!(err.error(), "nothing to redo");
+    c.shutdown();
+}
+
 #[test]
 fn live_mode_forwards_the_tools_to_the_window() {
     use digiplot_core::control::{Hello, ProjectInfo, Reply, Request, TabInfo, View, bind, serve};
@@ -834,7 +1071,7 @@ fn live_mode_forwards_the_tools_to_the_window() {
         ]),
         // `project` is passed on to the window as it was given (made absolute); this stand-in
         // knows one of the two tabs.
-        Request::State { project } => match project {
+        Request::State { project, .. } => match project {
             Some(p) if !p.ends_with("other.digiplot") && !p.ends_with("fig2.digiplot") => {
                 Reply::Error("no open tab holds that Project".into())
             }

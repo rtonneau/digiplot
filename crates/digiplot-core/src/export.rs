@@ -21,6 +21,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::calibration::{AxisScale, CalibrationError};
 use crate::overlay::render_overlay;
 use crate::project::{Figure, Project};
@@ -351,7 +353,8 @@ pub fn save_export(figure: &Figure, folder: &Path) -> Result<PathBuf, ExportErro
 }
 
 /// Column layout of the CSV export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CsvLayout {
     /// `dataset,x,y` header, then one row per Point.
     #[default]
