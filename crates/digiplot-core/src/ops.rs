@@ -1,12 +1,13 @@
 //! Operations: the one vocabulary in which a Project is changed from outside the canvas (an AI
 //! agent through `digiplot-mcp`, headless or live; ADR 0005), with the same meaning everywhere.
 //!
-//! An [`Operation`] is a serde enum (JSON object with an `"op"` tag in snake case) applied to a
-//! [`History`] by [`apply`]: each Operation is exactly one undo step, or refused and leaving the
-//! History untouched. Positions are pixels of the full source image (y down); `value`s are data
-//! values. [`ProjectState`] is the matching read side: a serialisable summary of a Project.
+//! An [`Operation`] is a serde enum (JSON object with an `"op"` tag in snake case) applied to one
+//! Figure of a [`History`]'s Project, named by its index, by [`apply`]: each Operation is exactly
+//! one undo step, or refused and leaving the History untouched. Positions are pixels of the full
+//! source image (y down); `value`s are data values. [`ProjectState`] is the matching read side: a
+//! serialisable summary of one Figure.
 //!
-//! Most Operations need only the Project. `auto_trace` also reads the source image, which the
+//! Most Operations need only the Figure. `auto_trace` also reads the source image, which the
 //! History does not hold: give it to [`apply_with_image`]; [`apply`] refuses `auto_trace` with a
 //! readable error.
 //!
@@ -37,7 +38,9 @@ use crate::calibration::{
 use crate::colours::{format_hex, parse_hex};
 use crate::history::History;
 use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
-use crate::project::{CropRegion, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp};
+use crate::project::{
+    CropRegion, Figure, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
+};
 use crate::trace::{ColourMetric, LineSampling, TraceError, TraceKind, auto_trace_with_zones};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
@@ -57,6 +60,139 @@ impl From<usize> for DatasetRef {
 impl From<&str> for DatasetRef {
     fn from(name: &str) -> Self {
         Self::Name(name.to_string())
+    }
+}
+
+/// A Figure of a Project, by its index (from 0, as in [`FigureInfo`]) or by its exact slug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FigureRef {
+    Index(usize),
+    Slug(String),
+}
+
+impl From<usize> for FigureRef {
+    fn from(index: usize) -> Self {
+        Self::Index(index)
+    }
+}
+
+impl From<&str> for FigureRef {
+    fn from(slug: &str) -> Self {
+        Self::Slug(slug.to_string())
+    }
+}
+
+/// One Figure of a Project, as `list_figures` gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureInfo {
+    /// The index to pass as `figure` (from 0).
+    pub index: usize,
+    /// The Figure's slug, which also names its folder `figures/<slug>/`: the other way to pass
+    /// `figure`.
+    pub slug: String,
+    /// The Figure's name (its metadata `figure`, e.g. "Fig. 3"), if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The window shows this Figure, so a call with no `figure` acts on it (Live mode only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub active: bool,
+    pub image_width: u32,
+    pub image_height: u32,
+    /// The Calibration is complete and usable.
+    pub calibrated: bool,
+    pub datasets: usize,
+    /// Points in all its Datasets.
+    pub points: usize,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl FigureInfo {
+    /// The Figures of `project` in order; `active` is the one the window shows, if any.
+    pub fn list(project: &Project, active: Option<usize>) -> Vec<Self> {
+        (0..project.figures.len())
+            .map(|i| Self::of(project, i, active == Some(i)))
+            .collect()
+    }
+
+    fn of(project: &Project, index: usize, active: bool) -> Self {
+        let f = &project.figures[index];
+        Self {
+            index,
+            slug: f.slug.clone(),
+            name: f.metadata.figure.clone().filter(|n| !n.trim().is_empty()),
+            active,
+            image_width: f.image_width,
+            image_height: f.image_height,
+            calibrated: f.calibration.to_value(0.0, 0.0).is_ok(),
+            datasets: f.datasets.len(),
+            points: f.datasets.iter().map(|d| d.points.len()).sum(),
+        }
+    }
+
+    /// The Figure at `index` of `project`; `None` if there is no such Figure.
+    pub fn at(project: &Project, index: usize, active: Option<usize>) -> Option<Self> {
+        (index < project.figures.len()).then(|| Self::of(project, index, active == Some(index)))
+    }
+
+    /// `0 `fig` ("Fig. 2")`: how an error names a Figure.
+    fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{} `{}` (\"{}\")", self.index, self.slug, name),
+            None => format!("{} `{}`", self.index, self.slug),
+        }
+    }
+}
+
+/// The Figures of `project`, in a sentence part for an error: ``0 `fig`; 1 `fig-2` ("Fig. 3")``.
+fn figure_labels(project: &Project) -> String {
+    FigureInfo::list(project, None)
+        .iter()
+        .map(FigureInfo::label)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The index of the Figure a call acts on. With `figure`, that Figure (an index, or an exact
+/// slug), or an error listing the Figures there are. Without it, `default` (Live mode: the Figure
+/// the window shows), else the Project's only Figure; a Project of several Figures with no
+/// default is an error that lists them, so a call never guesses which one was meant.
+pub fn resolve_figure(
+    project: &Project,
+    figure: Option<&FigureRef>,
+    default: Option<usize>,
+) -> Result<usize, String> {
+    let count = project.figures.len();
+    match figure {
+        Some(FigureRef::Index(i)) if *i < count => Ok(*i),
+        Some(FigureRef::Slug(slug)) => project
+            .figures
+            .iter()
+            .position(|f| f.slug == slug.trim())
+            .ok_or_else(|| {
+                format!(
+                    "no Figure with slug `{slug}`: the Figures are {}. Pass `figure` as one of \
+                     these indices or slugs",
+                    figure_labels(project)
+                )
+            }),
+        Some(FigureRef::Index(i)) => Err(format!(
+            "no Figure with index {i}: the Figures are {}. Pass `figure` as one of these \
+             indices or slugs",
+            figure_labels(project)
+        )),
+        None => match default {
+            Some(i) if i < count => Ok(i),
+            _ if count == 1 => Ok(0),
+            _ => Err(format!(
+                "this Project has {count} Figures, so say which one with `figure` (an index or \
+                 a slug): {}",
+                figure_labels(project)
+            )),
+        },
     }
 }
 
@@ -143,6 +279,11 @@ pub enum Operation {
     },
     /// Turn Rotation correction (all four points map a rotated or skewed scan) on or off.
     SetRotationCorrection {
+        on: bool,
+    },
+    /// Turn Shared origin (X1 and Y1 at one pixel, each with its own value) on or off. On moves
+    /// Y1 to X1's pixel when both are set; off keeps every position.
+    SetSharedOrigin {
         on: bool,
     },
     /// Add an empty Dataset; without `colour` it takes the next unused palette colour.
@@ -371,24 +512,26 @@ fn field_name(field: MetaField) -> String {
         .unwrap_or_else(|| format!("{field:?}"))
 }
 
-/// Apply one Operation to the History: one undo step if it changed the Project, nothing if it
-/// asked for what already was, and on `Err` the History (Project, undo and redo) is untouched.
+/// Apply one Operation to the Figure at index `figure` of the History's Project: one undo step if
+/// it changed the Project, nothing if it asked for what already was, and on `Err` the History
+/// (Project, undo and redo) is untouched. A `figure` that does not exist is refused.
 ///
 /// An Operation that reads the image (`auto_trace`) is refused here; see [`apply_with_image`].
-pub fn apply(history: &mut History, op: Operation) -> Result<OpOutcome, OpError> {
-    apply_with_image(history, op, None)
+pub fn apply(history: &mut History, figure: usize, op: Operation) -> Result<OpOutcome, OpError> {
+    apply_with_image(history, figure, op, None)
 }
 
-/// Like [`apply`], with the Project's loaded source image for the Operations that read it
+/// Like [`apply`], with the Figure's loaded source image for the Operations that read it
 /// (`auto_trace`; the others ignore it). With `None`, `auto_trace` is refused with
 /// [`OpError::NoImage`].
 pub fn apply_with_image(
     history: &mut History,
+    figure: usize,
     op: Operation,
     image: Option<&RgbaImage>,
 ) -> Result<OpOutcome, OpError> {
     let before = history.project().clone();
-    let mut outcome = history.edit(|project| run(project, op, image))?;
+    let mut outcome = history.edit_figure(figure, |f| run(f, op, image))?;
     outcome.changed = *history.project() != before;
     if !outcome.changed {
         outcome.message = format!("no change (already so): {}", outcome.message);
@@ -396,7 +539,52 @@ pub fn apply_with_image(
     Ok(outcome)
 }
 
-fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOutcome, OpError> {
+// Project-level operations: the Figures of a Project and its Shared metadata. Each one is one undo
+// step or is refused with the History untouched. The step records the Figure it changed (none for
+// the Shared metadata), which `History::undo_step` and `History::redo_step` report.
+
+/// Add a Figure at the end of the Project (one undo step); returns its index. It takes the
+/// Shared metadata as its own copy (see [`Project::add_figure`]). The image copy is not made
+/// here: `ProjectFile::new_figure_from_file` / `new_figure_from_image` copy the image into its
+/// folder and return the `figure` to pass, so an undo never touches the disk.
+pub fn add_figure(history: &mut History, figure: Figure) -> Result<usize, ProjectError> {
+    let index = history.project().figures.len();
+    history.edit_at(Some(index), |p| p.add_figure(figure))
+}
+
+/// Name the Figure at `index` (one undo step): its metadata `figure`, never its slug.
+pub fn rename_figure(history: &mut History, index: usize, name: &str) -> Result<(), ProjectError> {
+    history.edit_at(Some(index), |p| p.rename_figure(index, name))
+}
+
+/// Remove the Figure at `index` (one undo step) and return it; refused for the last one. Its
+/// folder is deleted only by a Save, so an undo before then brings the Figure back whole.
+pub fn remove_figure(history: &mut History, index: usize) -> Result<Figure, ProjectError> {
+    history.edit_at(Some(index), |p| p.remove_figure(index))
+}
+
+/// Set a Shared metadata field from text (one undo step, no Figure; no step if the value is
+/// the one it had). The Figures already made keep their own copy: see [`apply_shared_field`].
+pub fn set_shared_field(
+    history: &mut History,
+    field: MetaField,
+    text: &str,
+) -> Result<(), ProjectError> {
+    history.edit_at(None, |p| p.set_shared_field(field, text))
+}
+
+/// Copy the current Shared value of `field` into the Figures whose value is `old` (one undo
+/// step, no Figure; no step if none matches). `old` is the text the Shared field showed before
+/// its change ([`crate::project::SharedMetadata::field_text`]). Returns how many Figures changed.
+pub fn apply_shared_field(
+    history: &mut History,
+    field: MetaField,
+    old: &str,
+) -> Result<usize, ProjectError> {
+    history.edit_at(None, |p| p.apply_shared_field(field, old))
+}
+
+fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOutcome, OpError> {
     match op {
         Operation::SetCrop {
             x,
@@ -419,11 +607,29 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
             py,
             value,
         } => {
+            let before = p.calibration.clone();
             p.calibration
                 .set_point(slot, CalibrationPoint { px, py, value })
                 .map_err(|error| cal_error(Some(slot), error))?;
+            // With Shared origin on, X1 and Y1 move together: say so when the other one moved.
+            let partner = match slot {
+                CalibrationSlot::X1 => Some(CalibrationSlot::Y1),
+                CalibrationSlot::Y1 => Some(CalibrationSlot::X1),
+                CalibrationSlot::X2 | CalibrationSlot::Y2 => None,
+            };
+            let moved = |q: &Calibration, s| q.point(s).map(|c| (c.px, c.py));
+            let note = match partner {
+                Some(other)
+                    if p.calibration.shared_origin
+                        && moved(&before, other).is_some()
+                        && moved(&before, other) != moved(&p.calibration, other) =>
+                {
+                    format!("; shared origin: {other} moved to the same pixel")
+                }
+                _ => String::new(),
+            };
             Ok(say(format!(
-                "calibration point {slot} set to ({px}, {py}) = {value}; {}",
+                "calibration point {slot} set to ({px}, {py}) = {value}; {}{note}",
                 calibration_note(&p.calibration)
             )))
         }
@@ -444,6 +650,8 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
             rotation_correction,
         } => {
             let mut next = Calibration::new();
+            // A Figure with Shared origin on keeps it: Y1 then takes X1's pixel.
+            let shared_origin = p.calibration.shared_origin;
             next.x_scale = x_scale.unwrap_or(p.calibration.x_scale);
             next.y_scale = y_scale.unwrap_or(p.calibration.y_scale);
             next.rotation_correction =
@@ -457,11 +665,19 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
                 next.set_point(slot, point)
                     .map_err(|error| cal_error(Some(slot), error))?;
             }
+            let mut note = String::new();
+            if shared_origin {
+                next.set_shared_origin(true)
+                    .map_err(|error| cal_error(Some(CalibrationSlot::Y1), error))?;
+                if next.y1 != Some(y1) {
+                    note = "; shared origin: y1 moved to x1's pixel".to_string();
+                }
+            }
             next.to_value(0.0, 0.0)
                 .map_err(|error| cal_error(None, error))?;
             p.calibration = next;
             Ok(say(format!(
-                "calibration replaced; {}",
+                "calibration replaced; {}{note}",
                 calibration_note(&p.calibration)
             )))
         }
@@ -489,6 +705,15 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
                 .map_err(|error| cal_error(None, error))?;
             Ok(say(format!(
                 "rotation correction {}",
+                if on { "on" } else { "off" }
+            )))
+        }
+        Operation::SetSharedOrigin { on } => {
+            p.calibration
+                .set_shared_origin(on)
+                .map_err(|error| cal_error(None, error))?;
+            Ok(say(format!(
+                "shared origin {}",
                 if on { "on" } else { "off" }
             )))
         }
@@ -741,7 +966,7 @@ fn cal_error(slot: Option<CalibrationSlot>, error: CalibrationError) -> OpError 
 }
 
 /// The index of the referenced Dataset, or an error naming the Datasets there are.
-pub(crate) fn resolve(p: &Project, wanted: &DatasetRef) -> Result<usize, OpError> {
+pub(crate) fn resolve(p: &Figure, wanted: &DatasetRef) -> Result<usize, OpError> {
     let found = match wanted {
         DatasetRef::Index(i) => (*i < p.datasets.len()).then_some(*i),
         DatasetRef::Name(n) => p.datasets.iter().position(|d| d.name == n.trim()),
@@ -752,7 +977,7 @@ pub(crate) fn resolve(p: &Project, wanted: &DatasetRef) -> Result<usize, OpError
     })
 }
 
-fn check_point(p: &Project, dataset: usize, point: usize) -> Result<(), OpError> {
+fn check_point(p: &Figure, dataset: usize, point: usize) -> Result<(), OpError> {
     let d = &p.datasets[dataset];
     if point < d.points.len() {
         Ok(())
@@ -781,11 +1006,19 @@ fn calibration_note(cal: &Calibration) -> String {
     }
 }
 
-/// A serialisable summary of a Project, for an agent to read.
+/// A serialisable summary of one Figure of a Project, for an agent to read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectState {
     pub name: String,
-    /// Pixel size of the image (0 for a Project not yet created on disk).
+    /// Index of the Figure this state describes (from 0), and its slug: pass either as `figure`.
+    #[serde(default)]
+    pub figure: usize,
+    #[serde(default)]
+    pub figure_slug: String,
+    /// How many Figures the Project has (`list_figures` names them).
+    #[serde(default)]
+    pub figure_count: usize,
+    /// Pixel size of the image (0 for a Figure not yet created on disk).
     pub image_width: u32,
     pub image_height: u32,
     pub crop: Option<CropRegion>,
@@ -809,6 +1042,9 @@ pub struct CalibrationState {
     pub x_scale: AxisScale,
     pub y_scale: AxisScale,
     pub rotation_correction: bool,
+    /// X1 and Y1 share one pixel position (each keeps its value).
+    #[serde(default)]
+    pub shared_origin: bool,
     pub x1: Option<CalibrationPoint>,
     pub x2: Option<CalibrationPoint>,
     pub y1: Option<CalibrationPoint>,
@@ -838,6 +1074,7 @@ impl CalibrationState {
             x_scale: cal.x_scale,
             y_scale: cal.y_scale,
             rotation_correction: cal.rotation_correction,
+            shared_origin: cal.shared_origin,
             x1: cal.x1,
             x2: cal.x2,
             y1: cal.y1,
@@ -875,22 +1112,31 @@ pub struct PointState {
 }
 
 impl ProjectState {
-    pub fn new(project: &Project, can_undo: bool, can_redo: bool) -> Self {
-        let calibration = CalibrationState::of(&project.calibration);
-        let datasets = project
+    /// The state of the Figure at index `figure` of `project` (named after the Project); `Err` if
+    /// there is no such Figure.
+    pub fn new(
+        project: &Project,
+        figure: usize,
+        can_undo: bool,
+        can_redo: bool,
+    ) -> Result<Self, ProjectError> {
+        let index = figure;
+        let figure = project.figure(index)?;
+        let calibration = CalibrationState::of(&figure.calibration);
+        let datasets = figure
             .datasets
             .iter()
             .enumerate()
             .map(|(index, d)| DatasetState {
                 index,
                 name: d.name.clone(),
-                colour: format_hex(project.colour_of(index)),
+                colour: format_hex(figure.colour_of(index)),
                 points: d
                     .points
                     .iter()
                     .enumerate()
                     .map(|(i, point)| {
-                        let value = project.calibration.to_value(point.px, point.py).ok();
+                        let value = figure.calibration.to_value(point.px, point.py).ok();
                         PointState {
                             index: i,
                             px: point.px,
@@ -903,34 +1149,44 @@ impl ProjectState {
                 zone_stamps: d.zones.len(),
             })
             .collect();
-        Self {
+        Ok(Self {
             name: project.name.clone(),
-            image_width: project.image_width,
-            image_height: project.image_height,
-            crop: project.crop,
+            figure: index,
+            figure_slug: figure.slug.clone(),
+            figure_count: project.figures.len(),
+            image_width: figure.image_width,
+            image_height: figure.image_height,
+            crop: figure.crop,
             calibration,
             datasets,
-            metadata: project.metadata.clone(),
+            metadata: figure.metadata.clone(),
             can_undo,
             can_redo,
-        }
+        })
     }
 
-    /// The state of the History's current Project, with its undo and redo availability.
-    pub fn of(history: &History) -> Self {
-        Self::new(history.project(), history.can_undo(), history.can_redo())
+    /// The state of the Figure at index `figure` of the History's current Project, with its undo
+    /// and redo availability.
+    pub fn of(history: &History, figure: usize) -> Result<Self, ProjectError> {
+        Self::new(
+            history.project(),
+            figure,
+            history.can_undo(),
+            history.can_redo(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::StepReport;
     use serde_json::json;
 
     fn history() -> History {
         let mut p = Project::new("fig");
-        p.image_width = 400;
-        p.image_height = 500;
+        p.figures[0].image_width = 400;
+        p.figures[0].image_height = 500;
         History::new(p)
     }
 
@@ -939,7 +1195,7 @@ mod tests {
     }
 
     fn run_json(h: &mut History, value: serde_json::Value) -> OpOutcome {
-        apply(h, op(value)).unwrap()
+        apply(h, 0, op(value)).unwrap()
     }
 
     /// Undo steps available.
@@ -957,7 +1213,7 @@ mod tests {
     fn one_step(h: &mut History, operation: Operation) -> OpOutcome {
         let before = h.project().clone();
         let steps = depth(h);
-        let outcome = apply(h, operation).unwrap();
+        let outcome = apply(h, 0, operation).unwrap();
         assert!(outcome.changed, "{outcome:?}");
         assert!(!outcome.message.is_empty());
         assert_ne!(*h.project(), before);
@@ -974,7 +1230,7 @@ mod tests {
     /// The Operation is refused with a readable error and the whole History is as before.
     fn refused(h: &mut History, operation: Operation) -> OpError {
         let before = h.clone();
-        let err = apply(h, operation).unwrap_err();
+        let err = apply(h, 0, operation).unwrap_err();
         assert_eq!(*h, before, "a refused Operation changes nothing: {err}");
         assert!(!err.to_string().is_empty());
         err
@@ -1018,11 +1274,11 @@ mod tests {
         );
         assert!(o.message.contains("crop set"));
         assert_eq!(
-            h.project().crop,
+            h.project().figures[0].crop,
             Some(CropRegion::new(10.0, 20.0, 300.0, 200.0).unwrap())
         );
         one_step(&mut h, op(json!({"op": "clear_crop"})));
-        assert_eq!(h.project().crop, None);
+        assert_eq!(h.project().figures[0].crop, None);
     }
 
     #[test]
@@ -1063,7 +1319,7 @@ mod tests {
         assert!(o.message.contains("incomplete"), "{}", o.message);
         assert!(o.message.contains("x2, y1, y2"), "{}", o.message);
         assert_eq!(
-            h.project().calibration.x1,
+            h.project().figures[0].calibration.x1,
             Some(CalibrationPoint {
                 px: 100.0,
                 py: 400.0,
@@ -1082,7 +1338,7 @@ mod tests {
             op(json!({"op": "clear_calibration_point", "slot": "x1"})),
         );
         assert!(o.message.contains("cleared"));
-        assert_eq!(h.project().calibration.x1, None);
+        assert_eq!(h.project().figures[0].calibration.x1, None);
     }
 
     #[test]
@@ -1116,8 +1372,12 @@ mod tests {
             &mut h,
             json!({"op": "set_calibration_point", "slot": "x1", "px": 100, "py": 400, "value": 1}),
         );
-        h.edit(|p| p.calibration.set_x_scale(AxisScale::Log10))
-            .unwrap();
+        h.edit_figure(0, |p| {
+            p.calibration
+                .set_x_scale(AxisScale::Log10)
+                .map_err(ProjectError::from)
+        })
+        .unwrap();
         let err = refused(
             &mut h,
             op(
@@ -1152,7 +1412,7 @@ mod tests {
                 "x_scale": "log10"})),
         );
         assert!(o.message.contains("calibration complete"), "{}", o.message);
-        let c = &h.project().calibration;
+        let c = &h.project().figures[0].calibration;
         assert!(c.is_complete());
         assert_eq!(
             (c.x_scale, c.y_scale),
@@ -1170,8 +1430,8 @@ mod tests {
                 "y1": {"px": 100, "py": 400, "value": 0},
                 "y2": {"px": 100, "py": 200, "value": 50}})),
         );
-        assert_eq!(h.project().calibration.x_scale, AxisScale::Log10);
-        assert_eq!(h.project().calibration.x2.unwrap().value, 1000.0);
+        assert_eq!(h.project().figures[0].calibration.x_scale, AxisScale::Log10);
+        assert_eq!(h.project().figures[0].calibration.x2.unwrap().value, 1000.0);
     }
 
     #[test]
@@ -1185,7 +1445,7 @@ mod tests {
                 "y1": {"px": 100, "py": 400, "value": 0},
                 "y2": {"px": 120, "py": 200, "value": 100}})),
         );
-        assert!(h.project().calibration.rotation_correction);
+        assert!(h.project().figures[0].calibration.rotation_correction);
         // Parallel axes are refused under rotation correction.
         let err = refused(
             &mut h,
@@ -1207,7 +1467,7 @@ mod tests {
     #[test]
     fn a_bad_calibration_is_refused_whole_and_keeps_the_old_one() {
         let mut h = calibrated();
-        let old = h.project().calibration.clone();
+        let old = h.project().figures[0].calibration.clone();
         // y1 and y2 share a value: refused at y2, nothing replaced.
         let err = refused(
             &mut h,
@@ -1224,7 +1484,7 @@ mod tests {
                 error: CalibrationError::SameValue
             }
         );
-        assert_eq!(h.project().calibration, old);
+        assert_eq!(h.project().figures[0].calibration, old);
         // Log scale with a zero value.
         let err = refused(
             &mut h,
@@ -1252,7 +1512,7 @@ mod tests {
             &mut h,
             op(json!({"op": "set_axis_scales", "x_scale": "log10"})),
         );
-        assert_eq!(h.project().calibration.x_scale, AxisScale::Log10);
+        assert_eq!(h.project().figures[0].calibration.x_scale, AxisScale::Log10);
         // y1 is 0: a log y axis is refused.
         let err = refused(
             &mut h,
@@ -1265,18 +1525,165 @@ mod tests {
             op(json!({"op": "set_axis_scales", "x_scale": "linear", "y_scale": "log10"})),
         );
         assert!(matches!(err, OpError::Calibration { .. }));
-        assert_eq!(h.project().calibration.x_scale, AxisScale::Log10);
+        assert_eq!(h.project().figures[0].calibration.x_scale, AxisScale::Log10);
 
         one_step(
             &mut h,
             op(json!({"op": "set_rotation_correction", "on": true})),
         );
-        assert!(h.project().calibration.rotation_correction);
+        assert!(h.project().figures[0].calibration.rotation_correction);
         let o = run_json(&mut h, json!({"op": "set_rotation_correction", "on": true}));
         assert!(!o.changed);
         one_step(
             &mut h,
             op(json!({"op": "set_rotation_correction", "on": false})),
+        );
+    }
+
+    #[test]
+    fn shared_origin_toggle_is_one_undo_step() {
+        let mut h = history();
+        for (slot, px, py, value) in [
+            ("x1", 100, 400, 0),
+            ("x2", 300, 400, 10),
+            ("y1", 90, 380, 5),
+            ("y2", 90, 200, 100),
+        ] {
+            run_json(
+                &mut h,
+                json!({"op": "set_calibration_point", "slot": slot, "px": px, "py": py, "value": value}),
+            );
+        }
+        let before = h.project().figures[0].calibration.clone();
+        assert!(!before.shared_origin);
+
+        let on = one_step(&mut h, op(json!({"op": "set_shared_origin", "on": true})));
+        assert!(on.message.contains("shared origin on"), "{}", on.message);
+        let c = h.project().figures[0].calibration.clone();
+        assert!(c.shared_origin);
+        let (x1, y1) = (c.x1.unwrap(), c.y1.unwrap());
+        assert_eq!((y1.px, y1.py), (x1.px, x1.py), "Y1 moved to X1's pixel");
+        assert_eq!((y1.value, x1.value), (5.0, 0.0), "the values stay apart");
+        assert_eq!(c.x2, before.x2);
+        assert_eq!(c.y2, before.y2);
+        assert!(CalibrationState::of(&c).shared_origin);
+
+        // Asking again changes nothing, and adds no step.
+        assert!(!run_json(&mut h, json!({"op": "set_shared_origin", "on": true})).changed);
+
+        // One undo undoes the whole change: the flag and the move.
+        assert!(h.undo());
+        assert_eq!(h.project().figures[0].calibration, before);
+
+        // Off keeps the positions, also in one step.
+        h.redo();
+        one_step(&mut h, op(json!({"op": "set_shared_origin", "on": false})));
+        let off = h.project().figures[0].calibration.clone();
+        assert!(!off.shared_origin);
+        assert_eq!((off.x1, off.y1), (c.x1, c.y1));
+    }
+
+    #[test]
+    fn set_calibration_point_says_when_the_shared_partner_moved() {
+        let mut h = calibrated(); // X1 and Y1 at (100, 400)
+        // Without Shared origin: no note, Y1 stays.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x1", "px": 110, "py": 410, "value": 0}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+        assert_eq!(h.project().figures[0].calibration.y1.unwrap().px, 100.0);
+        run_json(&mut h, json!({"op": "set_shared_origin", "on": true}));
+        // X1 moved: Y1 followed.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x1", "px": 120, "py": 420, "value": 0}),
+        );
+        assert!(
+            o.message
+                .contains("shared origin: y1 moved to the same pixel"),
+            "{}",
+            o.message
+        );
+        // Y1 moved: X1 followed.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "y1", "px": 130, "py": 430, "value": 0}),
+        );
+        assert!(
+            o.message
+                .contains("shared origin: x1 moved to the same pixel"),
+            "{}",
+            o.message
+        );
+        // X2 has no partner; X1 set to where Y1 already is moves nothing.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x2", "px": 310, "py": 400, "value": 10}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration_point", "slot": "x1", "px": 130, "py": 430, "value": 1}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+    }
+
+    #[test]
+    fn shared_origin_is_refused_when_it_would_break_the_calibration() {
+        let mut h = history();
+        for (slot, px, py, value) in [
+            ("x1", 100, 200, 0),
+            ("x2", 300, 400, 10),
+            ("y1", 90, 380, 5),
+            ("y2", 90, 200, 100),
+        ] {
+            run_json(
+                &mut h,
+                json!({"op": "set_calibration_point", "slot": slot, "px": px, "py": py, "value": value}),
+            );
+        }
+        // Y1 would land on Y2's pixel row.
+        let err = refused(&mut h, op(json!({"op": "set_shared_origin", "on": true})));
+        assert!(err.to_string().contains("different pixel"), "{err}");
+    }
+
+    #[test]
+    fn set_calibration_keeps_shared_origin_and_aligns_y1() {
+        let mut h = calibrated();
+        run_json(&mut h, json!({"op": "set_shared_origin", "on": true}));
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration",
+                "x1": {"px": 50, "py": 300, "value": 1},
+                "x2": {"px": 250, "py": 300, "value": 11},
+                "y1": {"px": 40, "py": 290, "value": 2},
+                "y2": {"px": 50, "py": 100, "value": 99}}),
+        );
+        assert!(
+            o.message.contains("shared origin: y1 moved to x1's pixel"),
+            "{}",
+            o.message
+        );
+        // Points that already share the pixel need no note.
+        let o = run_json(
+            &mut h,
+            json!({"op": "set_calibration",
+                "x1": {"px": 50, "py": 300, "value": 1},
+                "x2": {"px": 250, "py": 300, "value": 11},
+                "y1": {"px": 50, "py": 300, "value": 2},
+                "y2": {"px": 50, "py": 100, "value": 99}}),
+        );
+        assert!(!o.message.contains("shared origin"), "{}", o.message);
+        let c = &h.project().figures[0].calibration;
+        assert!(c.shared_origin);
+        assert_eq!(
+            c.y1,
+            Some(CalibrationPoint {
+                px: 50.0,
+                py: 300.0,
+                value: 2.0
+            })
         );
     }
 
@@ -1307,42 +1714,45 @@ mod tests {
         let mut h = history();
         let o = one_step(&mut h, op(json!({"op": "add_dataset", "name": " OH "})));
         assert_eq!(o.dataset, Some(0));
-        assert_eq!(h.project().datasets[0].name, "OH");
+        assert_eq!(h.project().figures[0].datasets[0].name, "OH");
         let o = one_step(
             &mut h,
             op(json!({"op": "add_dataset", "name": "H2O2", "colour": "#102030"})),
         );
         assert_eq!(o.dataset, Some(1));
-        assert_eq!(h.project().datasets[1].colour, Some([0x10, 0x20, 0x30]));
+        assert_eq!(
+            h.project().figures[0].datasets[1].colour,
+            Some([0x10, 0x20, 0x30])
+        );
         one_step(
             &mut h,
             op(json!({"op": "add_dataset", "name": "e-", "colour": [1, 2, 3]})),
         );
-        assert_eq!(h.project().datasets[2].colour, Some([1, 2, 3]));
+        assert_eq!(h.project().figures[0].datasets[2].colour, Some([1, 2, 3]));
 
         // By index or by name.
         one_step(
             &mut h,
             op(json!({"op": "rename_dataset", "dataset": 0, "name": "OH radical"})),
         );
-        assert_eq!(h.project().datasets[0].name, "OH radical");
+        assert_eq!(h.project().figures[0].datasets[0].name, "OH radical");
         one_step(
             &mut h,
             op(json!({"op": "rename_dataset", "dataset": "H2O2", "name": "peroxide"})),
         );
-        assert_eq!(h.project().datasets[1].name, "peroxide");
+        assert_eq!(h.project().figures[0].datasets[1].name, "peroxide");
         one_step(
             &mut h,
             op(json!({"op": "recolour_dataset", "dataset": "peroxide", "colour": "ff0000"})),
         );
-        assert_eq!(h.project().datasets[1].colour, Some([255, 0, 0]));
+        assert_eq!(h.project().figures[0].datasets[1].colour, Some([255, 0, 0]));
         let o = one_step(
             &mut h,
             op(json!({"op": "remove_dataset", "dataset": "OH radical"})),
         );
         assert!(o.message.contains("removed dataset 0"), "{}", o.message);
-        assert_eq!(h.project().datasets.len(), 2);
-        assert_eq!(h.project().datasets[0].name, "peroxide");
+        assert_eq!(h.project().figures[0].datasets.len(), 2);
+        assert_eq!(h.project().figures[0].datasets[0].name, "peroxide");
     }
 
     #[test]
@@ -1350,7 +1760,7 @@ mod tests {
         let mut h = with_points();
         let before = h.project().clone();
         one_step(&mut h, op(json!({"op": "remove_dataset", "dataset": "OH"})));
-        assert!(h.project().datasets.is_empty());
+        assert!(h.project().figures[0].datasets.is_empty());
         assert!(h.undo());
         assert_eq!(*h.project(), before);
     }
@@ -1393,7 +1803,11 @@ mod tests {
             op(json!({"op": "add_dataset", "name": "new", "colour": "red"})),
         );
         assert!(matches!(err, OpError::BadColour(_)));
-        assert_eq!(h.project().datasets.len(), 2, "no half-added dataset");
+        assert_eq!(
+            h.project().figures[0].datasets.len(),
+            2,
+            "no half-added dataset"
+        );
         refused(
             &mut h,
             op(json!({"op": "recolour_dataset", "dataset": 0, "colour": "#12"})),
@@ -1415,10 +1829,10 @@ mod tests {
             op(json!({"op": "add_points", "dataset": 0, "points": [{"px": 300, "py": 200}]})),
         );
         assert_eq!(o.new_points, [2]);
-        assert_eq!(h.project().datasets[0].points.len(), 3);
+        assert_eq!(h.project().figures[0].datasets[0].points.len(), 3);
         // The undo of the second call removes only its Point.
         assert!(h.undo());
-        assert_eq!(h.project().datasets[0].points.len(), 2);
+        assert_eq!(h.project().figures[0].datasets[0].points.len(), 2);
     }
 
     #[test]
@@ -1447,7 +1861,7 @@ mod tests {
                 ],
             },
         );
-        assert!(h.project().datasets[0].points.is_empty());
+        assert!(h.project().figures[0].datasets[0].points.is_empty());
     }
 
     #[test]
@@ -1458,7 +1872,7 @@ mod tests {
             op(json!({"op": "move_point", "dataset": "OH", "point": 1, "px": 210.5, "py": 290.25})),
         );
         assert_eq!(
-            h.project().datasets[0].points[1],
+            h.project().figures[0].datasets[0].points[1],
             Point {
                 px: 210.5,
                 py: 290.25
@@ -1473,8 +1887,8 @@ mod tests {
             "{}",
             o.message
         );
-        assert_eq!(h.project().datasets[0].points.len(), 2);
-        assert_eq!(h.project().datasets[0].points[0].px, 210.5);
+        assert_eq!(h.project().figures[0].datasets[0].points.len(), 2);
+        assert_eq!(h.project().figures[0].datasets[0].points[0].px, 210.5);
     }
 
     #[test]
@@ -1524,7 +1938,7 @@ mod tests {
                 "y_unit": "molecules/100 eV", "note": "+-5 %", "snap_x": [1, 10, 100]}})),
         );
         assert!(o.message.contains("snap_x"), "{}", o.message);
-        let m = &h.project().metadata;
+        let m = &h.project().figures[0].metadata;
         assert_eq!(m.paper.as_deref(), Some("Doe_2020"));
         assert_eq!(m.page, Some(7));
         assert_eq!(m.source, Some(crate::Source::Si));
@@ -1538,7 +1952,7 @@ mod tests {
                 json!({"op": "set_metadata", "fields": {"page": "8", "snap_x": "2, 4", "paper": null, "source": ""}}),
             ),
         );
-        let m = &h.project().metadata;
+        let m = &h.project().figures[0].metadata;
         assert_eq!((m.page, m.paper.clone(), m.source), (Some(8), None, None));
         assert_eq!(m.snap_x, [2.0, 4.0]);
     }
@@ -1568,7 +1982,10 @@ mod tests {
             err.to_string().starts_with("metadata field `page`: "),
             "{err}"
         );
-        assert_eq!(h.project().metadata.paper.as_deref(), Some("keep"));
+        assert_eq!(
+            h.project().figures[0].metadata.paper.as_deref(),
+            Some("keep")
+        );
         let err = refused(
             &mut h,
             op(json!({"op": "set_metadata", "fields": {"source": "supplementary"}})),
@@ -1612,8 +2029,7 @@ mod tests {
         assert!(h.can_redo());
         run_json(&mut h, json!({"op": "add_dataset", "name": "C"}));
         assert!(!h.can_redo());
-        let names: Vec<_> = h
-            .project()
+        let names: Vec<_> = h.project().figures[0]
             .datasets
             .iter()
             .map(|d| d.name.clone())
@@ -1621,7 +2037,7 @@ mod tests {
         assert_eq!(names, ["A", "C"]);
         assert!(h.undo() && h.undo());
         assert!(!h.undo());
-        assert!(h.project().datasets.is_empty());
+        assert!(h.project().figures[0].datasets.is_empty());
     }
 
     #[test]
@@ -1637,6 +2053,7 @@ mod tests {
                 "x_scale": "log10", "y_scale": null, "rotation_correction": true}),
             json!({"op": "set_axis_scales", "x_scale": "linear", "y_scale": null}),
             json!({"op": "set_rotation_correction", "on": false}),
+            json!({"op": "set_shared_origin", "on": true}),
             json!({"op": "add_dataset", "name": "OH", "colour": "#e6194b"}),
             json!({"op": "add_dataset", "name": "OH", "colour": [1, 2, 3]}),
             json!({"op": "add_dataset", "name": "OH", "colour": null}),
@@ -1776,15 +2193,20 @@ mod tests {
         with_snap_x(&mut h, &[2.0, 5.0, 8.0]);
         let steps = depth(&h);
         let before = h.project().clone();
-        let o =
-            apply_with_image(&mut h, auto_trace_op(0, TraceKind::Line, false), Some(&img)).unwrap();
+        let o = apply_with_image(
+            &mut h,
+            0,
+            auto_trace_op(0, TraceKind::Line, false),
+            Some(&img),
+        )
+        .unwrap();
         assert!(o.changed && o.dataset == Some(0), "{o:?}");
         assert_eq!(o.new_points, vec![0, 1, 2]);
         assert!(o.message.contains("snap-x"), "{}", o.message);
         assert_eq!(depth(&h), steps + 1, "exactly one undo step");
         // x = 2, 5, 8 is px 140, 200, 260. The line is drawn on pixel indices, so in pixel-centre
         // coordinates it is py = 401 - (px - 100).
-        let points = &h.project().datasets[0].points;
+        let points = &h.project().figures[0].datasets[0].points;
         for (pt, x) in points.iter().zip([2.0, 5.0, 8.0]) {
             assert!((pt.px - (100.0 + 20.0 * x)).abs() < 0.1, "{pt:?}");
             assert!((pt.py - (401.0 - 20.0 * x)).abs() < 0.6, "{pt:?}");
@@ -1813,12 +2235,13 @@ mod tests {
         let mut h = with_dataset();
         let o = apply_with_image(
             &mut h,
+            0,
             auto_trace_op(0, TraceKind::Markers, false),
             Some(&img),
         )
         .unwrap();
         assert_eq!(o.new_points.len(), 3);
-        let points = &h.project().datasets[0].points;
+        let points = &h.project().figures[0].datasets[0].points;
         assert_eq!(
             (points[0].px, points[0].py, points[2].px, points[2].py),
             (150.5, 350.5, 250.5, 250.5)
@@ -1829,7 +2252,7 @@ mod tests {
     fn set_trace_settings_is_one_step_and_a_metric_switch_resets_the_tolerance() {
         let mut h = with_dataset();
         let settings = |h: &History| {
-            let d = &h.project().datasets[0];
+            let d = &h.project().figures[0].datasets[0];
             (d.effective_metric(), d.effective_tolerance())
         };
         assert_eq!(settings(&h), (ColourMetric::DeltaE, 10.0));
@@ -1856,6 +2279,7 @@ mod tests {
         // The same metric again, without a tolerance, keeps it.
         let o = apply(
             &mut h,
+            0,
             op(json!({"op": "set_trace_settings", "dataset": 0, "metric": "rgb"})),
         )
         .unwrap();
@@ -1931,7 +2355,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
-            apply_with_image(h, op(value), Some(&img))
+            apply_with_image(h, 0, op(value), Some(&img))
         };
 
         // No settings anywhere: delta E 10 finds them.
@@ -2009,23 +2433,23 @@ mod tests {
                 json!({"kind": "stroke", "points": [{"px": 1, "py": 2}], "radius": 3}),
             ),
         );
-        let zones = &h.project().datasets[0].zones;
+        let zones = &h.project().figures[0].datasets[0].zones;
         assert_eq!(
             zones.iter().map(|z| z.mode).collect::<Vec<_>>(),
             [ZoneMode::Include, ZoneMode::Exclude, ZoneMode::Erase]
         );
-        assert_eq!(ProjectState::of(&h).datasets[0].zone_stamps, 3);
+        assert_eq!(ProjectState::of(&h, 0).unwrap().datasets[0].zone_stamps, 3);
 
         let o = one_step(&mut h, op(json!({"op": "clear_zones", "dataset": "OH"})));
         assert!(o.message.contains("3 zone stamps"), "{o:?}");
-        assert!(h.project().datasets[0].zones.is_empty());
+        assert!(h.project().figures[0].datasets[0].zones.is_empty());
         // Nothing left to clear: no change, no undo step.
         let steps = depth(&h);
-        let o = apply(&mut h, op(json!({"op": "clear_zones", "dataset": 0}))).unwrap();
+        let o = apply(&mut h, 0, op(json!({"op": "clear_zones", "dataset": 0}))).unwrap();
         assert!(!o.changed && o.message.starts_with("no change"), "{o:?}");
         assert_eq!(depth(&h), steps);
         // The state of a dataset without zones does not mention them.
-        let state = serde_json::to_value(ProjectState::of(&h)).unwrap();
+        let state = serde_json::to_value(ProjectState::of(&h, 0).unwrap()).unwrap();
         assert!(state["datasets"][0].get("zone_stamps").is_none(), "{state}");
     }
 
@@ -2079,12 +2503,12 @@ mod tests {
             if let Operation::AutoTrace { n, .. } = &mut o {
                 *n = Some(8);
             }
-            apply_with_image(h, o, Some(&img)).unwrap()
+            apply_with_image(h, 0, o, Some(&img)).unwrap()
         };
         let o = trace(&mut h, 0);
         assert!(o.message.contains("1 trace zone stamps"), "{}", o.message);
         let xs = |h: &History, d: usize| -> Vec<f64> {
-            h.project().datasets[d]
+            h.project().figures[0].datasets[d]
                 .points
                 .iter()
                 .map(|p| p.px)
@@ -2118,8 +2542,13 @@ mod tests {
         let mut h = with_points();
         with_snap_x(&mut h, &[4.0, 6.0]);
         let before = h.clone();
-        let e = apply_with_image(&mut h, auto_trace_op(0, TraceKind::Line, false), Some(&img))
-            .unwrap_err();
+        let e = apply_with_image(
+            &mut h,
+            0,
+            auto_trace_op(0, TraceKind::Line, false),
+            Some(&img),
+        )
+        .unwrap_err();
         assert_eq!(
             e,
             OpError::DatasetNotEmpty {
@@ -2131,9 +2560,14 @@ mod tests {
         assert_eq!(h, before, "a refused Operation changes nothing");
 
         let steps = depth(&h);
-        let o =
-            apply_with_image(&mut h, auto_trace_op(0, TraceKind::Line, true), Some(&img)).unwrap();
-        assert_eq!(h.project().datasets[0].points.len(), 2);
+        let o = apply_with_image(
+            &mut h,
+            0,
+            auto_trace_op(0, TraceKind::Line, true),
+            Some(&img),
+        )
+        .unwrap();
+        assert_eq!(h.project().figures[0].datasets[0].points.len(), 2);
         assert!(
             o.message.contains("replaced its 3 earlier points"),
             "{}",
@@ -2142,7 +2576,7 @@ mod tests {
         assert_eq!(depth(&h), steps + 1);
         assert!(h.undo());
         assert_eq!(
-            h.project().datasets[0].points.len(),
+            h.project().figures[0].datasets[0].points.len(),
             3,
             "undo brings the 3 back"
         );
@@ -2168,6 +2602,7 @@ mod tests {
         let before = h.clone();
         let e = apply_with_image(
             &mut h,
+            0,
             auto_trace_op(0, TraceKind::Markers, false),
             Some(&img),
         )
@@ -2180,8 +2615,13 @@ mod tests {
         assert_eq!(h, before);
 
         // No such dataset, bad tolerance, incomplete calibration for a line.
-        let e = apply_with_image(&mut h, auto_trace_op(3, TraceKind::Line, false), Some(&img))
-            .unwrap_err();
+        let e = apply_with_image(
+            &mut h,
+            0,
+            auto_trace_op(3, TraceKind::Line, false),
+            Some(&img),
+        )
+        .unwrap_err();
         assert!(matches!(e, OpError::NoSuchDataset { .. }));
         let bad = Operation::AutoTrace {
             dataset: 0.into(),
@@ -2192,7 +2632,7 @@ mod tests {
             sampling: LineSampling::default(),
             replace: false,
         };
-        let e = apply_with_image(&mut h, bad, Some(&img)).unwrap_err();
+        let e = apply_with_image(&mut h, 0, bad, Some(&img)).unwrap_err();
         assert!(matches!(e, OpError::Trace(TraceError::BadTolerance { .. })));
         let mut uncalibrated = history();
         run_json(
@@ -2201,6 +2641,7 @@ mod tests {
         );
         let e = apply_with_image(
             &mut uncalibrated,
+            0,
             auto_trace_op(0, TraceKind::Line, false),
             Some(&img),
         )
@@ -2218,6 +2659,7 @@ mod tests {
         let mut h = history();
         let o = apply_with_image(
             &mut h,
+            0,
             op(json!({"op": "add_dataset", "name": "A"})),
             Some(&img),
         )
@@ -2258,7 +2700,7 @@ mod tests {
             &mut h,
             json!({"op": "set_metadata", "fields": {"paper": "Doe", "page": 2}}),
         );
-        let s = ProjectState::of(&h);
+        let s = ProjectState::of(&h, 0).unwrap();
         assert_eq!(
             (s.name.as_str(), s.image_width, s.image_height),
             ("fig", 400, 500)
@@ -2285,7 +2727,7 @@ mod tests {
         assert!(s.datasets[0].colour.starts_with('#') && s.datasets[0].colour.len() == 7);
 
         h.undo();
-        assert!(ProjectState::of(&h).can_redo);
+        assert!(ProjectState::of(&h, 0).unwrap().can_redo);
         // Round trip through JSON.
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<ProjectState>(&json).unwrap(), s);
@@ -2303,7 +2745,7 @@ mod tests {
             &mut h,
             json!({"op": "set_calibration_point", "slot": "x1", "px": 100, "py": 400, "value": 0}),
         );
-        let s = ProjectState::of(&h);
+        let s = ProjectState::of(&h, 0).unwrap();
         assert!(!s.calibration.complete);
         assert_eq!(
             s.calibration.missing,
@@ -2331,14 +2773,238 @@ mod tests {
             (CalibrationSlot::Y1, 10.0, 1.0),
             (CalibrationSlot::Y2, 20.0, 2.0),
         ] {
-            p.calibration
+            p.figures[0]
+                .calibration
                 .set_point(slot, CalibrationPoint { px, py: px, value })
                 .unwrap();
         }
-        p.calibration.x2 = p.calibration.x1;
-        let s = ProjectState::new(&p, false, false);
+        p.figures[0].calibration.x2 = p.figures[0].calibration.x1;
+        let s = ProjectState::new(&p, 0, false, false).unwrap();
         assert!(!s.calibration.complete);
         assert!(s.calibration.problem.is_some());
         assert!(!s.can_undo);
+    }
+
+    fn two_figures() -> History {
+        let mut p = Project::new("scan");
+        p.figures.push(Figure::new("second"));
+        p.figures[1].image_width = 70;
+        p.figures[1].image_height = 80;
+        History::new(p)
+    }
+
+    #[test]
+    fn an_operation_acts_on_the_figure_it_is_given_in_one_undo_step() {
+        let mut h = two_figures();
+        let o = apply(&mut h, 1, op(json!({"op": "add_dataset", "name": "B"}))).unwrap();
+        assert!(o.changed);
+        assert!(h.project().figures[0].datasets.is_empty());
+        assert_eq!(h.project().figures[1].datasets[0].name, "B");
+        // A Dataset is looked up in that Figure only.
+        let e = apply(
+            &mut h,
+            0,
+            op(json!({"op": "rename_dataset", "dataset": "B", "name": "C"})),
+        )
+        .unwrap_err();
+        assert!(matches!(e, OpError::NoSuchDataset { .. }), "{e}");
+        let o = apply(
+            &mut h,
+            1,
+            op(json!({"op": "set_crop", "x": 1, "y": 2, "width": 30, "height": 40})),
+        )
+        .unwrap();
+        assert!(o.changed);
+        assert_eq!(h.project().figures[0].crop, None);
+        // Each Operation was one step of the Project's History.
+        assert!(h.undo() && h.undo() && !h.undo());
+        assert!(h.project().figures[1].datasets.is_empty());
+    }
+
+    #[test]
+    fn an_operation_on_a_figure_that_is_not_there_is_refused_and_leaves_the_history_alone() {
+        let mut h = two_figures();
+        let before = h.clone();
+        let e = apply(&mut h, 2, op(json!({"op": "clear_crop"}))).unwrap_err();
+        assert_eq!(e, OpError::Project(ProjectError::NoSuchFigure(2)));
+        assert_eq!(e.to_string(), "no figure at index 2");
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn the_state_is_that_of_the_figure_asked_for_under_the_project_name() {
+        let mut h = two_figures();
+        run_json_on(&mut h, 1, json!({"op": "add_dataset", "name": "B"}));
+        let first = ProjectState::of(&h, 0).unwrap();
+        let second = ProjectState::of(&h, 1).unwrap();
+        assert_eq!(
+            (first.name.as_str(), second.name.as_str()),
+            ("scan", "scan")
+        );
+        assert_eq!((first.image_width, second.image_width), (0, 70));
+        assert!(first.datasets.is_empty());
+        assert_eq!(second.datasets[0].name, "B");
+        assert!(second.can_undo && second.can_redo == h.can_redo());
+        assert_eq!(ProjectState::of(&h, 2), Err(ProjectError::NoSuchFigure(2)));
+    }
+
+    fn run_json_on(h: &mut History, figure: usize, value: serde_json::Value) -> OpOutcome {
+        apply(h, figure, op(value)).unwrap()
+    }
+
+    fn history_of_shared() -> History {
+        let mut h = history();
+        for (field, text) in [
+            (MetaField::Paper, "Doe2020"),
+            (MetaField::Source, "si"),
+            (MetaField::XUnit, "Gy/s"),
+        ] {
+            set_shared_field(&mut h, field, text).unwrap();
+        }
+        h
+    }
+
+    #[test]
+    fn project_operations_are_each_one_undo_step_that_names_its_figure() {
+        let mut h = history_of_shared();
+        let steps = |h: &History| {
+            let mut h = h.clone();
+            std::iter::from_fn(|| h.undo_step().map(|s| s.figure)).count()
+        };
+        assert_eq!(steps(&h), 3, "the three Shared fields");
+
+        assert_eq!(add_figure(&mut h, Figure::new("second")), Ok(1));
+        assert_eq!(steps(&h), 4);
+        rename_figure(&mut h, 1, "Fig. 2").unwrap();
+        assert_eq!(steps(&h), 5);
+        set_shared_field(&mut h, MetaField::Paper, "Roe2021").unwrap();
+        assert_eq!(steps(&h), 6);
+        assert_eq!(
+            apply_shared_field(&mut h, MetaField::Paper, "Doe2020"),
+            Ok(1)
+        );
+        assert_eq!(steps(&h), 7);
+        assert_eq!(remove_figure(&mut h, 0).unwrap().slug, "fig");
+        assert_eq!(steps(&h), 8);
+
+        // Newest first: remove (0), apply, set, rename (1), add (1, but undoing it leaves one
+        // Figure, so the report is the last one: 0), then the three Shared fields.
+        let mut reported = Vec::new();
+        while let Some(step) = h.undo_step() {
+            reported.push(step.figure);
+        }
+        assert_eq!(
+            reported,
+            [Some(0), None, None, Some(1), Some(0), None, None, None]
+        );
+        // Redo walks the same steps forward.
+        let mut reported = Vec::new();
+        while let Some(step) = h.redo_step() {
+            reported.push(step.figure);
+        }
+        assert_eq!(
+            reported,
+            [None, None, None, Some(1), Some(1), None, None, Some(0)]
+        );
+    }
+
+    #[test]
+    fn a_refused_or_unchanged_project_operation_leaves_the_history_alone() {
+        let mut h = history_of_shared();
+        let before = h.clone();
+        assert_eq!(remove_figure(&mut h, 0), Err(ProjectError::LastFigure));
+        assert_eq!(
+            rename_figure(&mut h, 4, "x"),
+            Err(ProjectError::NoSuchFigure(4))
+        );
+        assert_eq!(
+            add_figure(&mut h, Figure::new("fig")),
+            Err(ProjectError::FigureSlugTaken("fig".into()))
+        );
+        assert_eq!(
+            set_shared_field(&mut h, MetaField::Note, "x"),
+            Err(ProjectError::NotSharedField(MetaField::Note))
+        );
+        assert!(set_shared_field(&mut h, MetaField::Source, "nowhere").is_err());
+        assert_eq!(h, before);
+        // The same value again is no step.
+        set_shared_field(&mut h, MetaField::Paper, "Doe2020").unwrap();
+        assert_eq!(
+            apply_shared_field(&mut h, MetaField::Paper, "nobody"),
+            Ok(0)
+        );
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn a_figure_add_and_its_undo_only_change_the_model() {
+        let mut h = history_of_shared();
+        let index = add_figure(&mut h, Figure::new("second")).unwrap();
+        assert_eq!(
+            h.project().figures[index].metadata.paper.as_deref(),
+            Some("Doe2020")
+        );
+        assert_eq!(
+            h.project().figures[index].metadata.x_unit.as_deref(),
+            Some("Gy/s")
+        );
+        assert_eq!(h.undo_step(), Some(StepReport { figure: Some(0) }));
+        assert_eq!(h.project().figures.len(), 1);
+        assert_eq!(h.redo_step(), Some(StepReport { figure: Some(1) }));
+        assert_eq!(h.project().figures[1].slug, "second");
+    }
+
+    #[test]
+    fn a_figure_is_named_by_index_or_slug_and_the_default_never_guesses() {
+        let mut p = Project::new("paper");
+        p.figures[0].slug = "fig-a".into();
+        p.add_figure(Figure::new("fig-b")).unwrap();
+        p.figures[1].metadata.figure = Some("Fig. 2".into());
+
+        assert_eq!(resolve_figure(&p, Some(&1.into()), None), Ok(1));
+        assert_eq!(resolve_figure(&p, Some(&"fig-a".into()), None), Ok(0));
+        // The window's Figure is the default; a named Figure wins over it.
+        assert_eq!(resolve_figure(&p, None, Some(1)), Ok(1));
+        assert_eq!(resolve_figure(&p, Some(&0.into()), Some(1)), Ok(0));
+
+        // Two Figures and no default: an error that lists them with index, slug and name.
+        let err = resolve_figure(&p, None, None).unwrap_err();
+        assert!(
+            err.contains("2 Figures")
+                && err.contains("0 `fig-a`")
+                && err.contains("1 `fig-b` (\"Fig. 2\")"),
+            "{err}"
+        );
+        for wrong in [FigureRef::Index(2), FigureRef::from("nope")] {
+            let err = resolve_figure(&p, Some(&wrong), Some(0)).unwrap_err();
+            assert!(
+                err.contains("0 `fig-a`") && err.contains("1 `fig-b`"),
+                "{err}"
+            );
+        }
+        // One Figure: it is the default.
+        let one = Project::new("one");
+        assert_eq!(resolve_figure(&one, None, None), Ok(0));
+
+        // In JSON: a number is an index, text is a slug.
+        assert_eq!(
+            serde_json::from_value::<FigureRef>(json!(3)).unwrap(),
+            FigureRef::Index(3)
+        );
+        assert_eq!(
+            serde_json::from_value::<FigureRef>(json!("fig-b")).unwrap(),
+            FigureRef::from("fig-b")
+        );
+
+        let list = FigureInfo::list(&p, Some(1));
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].active && list[1].active);
+        assert_eq!(list[1].name.as_deref(), Some("Fig. 2"));
+        assert!(!list[0].calibrated);
+        let state = ProjectState::of(&History::new(p), 1).unwrap();
+        assert_eq!(
+            (state.figure, state.figure_slug.as_str(), state.figure_count),
+            (1, "fig-b", 2)
+        );
     }
 }

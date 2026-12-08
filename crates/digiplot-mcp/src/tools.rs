@@ -12,10 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
-pub use digiplot_core::control::{Exported, ProjectInfo, Saved, Step, TabInfo, View, ViewRequest};
+pub use digiplot_core::control::{
+    Exported, ExportedAll, ExportedCsv, FigureAdded, ProjectInfo, Saved, Step, TabInfo, View,
+    ViewRequest,
+};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, ColourMetric, ColourSpec, CropRegion, DatasetRef, DetectedAxes,
-    MetaField, MetaValue, OpOutcome, Operation, Point, TraceKind, ZoneMode, ZoneShape, format_hex,
+    AxisScale, CalibrationPoint, ColourMetric, ColourSpec, CropRegion, CsvLayout, DatasetRef,
+    DetectedAxes, FigureInfo, FigureRef, MetaField, MetaValue, OpOutcome, Operation, Point,
+    TraceKind, ZoneMode, ZoneShape, format_hex,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -39,7 +43,10 @@ pub enum Mode {
 /// Where the tools' work is done. Every method acts on the Project named by `project` (a Project
 /// folder, one of those [`Executor::list_tabs`] gives), else on the current one (set by
 /// `open_project` / `new_project`; in Live mode, the window's active tab), and fails with a
-/// readable message when there is none or when `project` is not open.
+/// readable message when there is none or when `project` is not open. A method that works on one
+/// Figure takes `figure`: that Figure, without making it the one the window shows; none means the
+/// Figure the window shows (Live mode), or the only Figure of the Project (Headless mode: with
+/// several the call fails, listing them).
 pub trait Executor: Send {
     /// Headless or Live.
     fn mode(&self) -> Mode;
@@ -49,36 +56,82 @@ pub trait Executor: Send {
     fn new_project(&mut self, image: &Path, parent: &Path) -> ExecResult<ProjectInfo>;
     /// The open Projects (Live mode: the window's tabs that hold one), in order.
     fn list_tabs(&mut self) -> ExecResult<Vec<TabInfo>>;
-    /// The Project.
-    fn state(&mut self, project: Option<&Path>) -> ExecResult<ProjectInfo>;
-    /// Apply one Operation as one undo step.
-    fn apply(&mut self, project: Option<&Path>, op: Operation) -> ExecResult<OpOutcome>;
-    /// Render the Agent view (of the Project named by `request.project`).
+    /// The Project, with the state of one Figure.
+    fn state(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+    ) -> ExecResult<ProjectInfo>;
+    /// The Figures of the Project.
+    fn list_figures(&mut self, project: Option<&Path>) -> ExecResult<Vec<FigureInfo>>;
+    /// Add a Figure from an image file as one undo step (the Project's Shared metadata becomes its
+    /// own copy); `name` is its metadata `figure`. The Figure the window shows stays shown.
+    fn add_figure(
+        &mut self,
+        project: Option<&Path>,
+        image: &Path,
+        name: Option<&str>,
+    ) -> ExecResult<FigureAdded>;
+    /// Apply one Operation to a Figure as one undo step.
+    fn apply(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+        op: Operation,
+    ) -> ExecResult<OpOutcome>;
+    /// Render the Agent view (of the Project and Figure named by `request`).
     fn view(&mut self, request: ViewRequest) -> ExecResult<View>;
     /// Axis detection in `region`, else the Crop region, else the whole image.
     fn detect_axes(
         &mut self,
         project: Option<&Path>,
+        figure: Option<&FigureRef>,
         region: Option<CropRegion>,
     ) -> ExecResult<DetectedAxes>;
     /// The saturated colours of the image in `region`, else the Crop region, else all of it.
     fn image_colours(
         &mut self,
         project: Option<&Path>,
+        figure: Option<&FigureRef>,
         region: Option<CropRegion>,
     ) -> ExecResult<Vec<[u8; 3]>>;
     fn undo(&mut self, project: Option<&Path>) -> ExecResult<Step>;
     fn redo(&mut self, project: Option<&Path>) -> ExecResult<Step>;
-    /// Write `project.json`.
+    /// Write the Project files (`project.json` and each Figure's `figure.json`).
     fn save(&mut self, project: Option<&Path>) -> ExecResult<Saved>;
-    /// Write the Export and the Overlay into the Project folder.
-    fn export(&mut self, project: Option<&Path>) -> ExecResult<Exported>;
+    /// Write the Export and the Overlay of a Figure into its folder.
+    fn export(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+    ) -> ExecResult<Exported>;
+    /// Write the CSV of a Figure into its folder, in `layout`.
+    fn export_csv(
+        &mut self,
+        project: Option<&Path>,
+        figure: Option<&FigureRef>,
+        layout: CsvLayout,
+    ) -> ExecResult<ExportedCsv>;
+    /// Export every calibrated Figure with Points into `folder`.
+    fn export_all(
+        &mut self,
+        project: Option<&Path>,
+        folder: &Path,
+        layout: CsvLayout,
+    ) -> ExecResult<ExportedAll>;
 }
 
 const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its axes, find its \
     curves and write an Export that LiterArthur imports. Tools act on the current Project, a \
-    folder `<name>.digiplot` holding project.json and a copy of the image: new_project creates \
-    one from a PNG or JPEG, open_project opens one. Positions are pixels of the full source \
+    folder `<name>.digiplot` holding project.json and one folder per Figure (`figures/<slug>/`, with \
+    its figure.json and a copy of its image): new_project creates one from a PNG or JPEG, \
+    open_project opens one. A Project holds one or more Figures (images, e.g. the figures of one \
+    paper): list_figures names them (index and slug), add_figure adds one from an image file. \
+    Every tool that works on one Figure takes an optional `figure` (its index or slug), acting on \
+    that Figure without changing the Figure the window shows; without it a tool acts on the Figure \
+    the window shows (Live mode), or on the only Figure of the Project (Headless mode: with \
+    several Figures it fails and lists them, so pass `figure`). set_metadata `figure` is the \
+    Figure's name (\"Fig. 3\"), not this argument. Positions are pixels of the full source \
     image (x to the right, y down, fractions allowed); values are data values in the figure's \
     own units. A dataset is named by its index (from 0, as in project_state) or its exact name.\n\
     Workflow: 1. new_project or open_project. 2. view the whole image; set_crop to the figure if \
@@ -91,14 +144,17 @@ const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its a
     remove_point. add_zone (include, exclude) keeps auto_trace off a legend or a neighbouring \
     curve of the same colour; view with zones_of shows them. 8. view again and project_state to check the Points and their values against \
     the figure. 9. set_metadata (paper, page, figure, source, record_type, x_condition, x_unit, \
-    y_unit, note, snap_x). 10. export: writes the Export and the Overlay into the Project folder \
+    y_unit, note, snap_x). 10. export: writes the Export and the Overlay into the Figure's folder \
     and returns the `literarthur digitise …` line, which you run yourself (digiplot never runs \
-    literarthur). A human then compares the Overlay with the figure on the PDF page before \
+    literarthur); export_csv writes the points as a CSV beside it, export_all writes the JSON, CSV \
+    and Overlay of every calibrated Figure into one folder. set_shared_origin puts X1 and Y1 on \
+    one pixel when the axes meet at the origin. A human then compares the Overlay with the figure on the PDF page before \
     LiterArthur's `verified` is set; never set it yourself.\n";
 
 const HEADLESS: &str = "Headless mode: this server works on Project folders, with no window. \
-    Every change is saved to project.json at once; undo and redo work while this server runs. \
-    If a change is refused because project.json changed on disk, the Project is probably open \
+    Every change is saved to the Project files (project.json and each Figure's figure.json) at \
+    once; undo and redo work while this server runs. \
+    If a change is refused because the Project files changed on disk, the Project is probably open \
     in the digiplot window: drive the window instead (Live mode: start the window with \
     `digiplot --control 7994` and this server with `digiplot-mcp --connect 7994`), or call \
     open_project again to reload the folder.";
@@ -112,7 +168,8 @@ fn instructions(mode: Mode) -> String {
              where the user sees every change. Each change is one undo step in the window (the \
              user can take it back with Ctrl+Z) and leaves the Project unsaved (`unsaved: true` \
              in project_state, `*` in the window title) until the save tool or the user saves \
-             it. The user may edit at the same time: read project_state again before relying on \
+             it. A call with no `figure` acts on the Figure the window shows; with `figure` it \
+             acts on that Figure and the window keeps showing the one it showed. The user may edit at the same time: read project_state again before relying on \
              indices, and know that undo takes back the last change in the window, whoever made \
              it. The window holds its Projects in tabs: list_tabs shows them, and a tool acts on the \
              active tab (the one the user is on) unless you pass `project`, a Project folder from \
@@ -155,13 +212,46 @@ enum ColourSchema {
     Rgb([u8; 3]),
 }
 
-/// Which Project a tool acts on, taken by every tool that works on one.
+// Only the JSON schema of a Figure reference; the argument itself is parsed by `figure_ref`.
+/// A Figure: its index (from 0, as in list_figures) or its exact slug.
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code, reason = "only describes the JSON schema")]
+enum FigureSchema {
+    /// Index of the Figure, from 0 (as in list_figures).
+    Index(usize),
+    /// Exact slug of the Figure (as in list_figures).
+    Slug(String),
+}
+
+/// Which Project a tool acts on, taken by every tool that works on one but takes no Figure.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct ProjectOnly {
+    /// The Project to act on: its folder, as list_tabs gives it. Default: the active tab in Live
+    /// mode (the one the user is on), else the current Project. In Live mode a tab that is not
+    /// shown is changed in the background, without showing it.
+    project: Option<String>,
+}
+
+impl ProjectOnly {
+    fn path(&self) -> Option<&Path> {
+        self.project.as_deref().map(Path::new)
+    }
+}
+
+/// Which Project and which Figure a tool acts on, taken by every tool that works on one Figure.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct Target {
     /// The Project to act on: its folder, as list_tabs gives it. Default: the active tab in Live
     /// mode (the one the user is on), else the current Project. In Live mode a tab that is not
     /// shown is changed in the background, without showing it.
     project: Option<String>,
+    /// The Figure to act on: its index (from 0) or its exact slug, as list_figures gives them.
+    /// Default: in Live mode the Figure the window shows; in Headless mode the Project's only
+    /// Figure (with several Figures the call fails and lists them). A named Figure is acted on
+    /// without being shown: the window keeps the Figure it shows.
+    #[schemars(with = "Option<FigureSchema>")]
+    figure: Option<Value>,
 }
 
 impl Target {
@@ -171,6 +261,10 @@ impl Target {
 
     fn buf(&self) -> Option<PathBuf> {
         self.path().map(Path::to_path_buf)
+    }
+
+    fn figure(&self) -> Result<Option<FigureRef>, String> {
+        self.figure.clone().map(figure_ref).transpose()
     }
 }
 
@@ -195,6 +289,69 @@ impl RegionArg {
 
 fn region(arg: Option<RegionArg>) -> Result<Option<CropRegion>, String> {
     arg.map(RegionArg::region).transpose()
+}
+
+/// Arguments of `add_figure`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AddFigureArgs {
+    #[serde(flatten)]
+    target: ProjectOnly,
+    /// The PNG or JPEG image of the new Figure (a copy goes into its own folder
+    /// `figures/<slug>/`). Prefer an absolute path.
+    image: String,
+    /// The Figure's name, as the metadata `figure` (e.g. "Fig. 3"). Default: unnamed.
+    name: Option<String>,
+}
+
+/// Column layout of the CSV export.
+#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum CsvLayoutArg {
+    /// A `dataset,x,y` header, then one row per point. The default.
+    #[default]
+    Long,
+    /// A row of dataset names, an `X,Y` row, then the datasets side by side (WebPlotDigitizer
+    /// style); a shorter dataset leaves its cells empty.
+    Wpd,
+}
+
+impl From<CsvLayoutArg> for CsvLayout {
+    fn from(l: CsvLayoutArg) -> Self {
+        match l {
+            CsvLayoutArg::Long => Self::Long,
+            CsvLayoutArg::Wpd => Self::Wpd,
+        }
+    }
+}
+
+/// Arguments of `export_csv`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExportCsvArgs {
+    #[serde(flatten)]
+    target: Target,
+    /// `long` (the default) or `wpd`.
+    layout: Option<CsvLayoutArg>,
+}
+
+/// Arguments of `export_all`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExportAllArgs {
+    #[serde(flatten)]
+    target: ProjectOnly,
+    /// The folder to write into (created if missing). Prefer an absolute path.
+    folder: String,
+    /// `long` (the default) or `wpd`.
+    layout: Option<CsvLayoutArg>,
+}
+
+/// Arguments of `set_shared_origin`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SharedOriginArgs {
+    #[serde(flatten)]
+    target: Target,
+    /// True to put X1 and Y1 on one pixel (the plot's origin) with a value each; false to let them
+    /// be two pixels again, keeping both positions.
+    on: bool,
 }
 
 /// Arguments of `open_project`.
@@ -695,6 +852,15 @@ fn dataset_ref(value: Value) -> Result<DatasetRef, String> {
     })
 }
 
+fn figure_ref(value: Value) -> Result<FigureRef, String> {
+    serde_json::from_value(value.clone()).map_err(|_| {
+        format!(
+            "`figure` must be a Figure index (a whole number from 0, as in list_figures) or its \
+             exact slug (text), e.g. 1 or \"fig-2\"; got {value}"
+        )
+    })
+}
+
 fn colour(value: Value) -> Result<ColourSpec, String> {
     serde_json::from_value(value.clone()).map_err(|_| {
         format!(
@@ -733,8 +899,8 @@ fn export_notes(info: &ProjectInfo) -> Vec<String> {
     let mut notes = Vec::new();
     if info.unsaved {
         notes.push(
-            "the window has unsaved changes: the Export and the Overlay show them, project.json \
-             does not yet; call save to keep them"
+            "the window has unsaved changes: the Export and the Overlay show them, the saved \
+             Project files do not yet; call save to keep them"
                 .to_string(),
         );
     }
@@ -806,14 +972,17 @@ impl DigiplotMcp {
         self.executor.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn apply(&self, project: Option<&Path>, op: Operation) -> Result<String, String> {
-        to_text(&self.exec().apply(project, op)?)
+    fn apply(&self, target: &Target, op: Operation) -> Result<String, String> {
+        let figure = target.figure()?;
+        to_text(&self.exec().apply(target.path(), figure.as_ref(), op)?)
     }
 
     #[tool(
-        description = "Open a Project folder (`<name>.digiplot`, holding project.json and the \
-                       image) and make it the current Project; returns its state. Opening the \
-                       current Project again reloads it from disk when project.json changed \
+        description = "Open a Project folder (`<name>.digiplot`, holding project.json and a folder \
+                       per Figure with its image) and make it the current Project; returns the \
+                       state of its first Figure (Live mode: the Figure the window shows). \
+                       Opening the current Project again reloads it from disk when its files \
+                       changed \
                        there (the undo history is then dropped). In Live mode the window shows \
                        it in a tab and makes that the active tab (the active one if it is \
                        empty, else a new one; the tab that already holds it, if open), so \
@@ -853,14 +1022,15 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "The current Project (or the one named by `project`): folder, image size, Crop region, Calibration \
+        description = "The current Project (or the one named by `project`) with the state of one Figure (`figure`, else the one the window shows, else the only one; `figure`, `figure_slug` and `figure_count` say which): folder, image size, Crop region, Calibration \
                        (`complete`, what is `missing`, any `problem`), datasets with their \
                        colour and points (pixel px/py and, once the Calibration is complete, \
                        data values x/y), metadata, and whether undo/redo are available.",
         annotations(read_only_hint = true)
     )]
     fn project_state(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
-        to_text(&self.exec().state(a.path())?)
+        let figure = a.figure()?;
+        to_text(&self.exec().state(a.path(), figure.as_ref())?)
     }
 
     #[tool(
@@ -882,6 +1052,7 @@ impl DigiplotMcp {
             max_size: a.max_size,
             zones_of: a.zones_of.map(dataset_ref).transpose()?,
             project: a.target.buf(),
+            figure: a.target.figure()?,
         };
         let view = self.exec().view(request)?;
         let data = base64::engine::general_purpose::STANDARD.encode(&view.png);
@@ -916,7 +1087,7 @@ impl DigiplotMcp {
                 );
             }
         };
-        self.apply(a.target.path(), op)
+        self.apply(&a.target, op)
     }
 
     #[tool(
@@ -930,7 +1101,12 @@ impl DigiplotMcp {
     )]
     fn detect_axes(&self, Parameters(a): Parameters<RegionArgs>) -> Result<String, String> {
         let region = region(a.region)?;
-        to_text(&self.exec().detect_axes(a.target.path(), region)?)
+        let figure = a.target.figure()?;
+        to_text(
+            &self
+                .exec()
+                .detect_axes(a.target.path(), figure.as_ref(), region)?,
+        )
     }
 
     #[tool(
@@ -947,7 +1123,7 @@ impl DigiplotMcp {
         Parameters(a): Parameters<SetCalibrationArgs>,
     ) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::SetCalibration {
                 x1: a.x1.into(),
                 x2: a.x2.into(),
@@ -970,10 +1146,7 @@ impl DigiplotMcp {
         &self,
         Parameters(a): Parameters<RotationArgs>,
     ) -> Result<String, String> {
-        self.apply(
-            a.target.path(),
-            Operation::SetRotationCorrection { on: a.on },
-        )
+        self.apply(&a.target, Operation::SetRotationCorrection { on: a.on })
     }
 
     #[tool(
@@ -986,7 +1159,7 @@ impl DigiplotMcp {
     fn add_dataset(&self, Parameters(a): Parameters<AddDatasetArgs>) -> Result<String, String> {
         let colour = a.colour.map(colour).transpose()?;
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::AddDataset {
                 name: a.name,
                 colour,
@@ -1003,7 +1176,7 @@ impl DigiplotMcp {
         Parameters(a): Parameters<RenameDatasetArgs>,
     ) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::RenameDataset {
                 dataset: dataset_ref(a.dataset)?,
                 name: a.name,
@@ -1021,7 +1194,7 @@ impl DigiplotMcp {
         Parameters(a): Parameters<RecolourDatasetArgs>,
     ) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::RecolourDataset {
                 dataset: dataset_ref(a.dataset)?,
                 colour: colour(a.colour)?,
@@ -1036,7 +1209,7 @@ impl DigiplotMcp {
     )]
     fn remove_dataset(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::RemoveDataset {
                 dataset: dataset_ref(a.dataset)?,
             },
@@ -1052,7 +1225,10 @@ impl DigiplotMcp {
     )]
     fn image_colours(&self, Parameters(a): Parameters<RegionArgs>) -> Result<String, String> {
         let region = region(a.region)?;
-        let colours = self.exec().image_colours(a.target.path(), region)?;
+        let figure = a.target.figure()?;
+        let colours = self
+            .exec()
+            .image_colours(a.target.path(), figure.as_ref(), region)?;
         let list: Vec<Value> = colours
             .iter()
             .map(|c| json!({"hex": format_hex(*c), "rgb": c}))
@@ -1068,7 +1244,7 @@ impl DigiplotMcp {
     )]
     fn add_points(&self, Parameters(a): Parameters<AddPointsArgs>) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::AddPoints {
                 dataset: dataset_ref(a.dataset)?,
                 points: a
@@ -1087,7 +1263,7 @@ impl DigiplotMcp {
     )]
     fn move_point(&self, Parameters(a): Parameters<MovePointArgs>) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::MovePoint {
                 dataset: dataset_ref(a.dataset)?,
                 point: a.point,
@@ -1104,7 +1280,7 @@ impl DigiplotMcp {
     )]
     fn remove_point(&self, Parameters(a): Parameters<RemovePointArgs>) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::RemovePoint {
                 dataset: dataset_ref(a.dataset)?,
                 point: a.point,
@@ -1129,7 +1305,7 @@ impl DigiplotMcp {
     )]
     fn auto_trace(&self, Parameters(a): Parameters<AutoTraceArgs>) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::AutoTrace {
                 dataset: dataset_ref(a.dataset)?,
                 kind: a.kind.into(),
@@ -1151,7 +1327,7 @@ impl DigiplotMcp {
         Parameters(a): Parameters<SetTraceSettingsArgs>,
     ) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::SetTraceSettings {
                 dataset: dataset_ref(a.dataset)?,
                 metric: a.metric.map(Into::into),
@@ -1174,7 +1350,7 @@ impl DigiplotMcp {
     fn add_zone(&self, Parameters(a): Parameters<AddZoneArgs>) -> Result<String, String> {
         let shape = a.shape()?;
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::AddZone {
                 dataset: dataset_ref(a.dataset)?,
                 mode: a.mode.into(),
@@ -1190,7 +1366,7 @@ impl DigiplotMcp {
     )]
     fn clear_zones(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::ClearZones {
                 dataset: dataset_ref(a.dataset)?,
             },
@@ -1205,10 +1381,94 @@ impl DigiplotMcp {
     )]
     fn set_metadata(&self, Parameters(a): Parameters<SetMetadataArgs>) -> Result<String, String> {
         self.apply(
-            a.target.path(),
+            &a.target,
             Operation::SetMetadata {
                 fields: metadata_fields(a.fields)?,
             },
+        )
+    }
+
+    #[tool(
+        description = "Turn Shared origin on or off: with it on, X1 and Y1 share one pixel (the \
+                       plot's origin, where the axes meet), each keeping its own value, so a \
+                       Calibration needs three ticks instead of four. Turning it on moves Y1 to \
+                       X1's pixel when both are set; off keeps every position. One undo step.",
+        annotations(read_only_hint = false)
+    )]
+    fn set_shared_origin(
+        &self,
+        Parameters(a): Parameters<SharedOriginArgs>,
+    ) -> Result<String, String> {
+        self.apply(&a.target, Operation::SetSharedOrigin { on: a.on })
+    }
+
+    #[tool(
+        description = "List the Figures of the current Project (or the one named by `project`): \
+                       for each its `index` and `slug` (either is the `figure` argument of the \
+                       other tools), its `name` (the metadata figure, e.g. \"Fig. 3\"), the image \
+                       size, whether it is `calibrated`, and how many datasets and points it \
+                       has. In Live mode `active` marks the Figure the window shows, the one a \
+                       call with no `figure` acts on.",
+        annotations(read_only_hint = true)
+    )]
+    fn list_figures(&self, Parameters(a): Parameters<ProjectOnly>) -> Result<String, String> {
+        to_text(&json!({ "figures": self.exec().list_figures(a.path())? }))
+    }
+
+    #[tool(
+        description = "Add a Figure to the current Project (or the one named by `project`) from \
+                       a PNG or JPEG image file: a copy of the image goes into the Figure's own \
+                       folder `figures/<slug>/`, and the Figure starts with a copy of the \
+                       Project's Shared metadata (paper, source, record type, x condition, x \
+                       unit, y unit; returned as `metadata`), plus `name` as its figure name. \
+                       One undo step; the Figure the window shows stays shown. Returns the new \
+                       Figure's index and slug: pass either as `figure` to work on it.",
+        annotations(read_only_hint = false)
+    )]
+    fn add_figure(&self, Parameters(a): Parameters<AddFigureArgs>) -> Result<String, String> {
+        to_text(
+            &self
+                .exec()
+                .add_figure(a.target.path(), Path::new(&a.image), a.name.as_deref())?,
+        )
+    }
+
+    #[tool(
+        description = "Write the points of one Figure as a CSV file beside its Export, \
+                       `<export name>.csv` in the Figure's folder, and return its path and text. \
+                       `layout` `long` (the default): a `dataset,x,y` header and one row per \
+                       point; `wpd`: dataset names, an `X,Y` row, then the datasets side by \
+                       side. The values and their order are those of the Export; needs a \
+                       complete Calibration, and datasets without points are left out.",
+        annotations(read_only_hint = false)
+    )]
+    fn export_csv(&self, Parameters(a): Parameters<ExportCsvArgs>) -> Result<String, String> {
+        let figure = a.target.figure()?;
+        let layout = a.layout.unwrap_or_default().into();
+        to_text(
+            &self
+                .exec()
+                .export_csv(a.target.path(), figure.as_ref(), layout)?,
+        )
+    }
+
+    #[tool(
+        description = "Export every Figure of the Project that is calibrated and has points into \
+                       `folder` (created if missing): for each `<name>.json` (the Export), \
+                       `<name>.csv` (in `layout`, `long` by default, or `wpd`) and \
+                       `<name>.overlay.png`, where the name is the Figure's name or slug (`-2`, \
+                       `-3`... when two clash). Figures left out (not calibrated, no points, \
+                       image missing) are listed in `skipped` with the reason; an error when \
+                       nothing could be exported. In Live mode it exports what the window shows, \
+                       saved or not.",
+        annotations(read_only_hint = false)
+    )]
+    fn export_all(&self, Parameters(a): Parameters<ExportAllArgs>) -> Result<String, String> {
+        let layout = a.layout.unwrap_or_default().into();
+        to_text(
+            &self
+                .exec()
+                .export_all(a.target.path(), Path::new(&a.folder), layout)?,
         )
     }
 
@@ -1219,7 +1479,7 @@ impl DigiplotMcp {
                        is nothing to undo.",
         annotations(read_only_hint = false)
     )]
-    fn undo(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+    fn undo(&self, Parameters(a): Parameters<ProjectOnly>) -> Result<String, String> {
         to_text(&self.exec().undo(a.path())?)
     }
 
@@ -1229,26 +1489,27 @@ impl DigiplotMcp {
                        until save. Fails when there is nothing to redo.",
         annotations(read_only_hint = false)
     )]
-    fn redo(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+    fn redo(&self, Parameters(a): Parameters<ProjectOnly>) -> Result<String, String> {
         to_text(&self.exec().redo(a.path())?)
     }
 
     #[tool(
-        description = "Write project.json; refused, writing nothing, when project.json changed \
-                       on disk since it was opened or last saved (another writer). In Headless \
+        description = "Write the Project files (project.json and each Figure's figure.json); \
+                       refused, writing nothing, when they changed on disk since they were \
+                       opened or last saved (another writer). In Headless \
                        mode every change is already saved, so this only confirms the folder is \
                        in step; in Live mode it saves the window's Project, as the user's Save \
                        does.",
         annotations(read_only_hint = false)
     )]
-    fn save(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+    fn save(&self, Parameters(a): Parameters<ProjectOnly>) -> Result<String, String> {
         to_text(&self.exec().save(a.path())?)
     }
 
     #[tool(
         description = "Write the Export (WebPlotDigitizer JSON that LiterArthur imports) and the \
-                       Overlay (PNG of the Calibration and the points over the figure) into the \
-                       Project folder, and return their paths and the `literarthur digitise …` \
+                       Overlay (PNG of the Calibration and the points over the figure) of one \
+                       Figure into its folder (`figures/<slug>/`), and return their paths and the `literarthur digitise …` \
                        line, plus notes on missing metadata. Needs a complete Calibration. In \
                        Live mode it exports what the window shows, saved or not. Run \
                        the line yourself; digiplot never runs literarthur. A human must then \
@@ -1257,10 +1518,11 @@ impl DigiplotMcp {
         annotations(read_only_hint = false)
     )]
     fn export(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+        let figure = a.figure()?;
         let mut exec = self.exec();
-        let exported = exec.export(a.path())?;
+        let exported = exec.export(a.path(), figure.as_ref())?;
         let notes = exec
-            .state(a.path())
+            .state(a.path(), figure.as_ref())
             .map(|i| export_notes(&i))
             .unwrap_or_default();
         let mut out = serde_json::to_value(&exported)
@@ -1321,13 +1583,17 @@ mod tests {
             names,
             [
                 "add_dataset",
+                "add_figure",
                 "add_points",
                 "add_zone",
                 "auto_trace",
                 "clear_zones",
                 "detect_axes",
                 "export",
+                "export_all",
+                "export_csv",
                 "image_colours",
+                "list_figures",
                 "list_tabs",
                 "move_point",
                 "new_project",
@@ -1343,6 +1609,7 @@ mod tests {
                 "set_crop",
                 "set_metadata",
                 "set_rotation_correction",
+                "set_shared_origin",
                 "set_trace_settings",
                 "undo",
                 "view",
@@ -1452,11 +1719,25 @@ mod tests {
             );
         }
         assert!(
-            headless.contains("saved to project.json at once"),
+            headless.contains("saved to the Project files")
+                && headless.contains("figure.json")
+                && headless.contains("at once"),
             "{headless}"
         );
         assert!(headless.contains("--connect 7994"), "{headless}");
-        assert!(!live.contains("saved to project.json at once"), "{live}");
+        assert!(!live.contains("at once"), "{live}");
+        // Both modes teach the Figures: how to name one and what the default is.
+        for text in [&headless, &live] {
+            assert!(
+                text.contains("list_figures")
+                    && text.contains("add_figure")
+                    && text.contains("`figure`")
+                    && text.contains("export_all"),
+                "{text}"
+            );
+        }
+        assert!(headless.contains("only Figure"), "{headless}");
+        assert!(live.contains("the Figure the window shows"), "{live}");
         assert!(
             live.contains("127.0.0.1:7995")
                 && live.contains("list_tabs")
@@ -1472,7 +1753,7 @@ mod tests {
     #[test]
     fn export_notes_say_when_the_window_has_unsaved_changes() {
         let history = digiplot_core::History::new(digiplot_core::Project::new("fig"));
-        let mut info = ProjectInfo::new(Path::new("fig.digiplot"), &history);
+        let mut info = ProjectInfo::new(Path::new("fig.digiplot"), &history, 0).unwrap();
         assert!(!export_notes(&info).iter().any(|n| n.contains("unsaved")));
         info.unsaved = true;
         let notes = export_notes(&info);

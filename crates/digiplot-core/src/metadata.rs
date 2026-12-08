@@ -6,6 +6,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::project::SharedMetadata;
+
 /// Where in the paper the figure is (`--source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -272,6 +274,88 @@ pub fn set_field(m: &mut Metadata, field: MetaField, text: &str) -> Result<(), S
         MetaField::SnapX => m.snap_x = parse_snap_x(t)?,
     }
     Ok(())
+}
+
+/// The fields a Project's Shared metadata holds: Paper, Source, Record type, X condition, X unit
+/// and Y unit. A new Figure copies them; the other fields (page, figure name, note, snap-x) are
+/// per Figure.
+pub const SHARED_FIELDS: [MetaField; 6] = [
+    MetaField::Paper,
+    MetaField::Source,
+    MetaField::RecordType,
+    MetaField::XCondition,
+    MetaField::XUnit,
+    MetaField::YUnit,
+];
+
+impl MetaField {
+    /// True for the six fields of the Shared metadata (see [`SHARED_FIELDS`]).
+    pub fn is_shared(self) -> bool {
+        SHARED_FIELDS.contains(&self)
+    }
+}
+
+impl SharedMetadata {
+    /// The Shared metadata as a Figure's [`Metadata`] with the other fields empty.
+    pub fn to_metadata(&self) -> Metadata {
+        Metadata {
+            paper: self.paper.clone(),
+            source: self.source,
+            record_type: self.record_type,
+            x_condition: self.x_condition,
+            x_unit: self.x_unit.clone(),
+            y_unit: self.y_unit.clone(),
+            ..Metadata::default()
+        }
+    }
+
+    /// The text a field shows (see [`field_text`]); `None` for a field that is not shared.
+    pub fn field_text(&self, field: MetaField) -> Option<String> {
+        field
+            .is_shared()
+            .then(|| field_text(&self.to_metadata(), field))
+    }
+
+    /// Set a shared field from text, by the rules of [`set_field`]. Refused, leaving the Shared
+    /// metadata unchanged, for a field that is not shared or text the field does not take.
+    pub fn set_field(&mut self, field: MetaField, text: &str) -> Result<(), String> {
+        if !field.is_shared() {
+            return Err(format!("`{}` is not a Shared metadata field", field.key()));
+        }
+        let mut m = self.to_metadata();
+        set_field(&mut m, field, text)?;
+        *self = Self {
+            paper: m.paper,
+            source: m.source,
+            record_type: m.record_type,
+            x_condition: m.x_condition,
+            x_unit: m.x_unit,
+            y_unit: m.y_unit,
+        };
+        Ok(())
+    }
+
+    /// Copy one shared field into a Figure's metadata; false (nothing copied) for a field that
+    /// is not shared.
+    pub fn copy_field_to(&self, field: MetaField, to: &mut Metadata) -> bool {
+        match field {
+            MetaField::Paper => to.paper = self.paper.clone(),
+            MetaField::Source => to.source = self.source,
+            MetaField::RecordType => to.record_type = self.record_type,
+            MetaField::XCondition => to.x_condition = self.x_condition,
+            MetaField::XUnit => to.x_unit = self.x_unit.clone(),
+            MetaField::YUnit => to.y_unit = self.y_unit.clone(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Copy all six shared fields into a Figure's metadata; its other fields are left alone.
+    pub fn copy_to(&self, to: &mut Metadata) {
+        for field in SHARED_FIELDS {
+            self.copy_field_to(field, to);
+        }
+    }
 }
 
 #[cfg(test)]

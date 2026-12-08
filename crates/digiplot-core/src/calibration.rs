@@ -100,6 +100,11 @@ pub struct Calibration {
     /// default, and off for a Project saved before it existed.
     #[serde(default)]
     pub rotation_correction: bool,
+    /// Shared origin: X1 and Y1 sit at one pixel position (often the plot origin) but keep their
+    /// own typed values, so a Calibration run takes three clicks. Off by default, off for a file
+    /// that does not have it, and not written while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_origin: bool,
 }
 
 impl Calibration {
@@ -121,7 +126,8 @@ impl Calibration {
     /// number is not finite, the value is <= 0 on a log axis, or the point coincides (pixel along
     /// the axis, or value) with the other point of the same axis. With Rotation correction on, the
     /// pixel check is on the 2D position, and a point that would make a complete Calibration's
-    /// two axes parallel is refused.
+    /// two axes parallel is refused. With Shared origin on, setting X1 or Y1 also moves the other
+    /// one to the same pixel (it keeps its value), and both must pass those rules.
     pub fn set_point(
         &mut self,
         slot: CalibrationSlot,
@@ -130,6 +136,60 @@ impl Calibration {
         if !(point.px.is_finite() && point.py.is_finite() && point.value.is_finite()) {
             return Err(CalibrationError::NotFinite);
         }
+        self.check_point(slot, point)?;
+        let partner = self.shared_partner(slot, point);
+        if let Some((partner_slot, partner_point)) = partner {
+            self.check_point(partner_slot, partner_point)?;
+        }
+        if self.rotation_correction {
+            let mut next = self.clone();
+            next.store(slot, Some(point));
+            if let Some((partner_slot, partner_point)) = partner {
+                next.store(partner_slot, Some(partner_point));
+            }
+            if next.axes().err() == Some(CalibrationError::ParallelAxes) {
+                return Err(CalibrationError::ParallelAxes);
+            }
+        }
+        self.store(slot, Some(point));
+        if let Some((partner_slot, partner_point)) = partner {
+            self.store(partner_slot, Some(partner_point));
+        }
+        Ok(())
+    }
+
+    /// With Shared origin on and `slot` X1 or Y1: the other one of the two, if set, moved to the
+    /// pixel of `point` with its own value.
+    fn shared_partner(
+        &self,
+        slot: CalibrationSlot,
+        point: CalibrationPoint,
+    ) -> Option<(CalibrationSlot, CalibrationPoint)> {
+        if !self.shared_origin {
+            return None;
+        }
+        let (partner_slot, partner) = match slot {
+            CalibrationSlot::X1 => (CalibrationSlot::Y1, self.y1?),
+            CalibrationSlot::Y1 => (CalibrationSlot::X1, self.x1?),
+            CalibrationSlot::X2 | CalibrationSlot::Y2 => return None,
+        };
+        Some((
+            partner_slot,
+            CalibrationPoint {
+                px: point.px,
+                py: point.py,
+                value: partner.value,
+            },
+        ))
+    }
+
+    /// The per-point rules of [`Self::set_point`]: the log rule, and the pixel and value rules
+    /// against the other point of the axis.
+    fn check_point(
+        &self,
+        slot: CalibrationSlot,
+        point: CalibrationPoint,
+    ) -> Result<(), CalibrationError> {
         let (is_x, other, scale) = match slot {
             CalibrationSlot::X1 => (true, self.x2, self.x_scale),
             CalibrationSlot::X2 => (true, self.x1, self.x_scale),
@@ -154,14 +214,27 @@ impl Calibration {
                 return Err(CalibrationError::SameValue);
             }
         }
-        if self.rotation_correction {
-            let mut next = self.clone();
-            next.store(slot, Some(point));
-            if next.axes().err() == Some(CalibrationError::ParallelAxes) {
-                return Err(CalibrationError::ParallelAxes);
-            }
+        Ok(())
+    }
+
+    /// Turn Shared origin on or off. Turning it on moves Y1 to X1's pixel (Y1 keeps its value),
+    /// when both are set; refused (unchanged) if that breaks a Calibration rule, for instance Y1
+    /// would land on Y2's pixel. Turning it off keeps every position.
+    pub fn set_shared_origin(&mut self, on: bool) -> Result<(), CalibrationError> {
+        let mut next = self.clone();
+        next.shared_origin = false;
+        if on && let (Some(x1), Some(y1)) = (self.x1, self.y1) {
+            next.set_point(
+                CalibrationSlot::Y1,
+                CalibrationPoint {
+                    px: x1.px,
+                    py: x1.py,
+                    value: y1.value,
+                },
+            )?;
         }
-        self.store(slot, Some(point));
+        next.shared_origin = on;
+        *self = next;
         Ok(())
     }
 
@@ -880,5 +953,119 @@ mod tests {
         c.x2 = c.x1;
         assert!(!c.is_complete());
         assert_eq!(c.to_value(1.0, 1.0), Err(CalibrationError::SamePixel));
+    }
+
+    /// X: pixel 100 -> 0, pixel 500 -> 10; Y: pixel 400 -> 0, pixel 50 -> 5; X1 and Y1 share
+    /// the pixel (100, 400).
+    fn shared() -> Calibration {
+        let mut c = Calibration::new();
+        c.set_shared_origin(true).unwrap();
+        c.set_point(X1, cp(100.0, 400.0, 0.0)).unwrap();
+        c.set_point(X2, cp(500.0, 400.0, 10.0)).unwrap();
+        c.set_point(Y1, cp(100.0, 400.0, 0.0)).unwrap();
+        c.set_point(Y2, cp(100.0, 50.0, 5.0)).unwrap();
+        c
+    }
+
+    #[test]
+    fn shared_origin_is_off_by_default_and_when_absent() {
+        assert!(!Calibration::new().shared_origin);
+        let old = r#"{"x_scale":"linear","y_scale":"linear","x1":null,"x2":null,
+            "y1":null,"y2":null,"rotation_correction":false}"#;
+        let c: Calibration = serde_json::from_str(old).unwrap();
+        assert!(!c.shared_origin);
+        // Off is not written, so an older file reads back byte for byte.
+        assert!(!serde_json::to_string(&c).unwrap().contains("shared_origin"));
+        let on: Calibration =
+            serde_json::from_str(&old.replace("false}", "false,\"shared_origin\":true}")).unwrap();
+        assert!(on.shared_origin);
+        assert!(
+            serde_json::to_string(&on)
+                .unwrap()
+                .contains("\"shared_origin\":true")
+        );
+    }
+
+    #[test]
+    fn shared_origin_on_moves_y1_to_x1_and_keeps_its_value() {
+        let mut c = calibrated(AxisScale::Linear, AxisScale::Linear);
+        c.set_shared_origin(true).unwrap();
+        assert!(c.shared_origin);
+        assert_eq!(c.x1, Some(cp(100.0, 420.0, 1.0)));
+        assert_eq!(c.y1, Some(cp(100.0, 420.0, 0.1)), "Y1 moved, value kept");
+    }
+
+    #[test]
+    fn shared_origin_off_keeps_the_positions() {
+        let mut c = shared();
+        let before = (c.x1, c.x2, c.y1, c.y2);
+        c.set_shared_origin(false).unwrap();
+        assert!(!c.shared_origin);
+        assert_eq!((c.x1, c.x2, c.y1, c.y2), before);
+        // Moving X1 now leaves Y1 where it is.
+        c.set_point(X1, cp(120.0, 410.0, 0.0)).unwrap();
+        assert_eq!(c.y1, Some(cp(100.0, 400.0, 0.0)));
+    }
+
+    #[test]
+    fn shared_origin_with_a_point_missing_changes_no_position() {
+        let mut c = Calibration::new();
+        c.set_point(Y1, cp(10.0, 20.0, 1.0)).unwrap();
+        c.set_shared_origin(true).unwrap();
+        assert_eq!(c.y1, Some(cp(10.0, 20.0, 1.0)));
+        assert_eq!(c.x1, None);
+        // Setting X1 later pulls Y1 to it.
+        c.set_point(X1, cp(30.0, 40.0, 5.0)).unwrap();
+        assert_eq!(c.y1, Some(cp(30.0, 40.0, 1.0)));
+    }
+
+    #[test]
+    fn shared_origin_moving_either_point_moves_both_keeping_values() {
+        let mut c = shared();
+        c.set_point(X1, cp(110.0, 405.0, 0.5)).unwrap();
+        assert_eq!(c.x1, Some(cp(110.0, 405.0, 0.5)));
+        assert_eq!(c.y1, Some(cp(110.0, 405.0, 0.0)));
+        c.set_point(Y1, cp(105.0, 395.0, 0.25)).unwrap();
+        assert_eq!(c.x1, Some(cp(105.0, 395.0, 0.5)));
+        assert_eq!(c.y1, Some(cp(105.0, 395.0, 0.25)));
+        // X2 and Y2 move alone.
+        c.set_point(X2, cp(510.0, 400.0, 10.0)).unwrap();
+        assert_eq!(c.x1, Some(cp(105.0, 395.0, 0.5)));
+        assert_eq!(c.y1, Some(cp(105.0, 395.0, 0.25)));
+    }
+
+    #[test]
+    fn shared_origin_refusals_leave_the_calibration_unchanged() {
+        // Y1 would land on Y2's pixel row.
+        let mut c = calibrated(AxisScale::Linear, AxisScale::Linear);
+        c.set_point(X1, cp(100.0, 50.0, 1.0)).unwrap(); // X1 on Y2's pixel row
+        let before = c.clone();
+        assert_eq!(c.set_shared_origin(true), Err(CalibrationError::SamePixel));
+        assert_eq!(c, before);
+        // A move of the shared cross that breaks the partner's axis is refused whole.
+        let mut s = shared();
+        let before = s.clone();
+        assert_eq!(
+            s.set_point(X1, cp(100.0, 50.0, 0.0)),
+            Err(CalibrationError::SamePixel)
+        );
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn shared_origin_gives_the_same_mapping_as_the_same_four_points() {
+        let on = shared();
+        let mut off = on.clone();
+        off.set_shared_origin(false).unwrap();
+        assert!(!off.shared_origin);
+        for (px, py) in [(100.0, 400.0), (300.0, 225.0), (500.0, 50.0), (-5.0, 999.0)] {
+            assert_eq!(on.to_value(px, py), off.to_value(px, py));
+        }
+        // With Rotation correction too.
+        let mut on = on;
+        on.set_rotation_correction(true).unwrap();
+        let mut off = on.clone();
+        off.set_shared_origin(false).unwrap();
+        assert_eq!(on.to_value(250.0, 300.0), off.to_value(250.0, 300.0));
     }
 }

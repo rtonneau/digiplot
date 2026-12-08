@@ -3,7 +3,7 @@
 
 use image::RgbaImage;
 
-use crate::project::{CropRegion, Project};
+use crate::project::{CropRegion, Figure};
 
 /// At most this many colours are returned.
 pub const MAX_IMAGE_COLOURS: usize = 8;
@@ -140,12 +140,12 @@ pub fn image_colours(image: &RgbaImage, crop: Option<CropRegion>) -> Vec<[u8; 3]
     out
 }
 
-/// Starting colour of a new Dataset: the first of `image_colours` that no Dataset of `project`
+/// Starting colour of a new Dataset: the first of `image_colours` that no Dataset of `figure`
 /// uses (within a small distance), else the first unused palette colour, else the palette
 /// cycled by Dataset count.
-pub fn starting_colour(project: &Project, image_colours: &[[u8; 3]]) -> [u8; 3] {
+pub fn starting_colour(figure: &Figure, image_colours: &[[u8; 3]]) -> [u8; 3] {
     let used = |c: [u8; 3]| {
-        project
+        figure
             .datasets
             .iter()
             .any(|d| d.colour.is_some_and(|u| distance(u, c) < USED_DISTANCE))
@@ -154,7 +154,7 @@ pub fn starting_colour(project: &Project, image_colours: &[[u8; 3]]) -> [u8; 3] 
         .iter()
         .copied()
         .find(|&c| !used(c))
-        .unwrap_or_else(|| project.next_colour())
+        .unwrap_or_else(|| figure.next_colour())
 }
 
 /// A colour typed as `#rrggbb` (the `#` is optional, case is free).
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn starting_colour_skips_used_image_colours() {
-        let mut p = Project::new("p");
+        let mut p = Figure::new("p");
         let image = [RED, BLUE];
         assert_eq!(starting_colour(&p, &image), RED);
         p.add_dataset("a").unwrap();

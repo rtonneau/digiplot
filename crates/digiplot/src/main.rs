@@ -10,6 +10,9 @@
 //! interaction rules live in `state.rs` and `tabs.rs` (pure, unit-tested); this file wires them
 //! to the window.
 //!
+//! A new Project (opened image, paste, drop) is a Draft in `drafts` of the config directory,
+//! written after every change; the first Save moves it where the user chooses (ADR 0009).
+//!
 //! `digiplot [<name>.digiplot]` opens the given Project folder at start, after the tabs of the last
 //! run (kept in the Settings, read fresh from disk). With
 //! `--control [<port>]` (default 7994) the window also listens on 127.0.0.1 for
@@ -32,9 +35,10 @@ use std::time::Duration;
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
-    IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, apply, apply_with_image,
-    classify_dropped, detect_axes, digitise_command, export_file_name, format_value,
-    overlay_file_name, save_export, save_overlay,
+    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, add_figure, apply,
+    apply_shared_field, apply_with_image, classify_dropped, detect_axes, digitise_command,
+    export_all, export_csv, export_file_name, export_name, format_value, overlay_file_name,
+    pasted_name, remove_figure, rename_figure, save_export, save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -43,12 +47,13 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
-use digiplot_core::{ColourMetric, TraceKind, ZoneMode, ZoneStamp, rasterise_zones};
-use settings::{MarkerSize, Settings};
+use digiplot_core::{ColourMetric, Metadata, TraceKind, ZoneMode, ZoneStamp, rasterise_zones};
+use settings::{CsvLayoutSetting, MarkerSize, Settings};
 use state::{
-    Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name,
+    Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, SidePanel,
+    run_slot_name, slot_name,
 };
-use tabs::{Opened, Session, Tab, Tabs, Unsaved};
+use tabs::{CloseAsk, Opened, Session, Tab, Tabs, Unsaved};
 use view::{
     DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, TAB_BUTTON_WIDTH, loupe_visible,
     tab_strip, wheel_factor, zone_overlay,
@@ -63,6 +68,7 @@ struct Models {
     crosses: Rc<VecModel<CalCross>>,
     slots: Rc<VecModel<SlotItem>>,
     datasets: Rc<VecModel<DatasetItem>>,
+    tree: Rc<VecModel<TreeItem>>,
     points: Rc<VecModel<PointItem>>,
     image_colours: Rc<VecModel<Color>>,
 }
@@ -75,6 +81,7 @@ impl Models {
             crosses: Rc::new(VecModel::default()),
             slots: Rc::new(VecModel::default()),
             datasets: Rc::new(VecModel::default()),
+            tree: Rc::new(VecModel::default()),
             points: Rc::new(VecModel::default()),
             image_colours: Rc::new(VecModel::default()),
         }
@@ -86,6 +93,7 @@ impl Models {
         ui.set_crosses(ModelRc::from(self.crosses.clone()));
         ui.set_cal_slots(ModelRc::from(self.slots.clone()));
         ui.set_datasets(ModelRc::from(self.datasets.clone()));
+        ui.set_tree(ModelRc::from(self.tree.clone()));
         ui.set_points(ModelRc::from(self.points.clone()));
         ui.set_image_colours(ModelRc::from(self.image_colours.clone()));
     }
@@ -108,6 +116,23 @@ struct ZoneView {
     crop: Option<CropRegion>,
 }
 
+/// A Figure just added to a Project (see `App::try_add_figure`): its name, and whether the tab
+/// shows it (it does not if its image cannot be read: the reason).
+struct Added {
+    name: String,
+    shown: Result<(), String>,
+}
+
+/// An edit that came to nothing, as the status line says it (see `App::edit`): the refusal of
+/// the edit itself, or of the History for a Figure that is not there.
+struct Refused(String);
+
+impl From<ProjectError> for Refused {
+    fn from(e: ProjectError) -> Self {
+        Self(e.to_string())
+    }
+}
+
 struct App {
     /// The open tabs, each with its own Project and interaction state.
     tabs: Tabs,
@@ -122,6 +147,8 @@ struct App {
     /// under and is dropped if that tab is no longer the active one, so text typed on one tab
     /// can never be written into another.
     fields_owner: Rc<Cell<u64>>,
+    /// The side panel shown (none: collapsed). Kept per window, not per tab.
+    side_panel: Option<SidePanel>,
     /// The Trace zone brush of Zone mode (not part of the Project).
     brush: Brush,
     /// The zone overlay last pushed to the window (`None`: none shown).
@@ -142,6 +169,8 @@ struct App {
     config_dir: Option<PathBuf>,
     status: String,
     status_error: bool,
+    /// The last error message shown, for Help > Report a bug.
+    last_error: Option<String>,
     /// Texts last pushed to the four Calibration value fields. A field is set only when its text
     /// changes (or `force_cal_values`), so a refresh never overwrites what the user is typing.
     shown_cal_values: Option<[String; 4]>,
@@ -165,6 +194,10 @@ struct App {
     shown_fields: Option<Vec<String>>,
     /// A field to set again even if its text did not change (after the user edited it).
     refresh_field: Option<MetaField>,
+    /// The same two for the Shared metadata text fields of the Project panel ([`SHARED_TEXT`]
+    /// order).
+    shown_shared: Option<Vec<String>>,
+    refresh_shared: Option<MetaField>,
     /// Hex text last pushed to the colour field; set again only when it changes (or after a
     /// refused entry), so a refresh never overwrites what the user is typing.
     shown_hex: Option<String>,
@@ -173,7 +206,38 @@ struct App {
     refresh_hex: bool,
     /// The Control port the window listens on (`--control`), shown in the title.
     control_port: Option<u16>,
+    /// The Drafts still to ask about (Save, Keep draft or Discard), when tabs or the window are
+    /// being closed.
+    closing: Option<Closing>,
     models: Models,
+}
+
+/// The Drafts a close of tabs, or of the window, still asks about: the id of each tab, the one
+/// being asked first. `quit`: the window is closing, so the event loop ends once all were asked
+/// (a Draft kept then stays in its tab, which the next start reopens).
+struct Closing {
+    queue: std::collections::VecDeque<u64>,
+    quit: bool,
+}
+
+/// The user's answer to the question about a Draft (the Slint dialog's buttons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftAnswer {
+    Save,
+    Keep,
+    Discard,
+    Cancel,
+}
+
+impl DraftAnswer {
+    fn from_index(index: i32) -> Self {
+        match index {
+            0 => Self::Save,
+            1 => Self::Keep,
+            2 => Self::Discard,
+            _ => Self::Cancel,
+        }
+    }
 }
 
 impl App {
@@ -181,11 +245,12 @@ impl App {
         let loupe_factor = Some(settings.loupe_factor)
             .filter(|f| LOUPE_FACTORS.contains(f))
             .unwrap_or(DEFAULT_LOUPE_FACTOR);
-        Self {
+        let mut app = Self {
             tabs: Tabs::new(),
             strip_first: 0,
             tabs_restored: false,
             fields_owner: Rc::new(Cell::new(0)),
+            side_panel: Some(SidePanel::STARTUP),
             brush: Brush::default(),
             shown_zones: None,
             shown_brush_radius: None,
@@ -198,6 +263,7 @@ impl App {
             config_dir,
             status: String::new(),
             status_error: false,
+            last_error: None,
             shown_cal_values: None,
             force_cal_values: false,
             focus_cal_value: false,
@@ -208,12 +274,28 @@ impl App {
             shown_default_trace: None,
             shown_fields: None,
             refresh_field: None,
+            shown_shared: None,
+            refresh_shared: None,
             shown_hex: None,
             shown_recent: None,
             refresh_hex: false,
             control_port: None,
+            closing: None,
             models: Models::new(),
-        }
+        };
+        app.set_drafts_dir();
+        app
+    }
+
+    /// Where the Drafts live (ADR 0009), if the config directory could be resolved.
+    fn drafts_dir(&self) -> Option<PathBuf> {
+        self.config_dir.as_deref().map(settings::drafts_dir)
+    }
+
+    /// Tell the tabs where the Drafts are: a Project in a folder under it is one.
+    fn set_drafts_dir(&mut self) {
+        let dir = self.drafts_dir();
+        self.tabs.set_drafts_dir(dir);
     }
 
     /// Remember a Project folder in the Recent Projects and save the settings. A failed save is
@@ -253,9 +335,14 @@ impl App {
         self.save_settings();
     }
 
-    /// View menu: show or hide the Metadata panel. Saved.
-    fn set_show_metadata(&mut self, on: bool) {
-        self.settings.show_metadata = on;
+    /// A click on an item of the side toolbar: open its panel, or collapse the one shown.
+    fn side_panel_click(&mut self, panel: SidePanel) {
+        self.side_panel = state::side_panel_after_click(self.side_panel, panel);
+    }
+
+    /// Export panel: the column layout of Export CSV. Saved.
+    fn set_csv_layout(&mut self, layout: CsvLayoutSetting) {
+        self.settings.csv_layout = layout;
         self.save_settings();
     }
 
@@ -318,7 +405,7 @@ impl App {
             .tab()
             .selection
             .active
-            .and_then(|d| self.project()?.datasets.get(d))
+            .and_then(|d| self.figure()?.datasets.get(d))
             .map(|d| d.effective_metric());
         let Some(metric) = metric else {
             return;
@@ -339,7 +426,7 @@ impl App {
             metric,
             tolerance,
         };
-        match apply(&mut s.history, op) {
+        match apply(&mut s.history, s.active_figure, op) {
             Ok(outcome) if outcome.changed => {
                 self.info(format!("{}. Ctrl+Z undoes it.", outcome.message))
             }
@@ -366,6 +453,7 @@ impl App {
 
     fn error(&mut self, message: impl Into<String>) {
         self.status = message.into();
+        self.last_error = Some(self.status.clone());
         self.status_error = true;
     }
 
@@ -387,15 +475,15 @@ impl App {
         self.tabs.session_mut()
     }
 
-    fn project(&self) -> Option<&Project> {
-        self.session().map(Session::project)
+    fn figure(&self) -> Option<&Figure> {
+        self.session().map(Session::figure)
     }
 
     /// The detected axes of the image within the Project's Crop region, cached until either
     /// the image (a new Session) or the Crop region changes.
     fn axes(&mut self) -> Option<&DetectedAxes> {
         let s = self.session_mut()?;
-        let crop = s.history.project().crop;
+        let crop = s.figure().crop;
         if s.axes
             .as_ref()
             .is_none_or(|(for_crop, _)| *for_crop != crop)
@@ -409,7 +497,7 @@ impl App {
     /// (or they never were). Every Crop change and every load goes through [`App::frame`].
     fn refresh_colours(&mut self) {
         if let Some(s) = self.session_mut() {
-            let crop = s.project().crop;
+            let crop = s.figure().crop;
             if s.colours_for != Some(crop) {
                 s.image_colours = digiplot_core::image_colours(&s.image, crop);
                 s.colours_for = Some(crop);
@@ -432,7 +520,7 @@ impl App {
         if let Some(s) = self.session_mut() {
             let crop = match mode {
                 state::Mode::Crop => None,
-                _ => s.project().crop.map(Rect::from),
+                _ => s.figure().crop.map(Rect::from),
             };
             s.view.set_crop(crop);
             fit(ui, s);
@@ -451,7 +539,7 @@ impl App {
         let tab = self.tabs.active_mut();
         tab.mode = mode;
         tab.drag = Drag::None;
-        tab.calibrate = match tab.session.as_ref().map(Session::project) {
+        tab.calibrate = match tab.session.as_ref().map(Session::figure) {
             Some(p) if mode == state::Mode::Calibrate => Calibrate::start(&p.calibration),
             _ => Calibrate::default(),
         };
@@ -462,53 +550,52 @@ impl App {
         self.info(mode_hint(mode));
     }
 
-    /// Apply a Project edit through the History; a refusal from core goes to the status line.
-    fn edit<R, E: Display>(&mut self, f: impl FnOnce(&mut Project) -> Result<R, E>) -> Option<R> {
+    /// Apply an edit of the tab's Figure through the History; a refusal from core goes to the
+    /// status line.
+    fn edit<R, E: Display>(&mut self, f: impl FnOnce(&mut Figure) -> Result<R, E>) -> Option<R> {
         let tab = self.tabs.active_mut();
         let s = tab.session.as_mut()?;
-        match s.history.edit(f) {
+        match s.history.edit_figure(s.active_figure, |p| {
+            f(p).map_err(|e| Refused(e.to_string()))
+        }) {
             Ok(r) => {
-                tab.selection.normalise(s.project());
+                tab.selection.normalise(s.figure());
                 Some(r)
             }
-            Err(e) => {
+            Err(Refused(e)) => {
                 self.error(format!("Refused: {e}"));
                 None
             }
         }
     }
 
-    /// Undo (`back`) or redo one step.
+    /// Undo (`back`) or redo one step. A step that changed another Figure shows that Figure
+    /// first, so the change is seen where it happened.
     fn history_step(&mut self, ui: &AppWindow, back: bool) {
-        if self.tab().drag != Drag::None {
+        if self.tab().drag != Drag::None || self.session().is_none() {
             return;
         }
-        let tab = self.tabs.active_mut();
-        let Some(s) = tab.session.as_mut() else {
-            return;
-        };
-        let crop = s.project().crop;
-        let done = if back {
-            s.history.undo()
-        } else {
-            s.history.redo()
-        };
-        let crop_changed = s.project().crop != crop;
-        // Indexes may now name other Points: drop the selected one.
-        tab.selection.point = None;
-        tab.selection.normalise(s.project());
-        // A run's pending crosses are dropped (the value fields follow the Calibration again).
-        tab.calibrate.typed = None;
-        if tab.mode == state::Mode::Calibrate {
-            tab.calibrate.after_history(&s.project().calibration);
-        }
+        let stepped = self.tab_mut().step_history(back);
         self.force_cal_values = true;
-        if crop_changed {
+        if stepped.figure_switched {
+            self.show_active(ui);
+            self.focus_canvas = true;
+        } else if stepped.crop_changed {
             self.frame(ui);
         }
-        match (back, done) {
-            (true, true) => self.info("Undone."),
-            (false, true) => self.info("Redone."),
+        if let Some(e) = stepped.error {
+            self.error(format!("Cannot show that Figure: {e}"));
+            return;
+        }
+        let figure = match self.session() {
+            Some(s) if stepped.figure_switched => {
+                format!(" (Figure {})", state::figure_label(s.figure()))
+            }
+            _ => String::new(),
+        };
+        match (back, stepped.done) {
+            (true, true) => self.info(format!("Undone{figure}.")),
+            (false, true) => self.info(format!("Redone{figure}.")),
             (true, false) => self.info("Nothing to undo."),
             (false, false) => self.info("Nothing to redo."),
         }
@@ -549,7 +636,7 @@ impl App {
             let Some(slot) = tab.calibrate.slot else {
                 return;
             };
-            let Some(old) = s.project().calibration.point(slot) else {
+            let Some(old) = s.figure().calibration.point(slot) else {
                 return;
             };
             let point = CalibrationPoint {
@@ -558,10 +645,11 @@ impl App {
                 value: old.value,
             };
             let key = format!("nudge:cal:{}", slot_name(slot));
-            match s
-                .history
-                .edit_merged(&key, |p| p.calibration.set_point(slot, point))
-            {
+            match s.history.edit_figure_merged(s.active_figure, &key, |p| {
+                p.calibration
+                    .set_point(slot, point)
+                    .map_err(ProjectError::from)
+            }) {
                 Ok(()) => self.info(format!(
                     "{} moved to px {:.1}, py {:.1}.",
                     slot_name(slot),
@@ -575,14 +663,14 @@ impl App {
         let Some((d, i)) = tab.selection.point else {
             return;
         };
-        let Some(old) = s.project().datasets.get(d).and_then(|ds| ds.points.get(i)) else {
+        let Some(old) = s.figure().datasets.get(d).and_then(|ds| ds.points.get(i)) else {
             return;
         };
         let to = (old.px + delta.0, old.py + delta.1);
         let key = format!("nudge:point:{d}:{i}");
         match s
             .history
-            .edit_merged(&key, |p| p.move_point(d, i, to.0, to.1))
+            .edit_figure_merged(s.active_figure, &key, |p| p.move_point(d, i, to.0, to.1))
         {
             Ok(()) => {
                 let text = self.point_text(d, i);
@@ -613,7 +701,7 @@ impl App {
         let scene = Scene {
             mode: tab.mode,
             view: &s.view,
-            project: s.project(),
+            figure: s.figure(),
             active: tab.selection.active,
             placing,
             marker_scale,
@@ -653,7 +741,7 @@ impl App {
         let scene = Scene {
             mode: tab.mode,
             view: &s.view,
-            project: s.project(),
+            figure: s.figure(),
             active: tab.selection.active,
             placing,
             marker_scale,
@@ -717,9 +805,9 @@ impl App {
             ZoneMode::Exclude => "exclude",
             ZoneMode::Erase => "erase",
         };
-        match state::add_zone_stamp(&mut s.history, dataset, stamp) {
+        match state::add_zone_stamp(&mut s.history, s.active_figure, dataset, stamp) {
             Ok(outcome) => {
-                tab.selection.normalise(s.project());
+                tab.selection.normalise(s.figure());
                 self.info(format!(
                     "Painted {what} zone: {}. Ctrl+Z undoes it.",
                     outcome.message
@@ -749,7 +837,7 @@ impl App {
         let Some(s) = self.session_mut() else {
             return;
         };
-        match state::clear_zone_stamps(&mut s.history, d) {
+        match state::clear_zone_stamps(&mut s.history, s.active_figure, d) {
             Ok(outcome) => self.info(format!("{}. Ctrl+Z undoes it.", outcome.message)),
             Err(e) => self.error(format!("Refused: {e}")),
         }
@@ -757,7 +845,7 @@ impl App {
 
     /// `point 3 of OH (x 1.5, y 20.0)`, values while the Calibration is complete.
     fn point_text(&self, dataset: usize, point: usize) -> String {
-        let Some(p) = self.project() else {
+        let Some(p) = self.figure() else {
             return String::new();
         };
         let name = p.dataset(dataset).map(|d| d.name.as_str()).unwrap_or("?");
@@ -827,25 +915,32 @@ impl App {
             Some(slot) => {
                 let zoom = self.session().map_or(1.0, |s| s.view.zoom());
                 let alt = self.alt;
-                state::snap_calibration(slot, at, zoom, alt, self.axes())
+                if self.tab().calibrate.shared && slot == CalibrationSlot::X1 {
+                    state::snap_shared_calibration(at, zoom, alt, self.axes())
+                } else {
+                    state::snap_calibration(slot, at, zoom, alt, self.axes())
+                }
             }
             None => at,
         };
         match self.tab_mut().calibrate.place(at) {
             Ok(slot) => {
+                let shared = self.tab().calibrate.shared;
                 let message = match self.tab().calibrate.next_slot() {
                     Some(next) => format!(
                         "{} placed at px {:.1}, py {:.1}. Next: click {}. Esc takes the last one back.",
-                        slot_name(slot),
+                        run_slot_name(slot, shared),
                         at.0,
                         at.1,
-                        slot_name(next)
+                        run_slot_name(next, shared)
                     ),
                     None => {
                         self.focus_cal_value = true;
+                        // The value fields are in the Calibration panel.
+                        self.side_panel = Some(SidePanel::Calibration);
                         format!(
                             "{} placed at px {:.1}, py {:.1}. Type the four values (Enter moves on), then Apply.",
-                            slot_name(slot),
+                            run_slot_name(slot, shared),
                             at.0,
                             at.1
                         )
@@ -881,19 +976,23 @@ impl App {
     /// stay until Apply and whose values fill the fields.
     fn recalibrate(&mut self, ui: &AppWindow) {
         self.set_mode(ui, state::Mode::Calibrate);
-        let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
+        let Some(cal) = self.figure().map(|p| p.calibration.clone()) else {
             return;
         };
         self.tab_mut().calibrate.recalibrate(&cal);
         self.force_cal_values = true;
-        self.info("Recalibrate: click X1, X2, Y1 and Y2 in turn. Esc takes the last one back.");
+        self.info(if cal.shared_origin {
+            "Recalibrate: click X1/Y1, X2 and Y2 in turn. Esc takes the last one back."
+        } else {
+            "Recalibrate: click X1, X2, Y1 and Y2 in turn. Esc takes the last one back."
+        });
     }
 
     /// Apply the four typed values: with a run, all four points (the pending positions) in one
     /// edit; without, the values at the current positions. A refusal shows the error and keeps
     /// the run and the Project.
     fn apply_calibration(&mut self, texts: [String; 4]) {
-        let Some(p) = self.project() else {
+        let Some(p) = self.figure() else {
             return;
         };
         let was_run = self.tab().calibrate.run;
@@ -934,7 +1033,7 @@ impl App {
     }
 
     fn move_cross(&mut self, slot: CalibrationSlot, to: (f64, f64)) {
-        let Some(old) = self.project().and_then(|p| p.calibration.point(slot)) else {
+        let Some(old) = self.figure().and_then(|p| p.calibration.point(slot)) else {
             return;
         };
         let point = CalibrationPoint {
@@ -975,6 +1074,21 @@ impl App {
         }
     }
 
+    /// The "X1 = Y1 (shared origin)" checkbox: one Figure edit, so one undo step; on moves Y1 to
+    /// X1's pixel, off keeps the positions. A run's click order changes with it.
+    fn set_shared_origin(&mut self, on: bool) {
+        if self.edit(|p| p.calibration.set_shared_origin(on)).is_some() {
+            if let Some(cal) = self.figure().map(|p| p.calibration.clone()) {
+                self.tab_mut().calibrate.shared_origin_changed(&cal);
+            }
+            self.info(if on {
+                "Shared origin is on: X1 and Y1 share one pixel, with separate values."
+            } else {
+                "Shared origin is off."
+            });
+        }
+    }
+
     fn set_rotation_correction(&mut self, on: bool) {
         if self
             .edit(|p| p.calibration.set_rotation_correction(on))
@@ -991,7 +1105,7 @@ impl App {
     fn select_dataset(&mut self, index: usize) {
         self.end_nudge_run();
         let Some(name) = self
-            .project()
+            .figure()
             .and_then(|p| p.datasets.get(index))
             .map(|d| d.name.clone())
         else {
@@ -999,6 +1113,269 @@ impl App {
         };
         self.tab_mut().selection.select_dataset(index);
         self.info(format!("Active Dataset: {name}."));
+    }
+
+    /// A click on row `row` of the Project panel's tree: a Figure row shows that Figure, a
+    /// Dataset row shows its Figure and makes the Dataset the active one, the Project row does
+    /// nothing.
+    fn select_tree_row(&mut self, ui: &AppWindow, row: usize) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let rows = state::tree_rows(s.project(), s.active_figure, self.tab().selection.active);
+        let Some(row) = rows.get(row) else {
+            return;
+        };
+        let (Some(figure), dataset) = (row.figure, row.dataset) else {
+            return;
+        };
+        // The Dataset is selected only on the Figure that was asked for: when that Figure could
+        // not be shown, its error stays on the status line and nothing else changes.
+        if self.select_figure(ui, figure)
+            && let Some(dataset) = dataset
+        {
+            self.select_dataset(dataset);
+        }
+    }
+
+    /// Show Figure `index` of the active tab: its image, with the zoom and pan it was left at.
+    /// The selection and the Calibration run belong to the Figure that was shown, so they start
+    /// afresh. A Figure whose image cannot be read stays unshown, with the reason in the status
+    /// line. True if Figure `index` is the one shown when it returns.
+    fn select_figure(&mut self, ui: &AppWindow, index: usize) -> bool {
+        self.end_nudge_run();
+        let tab = self.tabs.active_mut();
+        match tab.show_figure(index) {
+            Ok(false) => return tab.session.as_ref().is_some_and(|s| s.shows_figure(index)),
+            Ok(true) => {}
+            Err(e) => {
+                self.error(format!("Cannot show that Figure: {e}"));
+                return false;
+            }
+        }
+        let message = tab
+            .session
+            .as_ref()
+            .map(|s| format!("Figure: {}.", state::figure_label(s.figure())))
+            .unwrap_or_default();
+        self.show_active(ui);
+        self.focus_canvas = true;
+        self.info(message);
+        true
+    }
+
+    /// Add a Figure to the active tab's Project and show it: `make` copies the image into a new
+    /// Figure folder and gives the Figure (see [`ProjectFile::new_figure_from_file`]), the
+    /// History records the add as one undo step, and the Shared metadata is copied into the
+    /// Figure. Returns the Figure's name, or what went wrong.
+    fn add_figure(
+        &mut self,
+        ui: &AppWindow,
+        make: impl FnOnce(&mut ProjectFile, &Project) -> Result<Figure, IoError>,
+    ) -> Result<String, String> {
+        let added = self.try_add_figure(make)?;
+        match added.shown {
+            Ok(()) => {
+                self.show_active(ui);
+                self.focus_canvas = true;
+                Ok(added.name)
+            }
+            // The Figure is in the Project (Ctrl+Z takes it back), but its image cannot be read.
+            Err(e) => Err(format!(
+                "Figure {} was added but cannot be shown: {e}",
+                added.name
+            )),
+        }
+    }
+
+    /// [`App::add_figure`] without the window: the Figure is added and the tab shows it.
+    fn try_add_figure(
+        &mut self,
+        make: impl FnOnce(&mut ProjectFile, &Project) -> Result<Figure, IoError>,
+    ) -> Result<Added, String> {
+        self.end_nudge_run();
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_mut() else {
+            return Err("Open an image or a Project first.".into());
+        };
+        let figure = make(&mut s.file, s.history.project()).map_err(|e| e.to_string())?;
+        let index = add_figure(&mut s.history, figure).map_err(|e| format!("Refused: {e}"))?;
+        let name = state::figure_label(&s.project().figures[index]);
+        let shown = tab
+            .show_figure(index)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        Ok(Added { name, shown })
+    }
+
+    /// Project ▸ Add Figure from image…: each PNG or JPEG becomes a Figure of the Project, the
+    /// last one shown. What could not be added is reported once, after all were tried.
+    fn add_figures_from_files(&mut self, ui: &AppWindow, paths: &[PathBuf]) {
+        let mut added = Vec::new();
+        let mut problems = Vec::new();
+        for path in paths {
+            let result = match classify_dropped(path) {
+                Dropped::Image(image) => self.add_figure(ui, |file, project| {
+                    file.new_figure_from_file(project, &image)
+                }),
+                Dropped::Project(_) => Err("a Project folder is not an image".into()),
+                Dropped::Unsupported(_) => Err("not a PNG or JPEG image".into()),
+            };
+            match result {
+                Ok(name) => added.push(name),
+                Err(reason) => problems.push(format!("{} ({reason})", file_name(path))),
+            }
+        }
+        match (added.as_slice(), problems.is_empty()) {
+            ([name], true) => self.info(format!("Added Figure {name}. Ctrl+Z undoes it.")),
+            _ => {
+                if let Some((message, error)) = count_summary(added.len(), "added", &problems) {
+                    if error {
+                        self.error(message)
+                    } else {
+                        self.info(message)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Project ▸ Add Figure from clipboard: the image on the clipboard becomes a Figure named
+    /// `pasted-<timestamp>`.
+    fn add_figure_from_image(&mut self, ui: &AppWindow, image: &RgbaImage) {
+        let name = pasted_name(unix_now());
+        match self.add_figure(ui, |file, project| {
+            file.new_figure_from_image(project, image, &name)
+        }) {
+            Ok(name) => self.info(format!("Added Figure {name}. Ctrl+Z undoes it.")),
+            Err(reason) => self.error(format!("Could not add the pasted image: {reason}")),
+        }
+    }
+
+    /// Rename the shown Figure (its metadata `figure`; its folder keeps its name). One undo step.
+    fn rename_figure(&mut self, name: &str) {
+        let Some(s) = self.session_mut() else {
+            return;
+        };
+        let before = state::figure_label(s.figure());
+        if state::rename_is_noop(s.figure(), name) {
+            // OK with the name it shows (the prefilled one): no undo step for nothing.
+            return;
+        }
+        match rename_figure(&mut s.history, s.active_figure, name) {
+            Ok(()) => {
+                let after = state::figure_label(s.figure());
+                if after != before {
+                    self.info(format!(
+                        "Figure {before} renamed {after}. Ctrl+Z undoes it."
+                    ));
+                }
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+        self.refresh_field = Some(MetaField::Figure);
+    }
+
+    /// Remove the Figure `slug` of tab `id` (the one the user confirmed; the tab or the Figure
+    /// may have changed while the question was open). If it is the one shown, the next one is
+    /// shown first (so a Figure that cannot be read refuses the removal rather than leaving the
+    /// tab on a Figure that is gone). One undo step; the folder goes at the next Save.
+    fn remove_figure(&mut self, ui: &AppWindow, id: u64, slug: &str) {
+        match self.try_remove_figure(id, slug) {
+            Ok(message) => {
+                if self.tabs.is_active_id(id) {
+                    self.show_active(ui);
+                    self.focus_canvas = true;
+                }
+                self.info(message);
+            }
+            Err(message) => self.error(message),
+        }
+    }
+
+    fn try_remove_figure(&mut self, id: u64, slug: &str) -> Result<String, String> {
+        let tab = self
+            .tabs
+            .by_id_mut(id)
+            .ok_or("The tab was closed: nothing removed.")?;
+        let s = tab
+            .session
+            .as_ref()
+            .ok_or("The tab holds no Project: nothing removed.")?;
+        let figures = &s.project().figures;
+        let index = figures
+            .iter()
+            .position(|f| f.slug == slug)
+            .ok_or_else(|| format!("Figure {slug} is already gone: nothing removed."))?;
+        let name = state::figure_label(&figures[index]);
+        if !state::can_remove_figure(s.project()) {
+            return Err(ProjectError::LastFigure.to_string());
+        }
+        if s.shows_figure(index) {
+            let next = if index + 1 < figures.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            tab.show_figure(next).map_err(|e| {
+                format!("Not removed: the Figure to show instead cannot be read: {e}")
+            })?;
+        }
+        let s = tab.session.as_mut().ok_or("The tab holds no Project.")?;
+        remove_figure(&mut s.history, index).map_err(|e| format!("Refused: {e}"))?;
+        // Nothing is kept for it; the index of the Figure shown may have moved.
+        s.forget_figure(slug);
+        if s.resync(None).changed {
+            tab.figure_switched();
+        }
+        Ok(format!(
+            "Removed Figure {name}. Ctrl+Z brings it back until the next Save."
+        ))
+    }
+
+    /// A Shared metadata field was committed (see [`App::fields_owner`] for `owner`). Sets it
+    /// (one undo step) and returns the offer to apply the new value to the Figures that still
+    /// hold the old one, if there are some.
+    fn commit_shared(&mut self, owner: u64, key: &str, text: &str) -> Option<state::SharedOffer> {
+        if !self.tabs.is_active_id(owner) {
+            return None;
+        }
+        let field = MetaField::from_key(key).filter(|f| f.is_shared())?;
+        let old = self.session()?.project().shared.field_text(field)?;
+        if old == text {
+            // Nothing typed: the field already shows what the Project has.
+            return None;
+        }
+        self.refresh_shared = Some(field);
+        let s = self.session_mut()?;
+        if let Err(e) = set_shared_field(&mut s.history, field, text) {
+            self.error(format!("Refused: {e}"));
+            return None;
+        }
+        let project = self.session()?.project();
+        let offer = state::shared_offer(project, field, &old);
+        if project.shared.field_text(field).as_deref() != Some(old.as_str()) {
+            self.info(format!(
+                "Shared {} set. New Figures start with it. Ctrl+Z undoes it.",
+                state::shared_field_label(field)
+            ));
+        }
+        offer
+    }
+
+    /// The user agreed to give the Figures of tab `id` that hold `old` the Shared value of `field`.
+    fn apply_shared(&mut self, id: u64, field: MetaField, old: &str) {
+        let Some(s) = self.tabs.by_id_mut(id).and_then(|tab| tab.session.as_mut()) else {
+            self.error("The tab was closed: nothing applied.");
+            return;
+        };
+        match apply_shared_field(&mut s.history, field, old) {
+            Ok(n) => self.info(format!(
+                "Shared {} applied to {n} Figure(s). Ctrl+Z undoes it.",
+                state::shared_field_label(field)
+            )),
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
     }
 
     /// The Trace control: Auto-trace the Dataset `dataset` (the active one when the button was
@@ -1035,10 +1412,10 @@ impl App {
             replace,
             sampling,
         };
-        match apply_with_image(&mut s.history, op, Some(&s.image)) {
+        match apply_with_image(&mut s.history, s.active_figure, op, Some(&s.image)) {
             Ok(outcome) => {
                 tab.selection.point = None;
-                tab.selection.normalise(s.project());
+                tab.selection.normalise(s.figure());
                 self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
             }
             Err(e) => self.error(format!("Refused: {e}")),
@@ -1054,7 +1431,7 @@ impl App {
             self.tab_mut().selection.select_dataset(i);
             self.clear_dataset_name = true;
             self.apply_trace_defaults = true;
-            let name = self.project().map(|p| p.datasets[i].name.clone());
+            let name = self.figure().map(|p| p.datasets[i].name.clone());
             self.info(format!(
                 "Added Dataset `{}`; it is the active one.",
                 name.unwrap_or_default()
@@ -1069,7 +1446,7 @@ impl App {
             return;
         };
         let name = self
-            .project()
+            .figure()
             .and_then(|p| p.datasets.get(d))
             .map(|d| d.name.clone());
         if self.edit(|p| p.set_dataset_colour(d, colour)).is_some() {
@@ -1100,7 +1477,7 @@ impl App {
         };
         self.refresh_hex = true;
         match state::parse_hex(text) {
-            Ok(c) if self.project().is_some_and(|p| p.colour_of(d) == c) => {}
+            Ok(c) if self.figure().is_some_and(|p| p.colour_of(d) == c) => {}
             Ok(c) => self.set_colour(c),
             Err(message) => self.error(message),
         }
@@ -1142,10 +1519,10 @@ impl App {
         let Some(d) = self.tab().selection.active else {
             return;
         };
-        let old = self.project().map(|p| p.datasets[d].name.clone());
+        let old = self.figure().map(|p| p.datasets[d].name.clone());
         if self.edit(|p| p.rename_dataset(d, name)).is_some() {
             self.clear_dataset_name = true;
-            let new = self.project().map(|p| p.datasets[d].name.clone());
+            let new = self.figure().map(|p| p.datasets[d].name.clone());
             self.info(format!(
                 "Renamed `{}` to `{}`.",
                 old.unwrap_or_default(),
@@ -1172,7 +1549,7 @@ impl App {
         self.end_nudge_run();
         if let Some(d) = self.tab().selection.active
             && self
-                .project()
+                .figure()
                 .is_some_and(|p| point < p.datasets[d].points.len())
         {
             self.tab_mut().selection.select_point(d, point);
@@ -1188,7 +1565,7 @@ impl App {
         let Some(field) = MetaField::from_key(key) else {
             return;
         };
-        let Some(before) = self.project().map(|p| p.metadata.clone()) else {
+        let Some(before) = self.figure().map(|p| p.metadata.clone()) else {
             return;
         };
         if state::field_text(&before, field) == text {
@@ -1199,10 +1576,10 @@ impl App {
         if self
             .edit(|p| state::set_field(&mut p.metadata, field, text))
             .is_some()
-            && self.project().is_some_and(|p| p.metadata != before)
+            && self.figure().is_some_and(|p| p.metadata != before)
         {
             let shown = self
-                .project()
+                .figure()
                 .map(|p| state::field_text(&p.metadata, field))
                 .unwrap_or_default();
             if shown.is_empty() || shown == state::UNSET {
@@ -1217,9 +1594,52 @@ impl App {
         let Some(s) = self.session() else {
             return;
         };
-        match save_export(s.project(), s.folder()) {
+        match save_export(s.figure(), &s.figure_folder()) {
             Ok(path) => self.info(format!("Exported {}.", path.display())),
             Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    /// Export the Figure as CSV, in the layout chosen in the Export panel, next to its JSON.
+    fn export_csv(&mut self) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let figure = s.figure();
+        let path = s
+            .figure_folder()
+            .join(format!("{}.csv", export_name(figure)));
+        let result = export_csv(figure, self.settings.csv_layout.layout())
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                std::fs::write(&path, text).map_err(|e| format!("Could not write the CSV: {e}"))
+            });
+        match result {
+            Ok(()) => self.info(format!("CSV written to {}.", path.display())),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Export all: every calibrated Figure with Points into `out`, in the chosen CSV layout.
+    fn export_all(&mut self, out: &Path) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        match export_all(
+            s.project(),
+            s.folder(),
+            out,
+            self.settings.csv_layout.layout(),
+        ) {
+            Ok(report) => {
+                let message = state::export_all_message(&report, out);
+                if report.written.is_empty() {
+                    self.error(message);
+                } else {
+                    self.info(message);
+                }
+            }
+            Err(e) => self.error(format!("Could not export all: {e}")),
         }
     }
 
@@ -1227,7 +1647,7 @@ impl App {
         let Some(s) = self.session() else {
             return;
         };
-        match save_overlay(s.project(), s.folder()) {
+        match save_overlay(s.figure(), &s.figure_folder()) {
             Ok(path) => self.info(format!("Overlay written to {}.", path.display())),
             Err(e) => self.error(format!("Could not write the Overlay: {e}")),
         }
@@ -1260,13 +1680,14 @@ impl App {
     /// run over an existing Calibration (the first one has nothing to go back to).
     fn escape_run(&mut self) {
         if let Some(slot) = self.tab_mut().calibrate.step_back() {
+            let shared = self.tab().calibrate.shared;
             self.info(format!(
                 "{} taken back: click the image to place it again.",
-                slot_name(slot)
+                run_slot_name(slot, shared)
             ));
             return;
         }
-        let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
+        let Some(cal) = self.figure().map(|p| p.calibration.clone()) else {
             return;
         };
         if state::point_count(&cal) > 0 {
@@ -1301,7 +1722,7 @@ impl App {
     }
 
     fn clear_crop(&mut self, ui: &AppWindow) {
-        let has_crop = self.project().is_some_and(|p| p.crop.is_some());
+        let has_crop = self.figure().is_some_and(|p| p.crop.is_some());
         if has_crop && self.edit(|p| p.set_crop(None)).is_some() {
             self.frame(ui);
             self.info("Crop region cleared.");
@@ -1325,14 +1746,160 @@ impl App {
         };
         match result {
             Ok(()) => {
-                s.saved = project;
+                // The Save deleted the folders of removed Figures: no undo brings one back.
+                s.saved_as(project);
                 self.info(format!("Saved {folder}."));
             }
             Err(IoError::ChangedOnDisk(_)) => self.error(format!(
-                "Not saved: project.json in {folder} changed on disk just now. Save again to choose whether to overwrite it."
+                "Not saved: the Project files in {folder} changed on disk just now. Save again to choose whether to overwrite them."
             )),
             Err(e) => self.error(format!("Could not save {folder}: {e}")),
         }
+    }
+
+    /// Write the Drafts that changed since they were last written (ADR 0009): after every step of
+    /// a History, whoever made it. A Draft whose files another writer changed is not overwritten:
+    /// that is reported, once, and tried again after its next change.
+    fn autosave_drafts(&mut self) {
+        let mut failure = None;
+        for id in self.tabs.drafts_to_write() {
+            let Some(s) = self.tabs.by_id_mut(id).and_then(|t| t.session.as_mut()) else {
+                continue;
+            };
+            if let Err(e) = s.autosave() {
+                failure = Some(format!(
+                    "The Draft {} was not written: {e}",
+                    s.folder().display()
+                ));
+            }
+        }
+        if let Some(message) = failure {
+            self.error(message);
+        }
+    }
+
+    /// The first Save of the Draft in tab `id`, as the Project `name` in the folder `target`: the
+    /// folder moves there (see [`Session::save_draft_as`]), then the tab, the file guard and the
+    /// Recent Projects follow. `overwrite`: over files changed on disk, which the user agreed to.
+    /// True only if the Project is saved in its new folder: a Draft that moved but was not
+    /// written there (the files changed on disk, say) is reported and stays unsaved.
+    fn save_draft(&mut self, id: u64, target: PathBuf, name: &str, overwrite: bool) -> bool {
+        if self.tabs.is_draft(&target) {
+            self.error(format!(
+                "Not saved: {} is where the Drafts are kept. Choose another folder.",
+                target.display()
+            ));
+            return false;
+        }
+        let Some(s) = self.tabs.by_id_mut(id).and_then(|tab| tab.session.as_mut()) else {
+            self.error("The tab was closed: nothing saved.");
+            return false;
+        };
+        let from = s.folder().to_path_buf();
+        let outcome = s.save_draft_as(&target, name, overwrite);
+        let left = match &outcome {
+            Ok(done) => match &done.moved {
+                digiplot_core::Moved::Copied {
+                    left_behind: Some(e),
+                } => format!(
+                    " The Draft folder {} could not be deleted completely: {e}.",
+                    from.display()
+                ),
+                _ => String::new(),
+            },
+            Err(_) => String::new(),
+        };
+        match outcome {
+            Err(e) => {
+                self.error(format!(
+                    "Not saved: the Draft could not be moved to {}: {e}. It stays a Draft.",
+                    target.display()
+                ));
+                false
+            }
+            Ok(done) => {
+                self.settings.remove_recent(&from);
+                self.remember_folder(&target);
+                let saved = done.saved.is_ok();
+                match done.saved {
+                    Ok(()) => self.info(format!("Saved as {}.{left}", target.display())),
+                    // Moved, but not written there: the Project is at its new place, unsaved.
+                    Err(IoError::ChangedOnDisk(_)) => self.error(format!(
+                        "Moved to {}, not saved: the Project files changed on disk just now. Save again to choose whether to overwrite them.{left}",
+                        target.display()
+                    )),
+                    Err(e) => self.error(format!(
+                        "Moved to {}, but could not save it: {e}{left}",
+                        target.display()
+                    )),
+                }
+                saved
+            }
+        }
+    }
+
+    /// Delete the Draft of tab `id` and close the tab; true if it is gone.
+    fn discard_draft(&mut self, ui: &AppWindow, id: u64) -> bool {
+        let Some(folder) = self.remove_draft(id) else {
+            return false;
+        };
+        self.close_tab(ui, id);
+        self.info(format!("Discarded the Draft {}.", folder.display()));
+        true
+    }
+
+    /// Delete the folder of the Draft in tab `id`, and drop it from the Recent Projects: the
+    /// folder, once it is gone. Only a real folder (not a link) that, once every `..` and link is
+    /// resolved, is inside the drafts directory is ever deleted.
+    fn remove_draft(&mut self, id: u64) -> Option<PathBuf> {
+        let folder = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.folder().map(Path::to_path_buf))?;
+        let drafts = self.drafts_dir().filter(|_| self.tabs.is_draft(&folder));
+        let Some(drafts) = drafts else {
+            self.error(format!("{} is not a Draft: not deleted.", folder.display()));
+            return None;
+        };
+        // A folder that is not there is as good as deleted.
+        let there = std::fs::symlink_metadata(&folder).is_ok();
+        if there && !is_real_draft_folder(&folder, &drafts) {
+            self.error(format!(
+                "{} is not a folder in the drafts directory ({}): not deleted.",
+                folder.display(),
+                drafts.display()
+            ));
+            return None;
+        }
+        if there && let Err(e) = std::fs::remove_dir_all(&folder) {
+            self.error(format!(
+                "Could not delete the Draft {}: {e}",
+                folder.display()
+            ));
+            return None;
+        }
+        self.settings.remove_recent(&folder);
+        self.save_settings();
+        Some(folder)
+    }
+
+    /// Write the changes of the Draft in tab `id` that are not on disk yet (an autosave that was
+    /// refused leaves some): what must hold before its tab is closed or left behind. `Err`: why
+    /// they could not be written, for the user.
+    fn write_draft(&mut self, id: u64) -> Result<(), String> {
+        let Some(s) = self.tabs.by_id_mut(id).and_then(|t| t.session.as_mut()) else {
+            return Ok(());
+        };
+        if !s.is_dirty() {
+            return Ok(());
+        }
+        s.autosave().map_err(|e| {
+            format!(
+                "The latest changes of {} are not written: {e}",
+                s.folder().display()
+            )
+        })
     }
 
     /// The active tab changed (a Project opened into it, another tab shown, a tab closed or
@@ -1371,7 +1938,7 @@ impl App {
         if let Some(s) = tab.session.as_mut() {
             let crop = match mode {
                 state::Mode::Crop => None,
-                _ => s.project().crop.map(Rect::from),
+                _ => s.figure().crop.map(Rect::from),
             };
             s.view.set_crop(crop);
             s.view.set_viewport(
@@ -1463,7 +2030,7 @@ impl App {
         self.focus_canvas = true;
         let name = self.tab().title();
         self.info(format!(
-            "{name} reloaded: project.json had changed on disk (the undo history of this tab is dropped)."
+            "{name} reloaded: its files had changed on disk (the undo history of this tab is dropped)."
         ));
         self.remember_folder(&folder);
     }
@@ -1494,9 +2061,23 @@ impl App {
     fn after_agent(&mut self, ui: &AppWindow, change: control::Change, status: Option<String>) {
         match change {
             control::Change::None => {}
+            // A Figure the tab does not show was changed (or added): `refresh` shows the new
+            // counts and the unsaved mark; the view, selection and Calibration run of the Figure
+            // shown are as the user left them.
+            control::Change::OtherFigure { .. } => {}
             control::Change::Switched => {
                 self.show_active(ui);
                 self.focus_canvas = true;
+            }
+            control::Change::FigureSwitched { tab: id } => {
+                if let Some(tab) = self.tabs.by_id_mut(id) {
+                    tab.figure_switched();
+                }
+                if self.tabs.is_active_id(id) {
+                    self.force_cal_values = true;
+                    self.show_active(ui);
+                    self.focus_canvas = true;
+                }
             }
             control::Change::Loaded => {
                 self.show_active(ui);
@@ -1521,9 +2102,9 @@ impl App {
                     // Indexes may now name other Points: drop the selected one.
                     tab.selection.point = None;
                     if let Some(s) = &tab.session {
-                        tab.selection.normalise(s.project());
+                        tab.selection.normalise(s.figure());
                         if calibration {
-                            let cal = &s.project().calibration;
+                            let cal = &s.figure().calibration;
                             tab.calibrate.typed = None;
                             if tab.mode == state::Mode::Calibrate {
                                 tab.calibrate.after_history(cal);
@@ -1574,7 +2155,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => {
-            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
+            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (with Shared origin: X1/Y1, X2 and Y2; Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
         }
         state::Mode::Pick => {
             "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
@@ -1638,13 +2219,13 @@ fn rgb_color([r, g, b]: [u8; 3]) -> Color {
     Color::from_rgb_u8(r, g, b)
 }
 
-fn colour(p: &Project, index: usize) -> Color {
+fn colour(p: &Figure, index: usize) -> Color {
     rgb_color(p.colour_of(index))
 }
 
 /// The Points to draw: every Dataset in its colour, the active one last (on top), the Point
 /// being dragged where it is dragged.
-fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
+fn markers(p: &Figure, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
     let moving = drag.moving_point();
     let n = p.datasets.len();
     let order = (0..n)
@@ -1673,31 +2254,44 @@ fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
 /// The Calibration crosses to draw: each set point tagged with its value (the old ones stay
 /// during a run, until Apply), the one being dragged where it is dragged, and the run's pending
 /// crosses, still waiting for their values.
-fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -> Vec<CalCross> {
+fn crosses(p: &Figure, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -> Vec<CalCross> {
     let cal = &p.calibration;
     let moving = drag.moving_cross();
     let mut out = Vec::new();
     for slot in SLOTS {
+        // With Shared origin on and X1 set, X1 and Y1 are drawn as one cross, tagged X1/Y1.
+        if state::shared_cross(cal) && slot == CalibrationSlot::Y1 {
+            continue;
+        }
         if let Some(pt) = cal.point(slot) {
             let (x, y) = match moving {
                 Some((s, at)) if s == slot => at,
                 _ => (pt.px, pt.py),
             };
+            let tag = match (state::shared_cross(cal), slot, cal.y1) {
+                (true, CalibrationSlot::X1, Some(y1)) => format!(
+                    "X1/Y1 = {} / {}",
+                    format_value(pt.value),
+                    format_value(y1.value)
+                ),
+                _ => format!("{} = {}", slot_name(slot), format_value(pt.value)),
+            };
             out.push(CalCross {
                 x: x as f32,
                 y: y as f32,
-                tag: format!("{} = {}", slot_name(slot), format_value(pt.value)).into(),
+                tag: tag.into(),
                 pending: false,
                 x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
             });
         }
     }
     if mode == state::Mode::Calibrate && calibrate.run {
-        for (slot, (x, y)) in SLOTS.into_iter().zip(calibrate.pending.iter().copied()) {
+        let slots = state::run_slots(calibrate.shared);
+        for (slot, (x, y)) in slots.iter().copied().zip(calibrate.pending.iter().copied()) {
             out.push(CalCross {
                 x: x as f32,
                 y: y as f32,
-                tag: format!("{} ?", slot_name(slot)).into(),
+                tag: format!("{} ?", run_slot_name(slot, calibrate.shared)).into(),
                 pending: true,
                 x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
             });
@@ -1706,23 +2300,27 @@ fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -
     out
 }
 
-fn calibration_prompt(app: &App, p: &Project) -> String {
+fn calibration_prompt(app: &App, p: &Figure) -> String {
     let cal = &app.tab().calibrate;
     if app.tab().mode == state::Mode::Calibrate && cal.run {
         return match cal.next_slot() {
             Some(slot) => format!(
-                "Click the image to place {} ({} of 4 placed). Esc takes the last one back.",
-                slot_name(slot),
-                cal.pending.len()
+                "Click the image to place {} ({} of {} placed). Esc takes the last one back.",
+                run_slot_name(slot, cal.shared),
+                cal.pending.len(),
+                state::run_slots(cal.shared).len()
             ),
-            None => "All four placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
+            None => "All placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
                 .into(),
         };
     }
     match state::point_count(&p.calibration) {
+        0 if p.calibration.shared_origin => {
+            "Choose Calibrate, then click X1/Y1, X2 and Y2 on the image.".into()
+        }
         0 => "Choose Calibrate, then click X1, X2, Y1 and Y2 on the image.".into(),
         4 => {
-            "Drag a cross to move it, or edit a value and Apply. Recalibrate places all four again."
+            "Drag a cross to move it, or edit a value and Apply. Recalibrate places the points again."
                 .into()
         }
         _ => "Calibration incomplete: click Recalibrate to place all four points.".into(),
@@ -1744,7 +2342,7 @@ fn set_meta_text(ui: &AppWindow, field: MetaField, text: SharedString) {
 
 /// Set the metadata fields from the Project: text fields only where their text changed (or the
 /// user just edited them), combo boxes always.
-fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Project>) {
+fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Figure>) {
     app.fields_owner.set(app.tab().id);
     let meta = p.map(|p| p.metadata.clone()).unwrap_or_default();
     let texts: Vec<String> = MetaField::TEXT
@@ -1762,6 +2360,40 @@ fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Project>) {
     ui.set_meta_source(state::choice_index(&meta, MetaField::Source));
     ui.set_meta_type(state::choice_index(&meta, MetaField::RecordType));
     ui.set_meta_x(state::choice_index(&meta, MetaField::XCondition));
+}
+
+/// The Shared metadata fields of the Project panel that are text fields (the others are combo
+/// boxes).
+const SHARED_TEXT: [MetaField; 3] = [MetaField::Paper, MetaField::XUnit, MetaField::YUnit];
+
+fn set_shared_text(ui: &AppWindow, field: MetaField, text: SharedString) {
+    match field {
+        MetaField::Paper => ui.set_shared_paper(text),
+        MetaField::XUnit => ui.set_shared_x_unit(text),
+        MetaField::YUnit => ui.set_shared_y_unit(text),
+        _ => {}
+    }
+}
+
+/// Set the Shared metadata fields of the Project panel from the Project, as [`push_metadata`]
+/// does for a Figure's own: text fields only where their text changed (or the user just edited
+/// them), combo boxes always.
+fn push_shared(ui: &AppWindow, app: &mut App, meta: &Metadata) {
+    let texts: Vec<String> = SHARED_TEXT
+        .iter()
+        .map(|f| state::field_text(meta, *f))
+        .collect();
+    for (i, f) in SHARED_TEXT.iter().enumerate() {
+        let shown = app.shown_shared.as_ref().map(|s| &s[i]);
+        if shown != Some(&texts[i]) || app.refresh_shared == Some(*f) {
+            set_shared_text(ui, *f, texts[i].as_str().into());
+        }
+    }
+    app.shown_shared = Some(texts);
+    app.refresh_shared = None;
+    ui.set_shared_source(state::choice_index(meta, MetaField::Source));
+    ui.set_shared_type(state::choice_index(meta, MetaField::RecordType));
+    ui.set_shared_x(state::choice_index(meta, MetaField::XCondition));
 }
 
 /// The window title's note that an agent can drive the window.
@@ -1789,7 +2421,7 @@ fn push_zones(
     shown_zones: &mut Option<ZoneView>,
     shown_radius: &mut Option<f64>,
 ) {
-    let p = s.project();
+    let p = s.figure();
     let active = app.selection.active.filter(|d| *d < p.datasets.len());
     ui.set_has_zones(active.is_some_and(|d| !p.datasets[d].zones.is_empty()));
     ui.set_zone_info(
@@ -1855,8 +2487,10 @@ fn push_zones(
     }
 }
 
-/// After every change: keep the Settings' tabs in step with the window, then show the App.
+/// After every change: write the Drafts that changed, keep the Settings' tabs in step with the
+/// window, then show the App.
 fn refresh(ui: &AppWindow, app: &mut App) {
+    app.autosave_drafts();
     app.persist_tabs();
     push(ui, app);
     // The keyboard focus that what just changed asked for (a tab shown, a Project opened, Apply).
@@ -1915,16 +2549,18 @@ fn push(ui: &AppWindow, app: &mut App) {
             .unwrap_or_default()
             .into(),
     );
-    ui.set_show_metadata(app.settings.show_metadata);
+    ui.set_side_panel(state::side_panel_index(app.side_panel));
+    ui.set_csv_layout(app.settings.csv_layout.index());
     ui.set_marker_size(app.settings.marker_size.index());
     ui.set_marker_scale(app.settings.marker_size.scale() as f32);
     ui.set_panning(app.tab().drag.is_panning());
     if app.shown_recent.as_ref() != Some(&app.settings.recent) {
+        let drafts = app.drafts_dir();
         let titles: Vec<SharedString> = app
             .settings
             .recent
             .iter()
-            .map(|p| recent_title(p))
+            .map(|p| tabs::recent_title(p, drafts.as_deref()).into())
             .collect();
         ui.set_recent_titles(ModelRc::new(VecModel::from(titles)));
         app.shown_recent = Some(app.settings.recent.clone());
@@ -1988,6 +2624,8 @@ fn push(ui: &AppWindow, app: &mut App) {
         sync(&app.models.crosses, Vec::new());
         sync(&app.models.slots, Vec::new());
         sync(&app.models.datasets, Vec::new());
+        sync(&app.models.tree, Vec::new());
+        ui.set_figure_status("".into());
         sync(&app.models.points, Vec::new());
         sync(&app.models.image_colours, Vec::new());
         ui.set_dataset_colour(Color::from_rgb_u8(0, 0, 0));
@@ -1995,13 +2633,28 @@ fn push(ui: &AppWindow, app: &mut App) {
         app.shown_hex = None;
         app.shown_trace = None;
         push_metadata(ui, app, None);
+        push_shared(ui, app, &Metadata::default());
+        ui.set_figure_count(0);
+        ui.set_can_remove_figure(false);
+        ui.set_figure_name("".into());
         return;
     };
     let tab = app.tabs.active();
-    let p = s.project();
+    let project = s.project();
+    let p = s.figure();
     let dirty = if s.is_dirty() { "*" } else { "" };
+    let draft = if app.tabs.is_draft(s.folder()) {
+        " (Draft)"
+    } else {
+        ""
+    };
     ui.set_window_title(
-        format!("{}{dirty} - digiplot{}", p.name, port_tag(app.control_port)).into(),
+        format!(
+            "{}{dirty}{draft} - digiplot{}",
+            project.name,
+            port_tag(app.control_port)
+        )
+        .into(),
     );
     ui.set_has_project(true);
     ui.set_can_undo(s.history.can_undo());
@@ -2010,18 +2663,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_image_info(format!("{} × {} px", p.image_width, p.image_height).into());
     ui.set_crop_info(crop_text(p.crop).into());
     ui.set_has_crop(p.crop.is_some());
-    ui.set_cursor_info(match app.cursor {
-        Some((x, y)) => match p.calibration.to_value(x, y) {
-            Ok((vx, vy)) => format!(
-                "px {x:.1}, py {y:.1} → x {}, y {}",
-                format_value(vx),
-                format_value(vy)
-            )
-            .into(),
-            Err(_) => format!("px {x:.1}, py {y:.1}").into(),
-        },
-        None => "".into(),
-    });
+    ui.set_cursor_info(state::readout_text(app.cursor, &p.calibration).into());
 
     // Canvas.
     let v = &s.view;
@@ -2082,19 +2724,30 @@ fn push(ui: &AppWindow, app: &mut App) {
     // Calibration panel: during a run the pending positions, else the Calibration's.
     let calibrating = tab.mode == state::Mode::Calibrate;
     let run = calibrating && tab.calibrate.run;
+    let shared_run = run && tab.calibrate.shared;
     let slots = SLOTS
         .iter()
         .enumerate()
         .map(|(i, slot)| SlotItem {
             name: slot_name(*slot).into(),
-            text: match (run, tab.calibrate.pending.get(i)) {
+            text: match (
+                run,
+                // With Shared origin the run has no Y1 click: Y1 reads X1's.
+                tab.calibrate
+                    .pending
+                    .get(if shared_run { [0, 1, 0, 2][i] } else { i }),
+            ) {
                 (true, Some((x, y))) => format!("px {x:.1}, py {y:.1} (pending)"),
                 (true, None) => "click to place".into(),
                 (false, _) => state::slot_text(&p.calibration, *slot),
             }
             .into(),
             current: if run {
-                tab.calibrate.next_slot() == Some(*slot)
+                let next = tab.calibrate.next_slot();
+                next == Some(*slot)
+                    || (shared_run
+                        && next == Some(CalibrationSlot::X1)
+                        && *slot == CalibrationSlot::Y1)
             } else {
                 (calibrating || tab.mode == state::Mode::Navigate)
                     && tab.calibrate.slot == Some(*slot)
@@ -2117,6 +2770,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_x_log(p.calibration.x_scale == AxisScale::Log10);
     ui.set_y_log(p.calibration.y_scale == AxisScale::Log10);
     ui.set_rotation_correction(p.calibration.rotation_correction);
+    ui.set_shared_origin(p.calibration.shared_origin);
     ui.set_cal_status(state::calibration_status(&p.calibration).into());
 
     // Datasets and point list.
@@ -2132,6 +2786,25 @@ fn push(ui: &AppWindow, app: &mut App) {
         })
         .collect();
     sync(&app.models.datasets, datasets);
+    let tree = state::tree_rows(project, s.active_figure, tab.selection.active)
+        .into_iter()
+        .map(|r| TreeItem {
+            kind: match r.kind {
+                state::TreeKind::Project => 0,
+                state::TreeKind::Figure => 1,
+                state::TreeKind::Dataset => 2,
+            },
+            depth: r.depth as i32,
+            label: r.label.into(),
+            count: r.count.map_or(-1, |n| n as i32),
+            active: r.active,
+        })
+        .collect();
+    sync(&app.models.tree, tree);
+    ui.set_figure_status(state::status_figure(project, s.active_figure).into());
+    ui.set_figure_count(project.figures.len() as i32);
+    ui.set_can_remove_figure(state::can_remove_figure(project));
+    ui.set_figure_name(state::figure_label(p).into());
     sync(
         &app.models.image_colours,
         s.image_colours.iter().copied().map(rgb_color).collect(),
@@ -2182,19 +2855,29 @@ fn push(ui: &AppWindow, app: &mut App) {
     sync(&app.models.points, rows);
 
     // Export.
-    let export_path = s.folder().join(export_file_name(p));
+    let figure_folder = s.figure_folder();
+    let export_path = figure_folder.join(export_file_name(p));
     ui.set_digitise_command(digitise_command(p, &export_path).into());
+    let place = match figure_folder.strip_prefix(s.folder()) {
+        Ok(inside) if !inside.as_os_str().is_empty() => {
+            format!("{} in the Project folder", inside.display())
+        }
+        _ => "the Project folder".to_string(),
+    };
     ui.set_export_names(
         format!(
-            "Writes {} and {} into the Project folder.",
+            "Writes {}, {}.csv and {} into {place}.",
             export_file_name(p),
+            export_name(p),
             overlay_file_name(p)
         )
         .into(),
     );
 
     let p = p.clone();
+    let shared = state::shared_metadata(project);
     push_metadata(ui, app, Some(&p));
+    push_shared(ui, app, &shared);
 
     if std::mem::take(&mut app.focus_cal_value) {
         ui.invoke_focus_cal_value();
@@ -2255,10 +2938,143 @@ impl Ctx {
 
     /// Before the window closes: ask about each Project with unsaved changes (the first
     /// refusal keeps the window); true if there is none or the user agreed to discard them all.
+    /// The Drafts are asked about afterwards, one at a time, in the window itself (Save, Keep
+    /// draft or Discard): the window stays until the last answer, which then ends the event loop,
+    /// so this is false while there is a Draft.
     fn confirm_quit(&self) -> bool {
         self.commit_fields();
-        let unsaved = self.app.borrow().tabs.unsaved();
-        tabs::confirm_all(&unsaved, |u| self.ask_discard(u))
+        let (unsaved, drafts) = {
+            let app = self.app.borrow();
+            (app.tabs.unsaved(), app.tabs.drafts())
+        };
+        if !tabs::confirm_all(&unsaved, |u| self.ask_discard(u)) {
+            return false;
+        }
+        if drafts.is_empty() {
+            return true;
+        }
+        self.ask_drafts(drafts.iter().map(|u| u.id).collect(), true);
+        false
+    }
+
+    /// Ask what to do with each Draft of tabs `ids`, in order: the window's dialog shows the
+    /// first, and each answer (see [`Ctx::draft_answer`]) goes on to the next. `quit`: the
+    /// window is closing (see [`Closing`]).
+    fn ask_drafts(&self, ids: Vec<u64>, quit: bool) {
+        self.app.borrow_mut().closing = Some(Closing {
+            queue: ids.into(),
+            quit,
+        });
+        self.next_draft();
+    }
+
+    /// Show the question about the next Draft still open, or end the asking (and the window, if
+    /// it was closing).
+    fn next_draft(&self) {
+        enum Step {
+            Ask(Unsaved, bool, Option<String>),
+            Quit,
+            Done,
+        }
+        let step = {
+            let mut app = self.app.borrow_mut();
+            loop {
+                let Some(closing) = app.closing.as_mut() else {
+                    break Step::Done;
+                };
+                let quit = closing.quit;
+                let Some(&id) = closing.queue.front() else {
+                    app.closing = None;
+                    break if quit { Step::Quit } else { Step::Done };
+                };
+                // A tab closed or saved since is not asked about.
+                match app.tabs.drafts().into_iter().find(|u| u.id == id) {
+                    Some(draft) => {
+                        // Its latest changes must be on disk for Keep draft to lose nothing.
+                        let unwritten = app.write_draft(id).err();
+                        break Step::Ask(draft, quit, unwritten);
+                    }
+                    None => {
+                        if let Some(closing) = app.closing.as_mut() {
+                            closing.queue.pop_front();
+                        }
+                    }
+                }
+            }
+        };
+        match step {
+            Step::Ask(draft, quit, unwritten) => {
+                let Some(ui) = self.ui.upgrade() else {
+                    return;
+                };
+                ui.set_draft_question(draft_question(&draft, quit, unwritten.as_deref()).into());
+                ui.set_draft_unwritten(unwritten.is_some());
+                ui.invoke_show_draft_dialog();
+            }
+            Step::Quit => {
+                let _ = slint::quit_event_loop();
+            }
+            Step::Done => {}
+        }
+    }
+
+    /// The answer to the question about the first Draft of the queue. Save asks for the name and
+    /// place (see [`Ctx::save_tab`]) and, once saved, closes the tab; Keep draft closes the tab
+    /// and leaves the Draft in the Recent Projects (while the window closes, the tab stays, so
+    /// the next start reopens it); Discard deletes the Draft and closes the tab; Cancel (and a
+    /// Save that did not happen) ends the asking and keeps everything open.
+    fn draft_answer(&self, answer: DraftAnswer) {
+        let (id, quit) = {
+            let app = self.app.borrow();
+            match app
+                .closing
+                .as_ref()
+                .and_then(|c| Some((*c.queue.front()?, c.quit)))
+            {
+                Some(front) => front,
+                None => return,
+            }
+        };
+        let go_on = match answer {
+            DraftAnswer::Cancel => false,
+            DraftAnswer::Keep => {
+                // Never leave or close a Draft whose latest changes are not on disk.
+                let kept = Rc::new(Cell::new(false));
+                let seen = kept.clone();
+                self.update(move |ui, app| match app.write_draft(id) {
+                    Ok(()) => {
+                        if !quit {
+                            app.close_tab(ui, id);
+                        }
+                        seen.set(true);
+                    }
+                    Err(message) => app.error(message),
+                });
+                kept.get()
+            }
+            DraftAnswer::Discard => {
+                let gone = Rc::new(Cell::new(false));
+                let seen = gone.clone();
+                self.update(move |ui, app| seen.set(app.discard_draft(ui, id)));
+                gone.get()
+            }
+            DraftAnswer::Save => {
+                if self.save_tab(id) {
+                    self.update(move |ui, app| app.close_tab(ui, id));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if go_on {
+            if let Some(closing) = self.app.borrow_mut().closing.as_mut() {
+                closing.queue.pop_front();
+            }
+            self.next_draft();
+        } else {
+            self.app.borrow_mut().closing = None;
+        }
     }
 
     fn file_dialog(&self, title: &str) -> FileDialog {
@@ -2269,9 +3085,10 @@ impl Ctx {
         }
     }
 
-    /// The folder to create a new Project in: the default Project folder, else (unset, or gone)
-    /// one the user is asked for, starting near `near`. `None` if they cancel. The answer is not
-    /// kept: only Settings sets the default.
+    /// The folder to create a new Project in when the drafts directory cannot be resolved (see
+    /// [`Ctx::new_project_parent`]): the default Project folder, else (unset, or gone) one the
+    /// user is asked for, starting near `near`. `None` if they cancel. The answer is not kept:
+    /// only Settings sets the default.
     fn project_parent(&self, near: Option<&Path>) -> Option<PathBuf> {
         let default_folder = self.app.borrow().settings.default_folder.clone();
         match default_folder {
@@ -2294,7 +3111,19 @@ impl Ctx {
         }
     }
 
-    /// Open image…: pick a PNG/JPEG, then the folder to create `<stem>.digiplot/` in.
+    /// Where a new Project (opened image, paste, drop) is created, and how its message begins: the
+    /// drafts directory (ADR 0009: no question), or, when the config directory cannot be
+    /// resolved, the folder [`Ctx::project_parent`] finds. `None` if the user cancels.
+    fn new_project_parent(&self, near: Option<&Path>) -> Option<(PathBuf, &'static str)> {
+        let drafts = self.app.borrow().drafts_dir();
+        match drafts {
+            Some(dir) => Some((dir, "Created Draft")),
+            None => self.project_parent(near).map(|dir| (dir, "Created")),
+        }
+    }
+
+    /// Open image…: pick a PNG/JPEG; the Project is created as a Draft (a taken name gets a
+    /// `-2`, `-3`... suffix).
     fn open_image(&self) {
         self.commit_fields();
         let Some(image) = self
@@ -2304,11 +3133,11 @@ impl Ctx {
         else {
             return;
         };
-        let Some(parent) = self.project_parent(image.parent()) else {
+        let Some((parent, verb)) = self.new_project_parent(image.parent()) else {
             return;
         };
-        match ProjectFile::create(&image, &parent) {
-            Ok((file, project)) => self.load(file, project, "Created"),
+        match ProjectFile::create_available(&image, &parent) {
+            Ok((file, project)) => self.load(file, project, verb),
             Err(e) => self.update(move |_, app| {
                 app.error(format!(
                     "Could not create a Project from {} in {}: {e}",
@@ -2319,8 +3148,8 @@ impl Ctx {
         }
     }
 
-    /// Paste (Ctrl+V): create `pasted-<timestamp>.digiplot/` from the image on the clipboard, in
-    /// the default Project folder (asked for if unset), and open it in a tab (see [`Tabs::open`]).
+    /// Paste (Ctrl+V): create the Draft `pasted-<timestamp>.digiplot/` from the image on the
+    /// clipboard, and open it in a tab (see [`Tabs::open`]).
     /// Files copied in the file manager are handled as if they were dropped (see [`Ctx::import`]).
     fn paste_image(&self) {
         self.commit_fields();
@@ -2335,11 +3164,11 @@ impl Ctx {
                 return;
             }
         };
-        let Some(parent) = self.project_parent(None) else {
+        let Some((parent, verb)) = self.new_project_parent(None) else {
             return;
         };
         match ProjectFile::create_pasted(&image, &parent, unix_now()) {
-            Ok((file, project)) => self.load(file, project, "Created"),
+            Ok((file, project)) => self.load(file, project, verb),
             Err(e) => self.update(move |_, app| {
                 app.error(format!(
                     "Could not create a Project from the pasted image in {}: {e}",
@@ -2350,29 +3179,29 @@ impl Ctx {
     }
 
     /// Files and folders dropped on the window (or copied, then pasted), in order (see
-    /// [`Dropped`]): each PNG or JPEG becomes a Project in the default Project folder (asked for
-    /// once, if unset; a name already taken gets a `-2`, `-3`... suffix), a Project folder, or the
+    /// [`Dropped`]): each PNG or JPEG becomes a Draft (a name already taken gets a `-2`, `-3`...
+    /// suffix), a Project folder, or the
     /// `project.json` of one, is opened as by Open Project (see [`Ctx::open_folder`]). Each lands
     /// as [`Tabs::open`] decides: the first fills an empty Start page, the others get new tabs.
     /// What could not be opened is reported once, after all were tried (see [`import_summary`]).
     fn import(&self, paths: Vec<PathBuf>) {
         self.commit_fields();
         // `None` until asked; `Some(None)`: the user cancelled, so no image of this drop is made.
-        let mut parent: Option<Option<PathBuf>> = None;
+        let mut parent: Option<Option<(PathBuf, &'static str)>> = None;
         let mut opened = 0;
         let mut problems: Vec<String> = Vec::new();
         for dropped in paths.iter().map(|p| classify_dropped(p)) {
             let (name, outcome) = match dropped {
                 Dropped::Project(folder) => (file_name(&folder), self.try_open_folder(folder)),
                 Dropped::Image(image) => {
-                    let Some(parent) = parent
-                        .get_or_insert_with(|| self.project_parent(image.parent()))
+                    let Some((parent, verb)) = parent
+                        .get_or_insert_with(|| self.new_project_parent(image.parent()))
                         .clone()
                     else {
                         continue;
                     };
                     let outcome = match ProjectFile::create_available(&image, &parent) {
-                        Ok((file, project)) => self.try_load(file, project, "Created"),
+                        Ok((file, project)) => self.try_load(file, project, verb),
                         Err(e) => Err(Failed::new(
                             format!("Could not create a Project from {}", image.display()),
                             e,
@@ -2404,7 +3233,7 @@ impl Ctx {
         }
     }
 
-    /// Settings ▸ default Project folder ▸ Choose…
+    /// Settings ▸ default Project folder ▸ Choose… (where the Save dialog of a Draft starts)
     fn choose_default_folder(&self) {
         let current = self.app.borrow().settings.default_folder.clone();
         let mut dialog = self.file_dialog("Choose the default Project folder");
@@ -2413,6 +3242,149 @@ impl Ctx {
         }
         if let Some(folder) = dialog.pick_folder() {
             self.update(move |_, app| app.set_default_folder(Some(folder)));
+        }
+    }
+
+    /// Export panel ▸ Export all…: ask for a folder, then export every calibrated Figure with
+    /// Points into it.
+    fn export_all(&self) {
+        let Some(project) = self
+            .app
+            .borrow()
+            .session()
+            .map(|s| s.folder().to_path_buf())
+        else {
+            return;
+        };
+        let Some(out) = self
+            .file_dialog("Choose the folder to export all Figures into")
+            .set_directory(&project)
+            .pick_folder()
+        else {
+            return;
+        };
+        self.update(move |_, app| app.export_all(&out));
+    }
+
+    /// Edit ▸ Undo, Redo, Ctrl+Z and Ctrl+Y. A field typed in is committed first, to the Figure it
+    /// was typed under: the step may show another one.
+    fn history_step(&self, back: bool) {
+        self.commit_fields();
+        self.update(move |ui, app| app.history_step(ui, back));
+    }
+
+    /// Project ▸ Add Figure from image…: pick PNG or JPEG files to add as Figures.
+    fn add_figure_from_image(&self) {
+        if self.app.borrow().session().is_none() {
+            return;
+        }
+        self.commit_fields();
+        let Some(images) = self
+            .file_dialog("Add a figure image to the Project")
+            .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
+            .pick_files()
+        else {
+            return;
+        };
+        self.update(move |ui, app| app.add_figures_from_files(ui, &images));
+    }
+
+    /// Project ▸ Add Figure from clipboard: the image on the clipboard, or the image files copied
+    /// in the file manager, as Figures of the Project.
+    fn add_figure_from_clipboard(&self) {
+        if self.app.borrow().session().is_none() {
+            return;
+        }
+        self.commit_fields();
+        match clipboard_content() {
+            Ok(Pasted::Image(image)) => {
+                self.update(move |ui, app| app.add_figure_from_image(ui, &image))
+            }
+            Ok(Pasted::Files(files)) => {
+                self.update(move |ui, app| app.add_figures_from_files(ui, &files))
+            }
+            Err(message) => self.update(move |_, app| app.error(message)),
+        }
+    }
+
+    /// The Rename dialog's OK: the shown Figure gets this name.
+    fn rename_figure(&self, name: String) {
+        self.commit_fields();
+        self.update(move |_, app| app.rename_figure(&name));
+    }
+
+    /// The Remove Figure button: ask, then remove the Figure that was shown when it was pressed
+    /// (never the last one).
+    fn remove_figure(&self) {
+        self.commit_fields();
+        let target = {
+            let app = self.app.borrow();
+            let tab = app.tab();
+            tab.session.as_ref().and_then(|s| {
+                state::can_remove_figure(s.project()).then(|| {
+                    (
+                        tab.id,
+                        s.figure().slug.clone(),
+                        state::remove_figure_message(s.figure()),
+                    )
+                })
+            })
+        };
+        let Some((id, slug, question)) = target else {
+            self.update(|_, app| app.error(ProjectError::LastFigure.to_string()));
+            return;
+        };
+        let mut dialog = MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title("Remove the Figure?")
+            .set_description(question)
+            .set_buttons(MessageButtons::YesNo);
+        if let Some(ui) = self.ui.upgrade() {
+            dialog = dialog.set_parent(&ui.window().window_handle());
+        }
+        if dialog.show() != MessageDialogResult::Yes {
+            return;
+        }
+        self.update(move |ui, app| app.remove_figure(ui, id, &slug));
+    }
+
+    /// A Shared metadata field was committed in the Project panel. If it changed and Figures
+    /// still hold the old value, ask whether to apply the new one to them.
+    fn commit_shared(&self, owner: u64, key: String, text: String) {
+        let ctx = self.clone();
+        self.update(move |_, app| {
+            if let Some(offer) = app.commit_shared(owner, &key, &text) {
+                // The question is a modal dialog: ask once this update has ended.
+                slint::Timer::single_shot(Duration::ZERO, move || ctx.offer_shared(owner, offer));
+            }
+        });
+    }
+
+    /// Ask whether to apply a changed Shared value to the Figures of tab `id` that hold the old
+    /// one, and do so on Yes.
+    fn offer_shared(&self, id: u64, offer: state::SharedOffer) {
+        let question = {
+            let app = self.app.borrow();
+            let Some(s) = app
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.session.as_ref())
+            else {
+                return;
+            };
+            state::shared_offer_message(&offer, s.project())
+        };
+        let mut dialog = MessageDialog::new()
+            .set_level(MessageLevel::Info)
+            .set_title("Apply the Shared value to the Figures?")
+            .set_description(question)
+            .set_buttons(MessageButtons::YesNo);
+        if let Some(ui) = self.ui.upgrade() {
+            dialog = dialog.set_parent(&ui.window().window_handle());
+        }
+        if dialog.show() == MessageDialogResult::Yes {
+            self.update(move |_, app| app.apply_shared(id, offer.field, &offer.old));
         }
     }
 
@@ -2459,7 +3431,8 @@ impl Ctx {
                 )),
             };
         }
-        match ProjectFile::open(&folder) {
+        let drafts = self.app.borrow().drafts_dir();
+        match tabs::open_project(&folder, drafts.as_deref()) {
             Ok((file, project)) => self.try_load(file, project, "Opened"),
             Err(e) => {
                 let failed = Failed::new(format!("Could not open {}", folder.display()), e);
@@ -2472,7 +3445,8 @@ impl Ctx {
     /// Read tab `id`'s Project again from `folder` (see [`Ctx::try_open_folder`]). If that fails
     /// the tab stays as it is.
     fn try_reload_tab(&self, id: u64, folder: &Path) -> Result<(), Failed> {
-        let session = ProjectFile::open(folder)
+        let drafts = self.app.borrow().drafts_dir();
+        let session = tabs::open_project(folder, drafts.as_deref())
             .and_then(|(file, project)| Session::new(file, project))
             .map_err(|e| Failed::new(format!("Could not reload {}", folder.display()), e))?;
         self.update(move |ui, app| app.reload_tab(ui, id, session));
@@ -2526,45 +3500,103 @@ impl Ctx {
         }
     }
 
-    /// Save the active tab; when `project.json` changed on disk since it was opened or saved (an
-    /// agent working on the folder, another digiplot window), ask before overwriting it. The
-    /// tab is the one active when Save was pressed: another tab shown while the question is open
-    /// is not saved in its place.
+    /// Save the active tab (see [`Ctx::save_tab`]). The tab is the one active when Save was
+    /// pressed: another tab shown while a question is open is not saved in its place.
     fn save(&self) {
         self.commit_fields();
-        let check = {
-            // As in `update`: if the App is borrowed (a callback in progress), save right after.
-            let Ok(app) = self.app.try_borrow() else {
+        // As in `update`: if the App is borrowed (a callback in progress), save right after.
+        let id = match self.app.try_borrow() {
+            Ok(app) => app.tab().id,
+            Err(_) => {
                 let c = self.clone();
                 slint::Timer::single_shot(Duration::ZERO, move || c.save());
                 return;
-            };
-            let tab = app.tab();
-            tab.session.as_ref().map(|s| {
-                (
-                    tab.id,
-                    s.file.changed_on_disk(),
-                    s.folder().display().to_string(),
-                )
-            })
-        };
-        let Some((id, changed, folder)) = check else {
-            return;
-        };
-        match changed {
-            Ok(false) => self.update(move |_, app| app.save(id, false)),
-            Ok(true) if self.confirm_overwrite(&folder) => {
-                self.update(move |_, app| app.save(id, true))
             }
-            Ok(true) => self.update(move |_, app| {
-                app.info(format!(
-                    "Not saved: project.json in {folder} was changed by another program, and stays as it is. To see that version, close this tab (its changes would be lost) and open the Project again; or save again to overwrite it."
-                ))
-            }),
-            Err(e) => self.update(move |_, app| {
-                app.error(format!("Could not check project.json in {folder}: {e}"))
-            }),
+        };
+        self.save_tab(id);
+    }
+
+    /// Save tab `id`; when `project.json` changed on disk since it was opened or saved (an agent
+    /// working on the folder, another digiplot window), ask before overwriting it. The first Save
+    /// of a Draft asks for its name and place and moves it there (see [`Ctx::save_draft`]). True
+    /// if the Project is saved (false: the user said no, or it failed, a Draft that moved but
+    /// was not written included, and the message says why).
+    fn save_tab(&self, id: u64) -> bool {
+        let check = {
+            let app = self.app.borrow();
+            app.tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.session.as_ref())
+                .map(|s| {
+                    (
+                        s.file.changed_on_disk(),
+                        s.folder().display().to_string(),
+                        app.tabs.is_draft(s.folder()),
+                        s.project().name.clone(),
+                    )
+                })
+        };
+        let Some((changed, folder, draft, name)) = check else {
+            return false;
+        };
+        let overwrite = match changed {
+            Ok(false) => false,
+            Ok(true) if self.confirm_overwrite(&folder) => true,
+            Ok(true) => {
+                self.update(move |_, app| {
+                    app.info(format!(
+                        "Not saved: the Project files in {folder} (project.json or a figure.json) were changed by another program, and stay as they are. To see that version, close this tab (its changes would be lost) and open the Project again; or save again to overwrite it."
+                    ))
+                });
+                return false;
+            }
+            Err(e) => {
+                self.update(move |_, app| {
+                    app.error(format!(
+                        "Could not check the Project files in {folder}: {e}"
+                    ))
+                });
+                return false;
+            }
+        };
+        if draft {
+            return self.save_draft(id, &name, overwrite);
         }
+        self.update(move |_, app| app.save(id, overwrite));
+        true
+    }
+
+    /// The first Save of the Draft in tab `id` (ADR 0009): a save dialog for the name and the
+    /// place, starting in the default Project folder (Settings) when there is one, then the
+    /// folder moves there. True if it did.
+    fn save_draft(&self, id: u64, name: &str, overwrite: bool) -> bool {
+        let start = self
+            .app
+            .borrow()
+            .settings
+            .default_folder
+            .clone()
+            .filter(|dir| dir.is_dir());
+        let mut dialog = self
+            .file_dialog("Save the Draft as a Project")
+            .add_filter("digiplot Project folder", &["digiplot"])
+            .set_file_name(format!("{name}.digiplot"));
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(chosen) = dialog.save_file() else {
+            self.update(|_, app| app.info("Not saved: the Project stays a Draft."));
+            return false;
+        };
+        let Some((target, name)) = tabs::project_target(&chosen) else {
+            self.update(|_, app| app.error("Not saved: that is not a name for a Project folder."));
+            return false;
+        };
+        let saved = Rc::new(Cell::new(false));
+        let seen = saved.clone();
+        self.update(move |_, app| seen.set(app.save_draft(id, target, &name, overwrite)));
+        saved.get()
     }
 
     /// The Trace button: confirm before replacing the Points of a non-empty Dataset, then trace.
@@ -2583,7 +3615,7 @@ impl Ctx {
             let tab = app.tab();
             let dataset = tab.selection.active;
             let existing = dataset
-                .and_then(|d| app.project()?.datasets.get(d))
+                .and_then(|d| app.figure()?.datasets.get(d))
                 .map(|d| (d.name.clone(), d.points.len()));
             (tab.id, dataset, existing)
         };
@@ -2609,13 +3641,14 @@ impl Ctx {
         self.update(move |_, app| app.auto_trace(id, dataset, kind, n, sampling, replace));
     }
 
-    /// Ask whether to write over a `project.json` another program changed.
+    /// Ask whether to write over Project files (`project.json`, a `figure.json`) another program
+    /// changed.
     fn confirm_overwrite(&self, folder: &str) -> bool {
         let mut dialog = MessageDialog::new()
             .set_level(MessageLevel::Warning)
-            .set_title("project.json changed on disk")
+            .set_title("Project files changed on disk")
             .set_description(format!(
-                "project.json in {folder} was changed by another program since you opened or last saved it (an agent working on the folder, or another digiplot window).\n\nOverwrite it with what this window shows? Their changes in the file would be lost. No leaves the file as it is and keeps this window's changes unsaved."
+                "The Project files in {folder} (project.json or a figure.json) were changed by another program since you opened or last saved them (an agent working on the folder, or another digiplot window).\n\nOverwrite them with what this window shows? Their changes in the files would be lost. No leaves the files as they are and keeps this window's changes unsaved."
             ))
             .set_buttons(MessageButtons::YesNo);
         if let Some(ui) = self.ui.upgrade() {
@@ -2635,7 +3668,15 @@ impl Ctx {
         self.update(move |ui, app| app.select_tab(ui, index));
     }
 
-    /// Close tab `index`; one with unsaved changes asks first, and stays open on No.
+    /// A click on row `row` of the Project panel's tree. A field typed in is committed first, to
+    /// the Figure it was typed under, not the one the click shows.
+    fn select_tree_row(&self, row: usize) {
+        self.commit_fields();
+        self.update(move |ui, app| app.select_tree_row(ui, row));
+    }
+
+    /// Close tab `index`; one with unsaved changes asks first, and stays open on No. A Draft
+    /// asks Save, Keep draft or Discard (see [`Ctx::draft_answer`]).
     fn close_tab(&self, index: usize) {
         self.commit_fields();
         let target = {
@@ -2645,15 +3686,24 @@ impl Ctx {
                 slint::Timer::single_shot(Duration::ZERO, move || c.close_tab(index));
                 return;
             };
-            app.tabs.get(index).map(|t| (t.id, t.unsaved()))
+            app.tabs
+                .get(index)
+                .map(|t| (t.id, app.tabs.close_ask(index)))
         };
-        let Some((id, unsaved)) = target else {
+        let Some((id, ask)) = target else {
             return;
         };
-        if let Some(unsaved) = unsaved
-            && !self.ask_discard(&unsaved)
-        {
-            return;
+        match ask {
+            CloseAsk::Nothing => {}
+            CloseAsk::Discard(unsaved) => {
+                if !self.ask_discard(&unsaved) {
+                    return;
+                }
+            }
+            CloseAsk::Draft(_) => {
+                self.ask_drafts(vec![id], false);
+                return;
+            }
         }
         self.update(move |ui, app| app.close_tab(ui, id));
     }
@@ -2681,9 +3731,11 @@ impl Ctx {
                 app.settings.active_tab.clone(),
             )
         };
-        let restored = tabs::restore(&folders, active.as_deref());
+        let drafts = self.app.borrow().drafts_dir();
+        let restored = tabs::restore(&folders, active.as_deref(), drafts.as_deref());
         self.update(move |ui, app| {
             app.tabs = restored.tabs;
+            app.set_drafts_dir();
             app.tabs_restored = true;
             app.show_active(ui);
             app.focus_canvas = true;
@@ -2802,22 +3854,57 @@ fn file_name(path: &Path) -> String {
     )
 }
 
+/// True if `folder` is a real folder (not a link) strictly inside `drafts` once every `..` and
+/// link is resolved: the only kind of folder a Discard deletes.
+fn is_real_draft_folder(folder: &Path, drafts: &Path) -> bool {
+    let is_dir = std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir());
+    let (Ok(real), Ok(real_drafts)) =
+        (std::fs::canonicalize(folder), std::fs::canonicalize(drafts))
+    else {
+        return false;
+    };
+    is_dir && real != real_drafts && real.starts_with(&real_drafts)
+}
+
+/// The question the dialog asks about a Draft: what it is, and what each button does.
+fn draft_question(draft: &Unsaved, quit: bool, unwritten: Option<&str>) -> String {
+    if let Some(why) = unwritten {
+        return format!(
+            "{why}
+
+Keeping the Draft would lose them. Save… asks for a name and a place and moves it there, writing what the window shows; Cancel keeps the tab open."
+        );
+    }
+    let keep = if quit {
+        "Keep draft leaves it as it is: it opens again at the next start."
+    } else {
+        "Keep draft closes the tab and leaves it in the Recent Projects."
+    };
+    format!(
+        "{} is a Draft, written automatically in {}.\n\nSave… asks for a name and a place and moves it there. {keep} Discard deletes it.",
+        draft.name,
+        draft.folder.display()
+    )
+}
+
 /// The status line after an import: what failed, once, with how many were opened. `None` when
 /// nothing failed and at most one Project was opened (that one's own message stands). The flag is
 /// true for an error. For example "2 opened; not opened: a.png (...); notes.txt (...)."
 fn import_summary(opened: usize, problems: &[String]) -> Option<(String, bool)> {
+    count_summary(opened, "opened", problems)
+}
+
+/// [`import_summary`] for any verb: "2 added; not added: a.png (...)."
+fn count_summary(done: usize, verb: &str, problems: &[String]) -> Option<(String, bool)> {
     if problems.is_empty() {
-        return (opened > 1).then(|| (format!("{opened} opened."), false));
+        return (done > 1).then(|| (format!("{done} {verb}."), false));
     }
-    let opened = if opened > 0 {
-        format!("{opened} opened; ")
+    let done = if done > 0 {
+        format!("{done} {verb}; ")
     } else {
         String::new()
     };
-    Some((
-        format!("{opened}not opened: {}.", problems.join("; ")),
-        true,
-    ))
+    Some((format!("{done}not {verb}: {}.", problems.join("; ")), true))
 }
 
 /// What the clipboard holds that digiplot can use.
@@ -2917,15 +4004,6 @@ fn accept_drops(ui: &AppWindow, ctx: &Ctx) {
     });
 }
 
-/// Menu line of a Recent Project: its folder name, then the full path.
-fn recent_title(folder: &std::path::Path) -> SharedString {
-    let name = folder.file_name().map_or_else(
-        || folder.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    format!("{name}  ({})", folder.display()).into()
-}
-
 fn choices(field: MetaField) -> ModelRc<SharedString> {
     let items: Vec<SharedString> = field.choices().into_iter().map(Into::into).collect();
     ModelRc::new(VecModel::from(items))
@@ -2954,6 +4032,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_tab_close_active(move || c.close_active_tab());
+    let c = ctx.clone();
+    ui.on_draft_answer(move |answer| c.draft_answer(DraftAnswer::from_index(answer)));
     let c = ctx.clone();
     // The strip's width changed: `push` lays the tabs out again.
     ui.on_tab_strip_resized(move || c.update(|_, _| {}));
@@ -2989,9 +4069,9 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_save_project(move || c.save());
     let c = ctx.clone();
-    ui.on_undo(move || c.update(|ui, app| app.history_step(ui, true)));
+    ui.on_undo(move || c.history_step(true));
     let c = ctx.clone();
-    ui.on_redo(move || c.update(|ui, app| app.history_step(ui, false)));
+    ui.on_redo(move || c.history_step(false));
     let c = ctx.clone();
     ui.on_set_mode(move |mode| c.update(move |ui, app| app.set_mode(ui, state_mode(mode))));
     let c = ctx.clone();
@@ -3029,6 +4109,16 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_canvas_drag_start(move |pan, button, x, y| {
         c.update(move |ui, app| app.drag_start(ui, pan, button, (f64::from(x), f64::from(y))))
+    });
+    let c = ctx.clone();
+    ui.on_report_bug(move || {
+        c.update(|_, app| {
+            let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+            let url = state::report_url(env!("CARGO_PKG_VERSION"), &os, app.last_error.as_deref());
+            if let Err(e) = open_url(&url) {
+                app.error(format!("Could not open the browser: {e}"));
+            }
+        })
     });
     let c = ctx.clone();
     ui.on_canvas_moved(move |x, y| {
@@ -3072,8 +4162,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
             Command::NewTab => c.new_tab(),
             Command::CloseTab => c.close_active_tab(),
             Command::Paste => c.paste_image(),
-            Command::Undo => c.update(|ui, app| app.history_step(ui, true)),
-            Command::Redo => c.update(|ui, app| app.history_step(ui, false)),
+            Command::Undo => c.history_step(true),
+            Command::Redo => c.history_step(false),
             Command::Delete => c.update(|_, app| app.delete_selected()),
         }
         true
@@ -3089,7 +4179,11 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         }
     });
     let c = ctx.clone();
-    ui.on_set_show_metadata(move |on| c.update(move |_, app| app.set_show_metadata(on)));
+    ui.on_side_panel_click(move |index| {
+        if let Some(panel) = SidePanel::from_index(index) {
+            c.update(move |_, app| app.side_panel_click(panel));
+        }
+    });
     let c = ctx.clone();
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
 
@@ -3105,9 +4199,17 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_cal_rotation(move |on| c.update(move |_, app| app.set_rotation_correction(on)));
     let c = ctx.clone();
+    ui.on_cal_shared_origin(move |on| c.update(move |_, app| app.set_shared_origin(on)));
+    let c = ctx.clone();
     ui.on_dataset_select(move |i| {
         if let Ok(i) = usize::try_from(i) {
             c.update(move |_, app| app.select_dataset(i));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_tree_select(move |row| {
+        if let Ok(row) = usize::try_from(row) {
+            c.select_tree_row(row);
         }
     });
     let c = ctx.clone();
@@ -3187,6 +4289,30 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_export_overlay(move || c.update(|_, app| app.export_overlay()));
     let c = ctx.clone();
+    ui.on_export_csv(move || c.update(|_, app| app.export_csv()));
+    let c = ctx.clone();
+    ui.on_csv_layout_set(move |index| {
+        if let Some(layout) = CsvLayoutSetting::from_index(index) {
+            c.update(move |_, app| app.set_csv_layout(layout));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_export_all(move || c.export_all());
+    let c = ctx.clone();
+    ui.on_add_figure_image(move || c.add_figure_from_image());
+    let c = ctx.clone();
+    ui.on_add_figure_clipboard(move || c.add_figure_from_clipboard());
+    let c = ctx.clone();
+    ui.on_figure_rename(move |name| c.rename_figure(name.to_string()));
+    let c = ctx.clone();
+    ui.on_figure_remove(move || c.remove_figure());
+    let c = ctx.clone();
+    let owner = ctx.app.borrow().fields_owner.clone();
+    ui.on_shared_commit(move |field, text| {
+        // The tab the fields showed when this was typed: read now, not when the update runs.
+        c.commit_shared(owner.get(), field.to_string(), text.to_string())
+    });
+    let c = ctx.clone();
     ui.on_command_copied(move || {
         c.update(|_, app| app.info("The literarthur digitise command is in the clipboard."))
     });
@@ -3250,9 +4376,34 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.run()
 }
 
+/// Open `url` in the default browser. No shell parses it (a `&` in the URL is safe).
+fn open_url(url: &str) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.spawn().map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use digiplot_core::ProjectError;
 
     #[test]
     fn an_import_reports_its_failures_once() {
@@ -3334,6 +4485,12 @@ mod tests {
             let call = format!("root.meta-commit(\"{key}\", root.meta-{key});");
             assert!(body.contains(&call), "commit-fields lacks {call}");
         }
+        // The Shared metadata text fields of the Project panel, too.
+        for field in SHARED_TEXT {
+            let key = field.key();
+            let call = format!("root.shared-commit(\"{key}\", root.shared-{key});");
+            assert!(body.contains(&call), "commit-fields lacks {call}");
+        }
         // The Dataset colour field commits on focus loss too.
         assert!(body.contains("root.colour-hex-commit(root.colour-hex);"));
         // And no Metadata row that commits text on focus loss is missing from the list: each
@@ -3346,5 +4503,428 @@ mod tests {
             .collect();
         let text_keys: Vec<&str> = MetaField::TEXT.iter().map(|f| f.key()).collect();
         assert_eq!(rows, text_keys, "FieldRows and MetaField::TEXT differ");
+        let shared_rows: Vec<&str> = slint
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("commit(t) => { root.shared-commit(\"")
+            })
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        let shared_keys: Vec<&str> = SHARED_TEXT.iter().map(|f| f.key()).collect();
+        assert_eq!(shared_rows, shared_keys, "FieldRows and SHARED_TEXT differ");
+    }
+
+    /// An App with one tab on a Project of one Figure, `a` (an 8 x 6 image).
+    fn app_with_project(dir: &Path) -> App {
+        let image = dir.join("a.png");
+        image_file(&image, 8, 6);
+        let (file, project) = ProjectFile::create(&image, dir).unwrap();
+        let mut app = App::new(Settings::default(), None);
+        app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
+        app
+    }
+
+    fn image_file(path: &Path, width: u32, height: u32) {
+        RgbaImage::from_raw(width, height, vec![255u8; (width * height * 4) as usize])
+            .unwrap()
+            .save(path)
+            .unwrap();
+    }
+
+    /// Add the image `name` (a `width` x `height` PNG in `dir`) as a Figure, as the menu does.
+    fn add_image(app: &mut App, dir: &Path, name: &str, width: u32, height: u32) -> Added {
+        let path = dir.join(name);
+        image_file(&path, width, height);
+        app.try_add_figure(|file, project| file.new_figure_from_file(project, &path))
+            .unwrap()
+    }
+
+    fn paper_of(app: &App, figure: usize) -> Option<String> {
+        app.session().unwrap().project().figures[figure]
+            .metadata
+            .paper
+            .clone()
+    }
+
+    #[test]
+    fn a_new_figure_is_selected_and_starts_with_the_shared_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let owner = app.tab().id;
+        // Nothing holds a value yet but the first Figure, with no paper: it is offered the value.
+        assert!(app.commit_shared(owner, "paper", "Doe2020").is_some());
+
+        let added = add_image(&mut app, dir.path(), "second.png", 20, 10);
+        assert_eq!(added.name, "second");
+        assert!(added.shown.is_ok());
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 2);
+        assert!(s.shows_figure(1));
+        assert_eq!(s.image.dimensions(), (20, 10));
+        assert_eq!(paper_of(&app, 1).as_deref(), Some("Doe2020"));
+        // The first Figure kept its own (empty) value.
+        assert_eq!(paper_of(&app, 0), None);
+
+        // One undo step: the Figure is gone again and the first one is shown.
+        let stepped = app.tab_mut().step_history(true);
+        assert!(stepped.done && stepped.figure_switched);
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 1);
+        assert!(s.shows_figure(0));
+    }
+
+    #[test]
+    fn a_shared_change_offers_only_the_figures_holding_the_old_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let owner = app.tab().id;
+        add_image(&mut app, dir.path(), "second.png", 20, 10);
+        add_image(&mut app, dir.path(), "third.png", 12, 12);
+        // The second Figure has its own paper; the first and the third follow the (empty) Shared.
+        app.session_mut()
+            .unwrap()
+            .history
+            .edit_figure(1, |f| {
+                f.metadata.paper = Some("Own2019".into());
+                Ok::<_, ProjectError>(())
+            })
+            .unwrap();
+
+        let offer = app.commit_shared(owner, "paper", "Doe2020").unwrap();
+        assert_eq!(offer.field, MetaField::Paper);
+        assert_eq!((offer.old.as_str(), offer.new.as_str()), ("", "Doe2020"));
+        assert_eq!(offer.figures, [0, 2]);
+        // Nothing is applied until the user agrees.
+        assert_eq!(paper_of(&app, 0), None);
+        assert_eq!(
+            app.session().unwrap().project().shared.paper.as_deref(),
+            Some("Doe2020")
+        );
+
+        app.apply_shared(owner, offer.field, &offer.old);
+        assert_eq!(paper_of(&app, 0).as_deref(), Some("Doe2020"));
+        assert_eq!(paper_of(&app, 1).as_deref(), Some("Own2019"));
+        assert_eq!(paper_of(&app, 2).as_deref(), Some("Doe2020"));
+
+        // Typing the value the field already has is no change and offers nothing; a change when
+        // every Figure follows the value already offers nothing either.
+        assert!(app.commit_shared(owner, "paper", "Doe2020").is_none());
+        // A commit for a tab that is not the active one is dropped.
+        assert!(app.commit_shared(owner + 1, "paper", "Roe2021").is_none());
+        // Only the Shared fields are Shared: the page is the Figure's own.
+        assert!(app.commit_shared(owner, "page", "3").is_none());
+        assert_eq!(
+            app.session().unwrap().project().shared.paper.as_deref(),
+            Some("Doe2020")
+        );
+    }
+
+    #[test]
+    fn the_last_figure_cannot_be_removed_and_removing_the_shown_one_shows_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let id = app.tab().id;
+        assert!(!state::can_remove_figure(app.session().unwrap().project()));
+        let err = app.try_remove_figure(id, "a").unwrap_err();
+        assert!(err.contains("at least one figure"), "{err}");
+        assert_eq!(app.session().unwrap().project().figures.len(), 1);
+        assert!(!app.session().unwrap().history.can_undo());
+
+        add_image(&mut app, dir.path(), "second.png", 20, 10);
+        assert!(state::can_remove_figure(app.session().unwrap().project()));
+        // The second Figure is shown; removing it shows the first (the index stays in range).
+        app.tab_mut().selection.active = Some(0);
+        let message = app.try_remove_figure(id, "second").unwrap();
+        assert!(message.contains("Removed Figure second"), "{message}");
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 1);
+        assert!(s.shows_figure(0));
+        assert_eq!(s.image.dimensions(), (8, 6));
+        assert_eq!(app.tab().selection.active, None);
+
+        // The folder stays until a Save: the undo brings the Figure back, shown.
+        let stepped = app.tab_mut().step_history(true);
+        assert!(stepped.done && stepped.figure_switched && stepped.error.is_none());
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 2);
+        assert!(s.shows_figure(1));
+        assert_eq!(s.image.dimensions(), (20, 10));
+
+        // A Figure that is not there (the tab changed under the question) is not removed.
+        let err = app.try_remove_figure(id, "nowhere").unwrap_err();
+        assert!(err.contains("already gone"), "{err}");
+    }
+
+    #[test]
+    fn removing_a_figure_that_is_not_shown_keeps_the_one_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        let id = app.tab().id;
+        add_image(&mut app, dir.path(), "second.png", 20, 10);
+        add_image(&mut app, dir.path(), "third.png", 12, 12);
+        // Third is shown; removing the first one moves its index, not the Figure.
+        app.try_remove_figure(id, "a").unwrap();
+        let s = app.session().unwrap();
+        assert_eq!(s.project().figures.len(), 2);
+        assert_eq!((s.active_figure, s.figure().slug.as_str()), (1, "third"));
+        assert!(s.shows_figure(1));
+    }
+
+    #[test]
+    fn a_figure_is_renamed_without_moving_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(dir.path());
+        // OK on the prefilled label (the slug) records nothing.
+        app.rename_figure("a");
+        assert!(!app.session().unwrap().history.can_undo());
+        assert_eq!(app.session().unwrap().figure().metadata.figure, None);
+        app.rename_figure("Fig. 35");
+        let s = app.session().unwrap();
+        assert_eq!(state::figure_label(s.figure()), "Fig. 35");
+        assert_eq!(s.figure().slug, "a");
+        assert!(app.tab_mut().step_history(true).done);
+        assert_eq!(state::figure_label(app.session().unwrap().figure()), "a");
+    }
+
+    /// An App whose config directory (settings, Drafts) is `config`, with a Draft open in its
+    /// only tab, made as a new Project is.
+    fn app_with_draft(dir: &Path, config: &Path) -> App {
+        let image = dir.join("pasted.png");
+        image_file(&image, 8, 6);
+        let mut app = App::new(Settings::default(), Some(config.to_path_buf()));
+        let drafts = app.drafts_dir().unwrap();
+        let (file, project) = ProjectFile::create_available(&image, &drafts).unwrap();
+        app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
+        app.set_drafts_dir();
+        app
+    }
+
+    #[test]
+    fn draft_each_step_of_the_history_writes_the_draft_and_a_saved_project_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        assert_eq!(
+            app.drafts_dir().unwrap(),
+            config.join("drafts"),
+            "the Drafts live under the config directory, never anywhere else"
+        );
+        let folder = app.session().unwrap().folder().to_path_buf();
+        assert!(folder.starts_with(config.join("drafts")));
+
+        app.autosave_drafts();
+        assert!(app.tabs.drafts_to_write().is_empty());
+        app.add_dataset("OH");
+        assert_eq!(app.tabs.drafts_to_write().len(), 1);
+        app.autosave_drafts();
+        assert_eq!(
+            &Project::open(&folder).unwrap(),
+            app.session().unwrap().project()
+        );
+        assert!(!app.session().unwrap().is_dirty());
+        // Undo is a step too.
+        assert!(app.tab_mut().step_history(true).done);
+        assert_eq!(app.tabs.drafts_to_write().len(), 1);
+        app.autosave_drafts();
+        assert!(
+            Project::open(&folder).unwrap().figures[0]
+                .datasets
+                .is_empty()
+        );
+
+        // A Project that is not in the drafts directory is not written by an edit.
+        let saved = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(saved.path());
+        app.set_drafts_dir();
+        app.add_dataset("OH");
+        assert!(app.tabs.drafts_to_write().is_empty());
+        app.autosave_drafts();
+        let folder = app.session().unwrap().folder().to_path_buf();
+        assert!(
+            Project::open(&folder).unwrap().figures[0]
+                .datasets
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn draft_the_first_save_moves_it_and_updates_the_recent_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let from = app.session().unwrap().folder().to_path_buf();
+        app.remember_folder(&from);
+        app.add_dataset("OH");
+        let target = dir.path().join("papers").join("kept.digiplot");
+
+        // Not into the drafts directory itself: it would stay a Draft.
+        app.save_draft(
+            id,
+            config.join("drafts").join("again.digiplot"),
+            "again",
+            false,
+        );
+        assert!(app.status_error && from.is_dir());
+        assert_eq!(app.session().unwrap().folder(), from);
+
+        app.save_draft(id, target.clone(), "kept", false);
+        assert!(!app.status_error, "{}", app.status);
+        assert!(!from.exists());
+        let s = app.session().unwrap();
+        assert_eq!((s.folder(), s.project().name.as_str()), (&*target, "kept"));
+        assert!(!s.is_dirty());
+        assert_eq!(&Project::open(&target).unwrap(), s.project());
+        assert!(!app.tabs.is_draft(&target));
+        assert_eq!(app.settings.recent, std::slice::from_ref(&target));
+        // The Settings were saved in the config directory (the one given, not the real one).
+        assert_eq!(
+            Settings::load(&config).recent,
+            std::slice::from_ref(&target)
+        );
+        assert_eq!(app.tabs.saved_state().0, [tabs::absolute(&target)]);
+    }
+
+    #[test]
+    fn draft_discarding_deletes_a_draft_folder_and_never_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let folder = app.session().unwrap().folder().to_path_buf();
+        app.remember_folder(&folder);
+        assert_eq!(app.remove_draft(id), Some(folder.clone()));
+        assert!(!folder.exists());
+        assert!(app.settings.recent.is_empty());
+
+        // A saved Project is refused, with its folder untouched.
+        let saved = tempfile::tempdir().unwrap();
+        let mut app = app_with_project(saved.path());
+        app.set_drafts_dir();
+        let folder = app.session().unwrap().folder().to_path_buf();
+        let id = app.tab().id;
+        assert_eq!(app.remove_draft(id), None);
+        assert!(folder.join("project.json").is_file());
+        assert!(app.status_error);
+    }
+
+    /// Another writer saves the Project in `folder` (an agent, a second window).
+    fn another_writer_adds_a_dataset(folder: &Path) {
+        let mut theirs = Project::open(folder).unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
+        theirs.save(folder).unwrap();
+    }
+
+    #[test]
+    fn draft_keeping_a_draft_whose_changes_were_not_written_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let folder = app.session().unwrap().folder().to_path_buf();
+        // Written changes: nothing to hold the tab back.
+        app.add_dataset("OH");
+        assert_eq!(app.write_draft(id), Ok(()));
+        assert!(!app.session().unwrap().is_dirty());
+
+        // Another writer changes the files; the next autosave is refused and the change stays
+        // only in the window.
+        another_writer_adds_a_dataset(&folder);
+        app.add_dataset("H2");
+        app.autosave_drafts();
+        assert!(app.status_error && app.session().unwrap().is_dirty());
+        let refused = app.write_draft(id).unwrap_err();
+        assert!(refused.contains("not written"), "{refused}");
+        // The tab is still there with its changes, and the files are the other writer's.
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.session().unwrap().is_dirty());
+        let on_disk = Project::open(&folder).unwrap();
+        let names: Vec<_> = on_disk.figures[0]
+            .datasets
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["OH", "theirs"], "no H2: it is only in the window");
+        assert!(app.tabs.drafts().iter().any(|u| u.id == id));
+    }
+
+    #[test]
+    fn draft_a_draft_that_moved_but_was_not_written_is_not_reported_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let mut app = app_with_draft(dir.path(), &config);
+        let id = app.tab().id;
+        let from = app.session().unwrap().folder().to_path_buf();
+        app.add_dataset("OH");
+        app.autosave_drafts();
+        another_writer_adds_a_dataset(&from);
+        app.add_dataset("H2");
+        let target = dir.path().join("papers").join("kept.digiplot");
+
+        assert!(!app.save_draft(id, target.clone(), "kept", false));
+        // It moved, and what the window shows is not written there: the tab stays, unsaved.
+        assert!(app.status_error);
+        let s = app.session().unwrap();
+        assert_eq!(s.folder(), target);
+        assert!(s.is_dirty());
+        assert!(!app.tabs.is_draft(&target));
+        let on_disk = Project::open(&target).unwrap();
+        let names: Vec<_> = on_disk.figures[0]
+            .datasets
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(names, ["OH", "theirs"], "no H2: it is only in the window");
+    }
+
+    /// Make `link` a link to the folder `target` (a symbolic link, a junction on Windows).
+    fn link_folder(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    #[test]
+    fn draft_a_discard_deletes_nothing_that_only_reads_like_a_draft_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let drafts = config.join("drafts");
+        let image = dir.path().join("a.png");
+        image_file(&image, 8, 6);
+        let (_, real) = ProjectFile::create_available(&image, &config).unwrap();
+        let real_folder = config.join("a.digiplot");
+        drop(real);
+
+        // `..` in the path: under the drafts directory as written, outside it as resolved.
+        std::fs::create_dir_all(drafts.join("x")).unwrap();
+        let dotted = drafts.join("x").join("..").join("..").join("a.digiplot");
+        // A link in the drafts directory to a Project outside it.
+        let link = drafts.join("link.digiplot");
+        link_folder(&link, &real_folder);
+
+        for folder in [dotted, link] {
+            let mut app = App::new(Settings::default(), Some(config.clone()));
+            let (file, project) = ProjectFile::open(&folder).unwrap();
+            app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
+            app.set_drafts_dir();
+            let id = app.tab().id;
+            assert_eq!(app.remove_draft(id), None, "{}", folder.display());
+            assert!(app.status_error);
+            assert!(
+                real_folder.join("project.json").is_file(),
+                "{} was deleted",
+                folder.display()
+            );
+        }
     }
 }

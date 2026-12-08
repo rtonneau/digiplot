@@ -2,7 +2,7 @@
 //! an AI agent can digitise a figure (ADR 0005).
 //!
 //! Headless mode (the default): the tools work on Project folders, with no window; every change
-//! is saved to `project.json` at once. Live mode (`--connect <port>`): the tools drive the window
+//! is saved to the Project files at once. Live mode (`--connect <port>`): the tools drive the window
 //! started with `digiplot --control <port>`. Stdout carries the protocol, so diagnostics go to
 //! stderr.
 

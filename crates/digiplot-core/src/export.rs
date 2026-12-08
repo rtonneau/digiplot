@@ -13,7 +13,7 @@
 //!
 //! Every number is rounded to 6 significant digits and written as a JSON float (ADR 0003): `10.0`,
 //! never `10`, because LiterArthur keeps a JSON integer an integer record. The text depends only on
-//! the Project, so exporting twice, or after save and reopen, gives the same bytes.
+//! the Figure, so exporting twice, or after save and reopen, gives the same bytes.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -21,8 +21,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::calibration::{AxisScale, CalibrationError};
-use crate::project::Project;
+use crate::overlay::render_overlay;
+use crate::project::{Figure, Project};
 
 /// WPD version written in the Export.
 pub const WPD_VERSION: [u32; 2] = [4, 2];
@@ -30,7 +33,7 @@ pub const WPD_VERSION: [u32; 2] = [4, 2];
 pub const SIGNIFICANT_DIGITS: usize = 6;
 /// Name of the one axes entry, referenced by every dataset.
 const AXES_NAME: &str = "XY";
-/// Export name when neither the figure nor the Project name gives a slug.
+/// Export name when neither the metadata figure nor the Figure slug gives a name.
 const FALLBACK_NAME: &str = "export";
 
 /// Why an Export was refused or could not be written.
@@ -127,7 +130,7 @@ pub fn format_value(x: f64) -> String {
 
 /// The order in which the Export lists a Dataset's Points, as pick indexes: by x value rounded
 /// with [`round_significant`], equal rounded x in pick order. `values` are the Dataset's data
-/// values in pick order (see [`crate::Project::dataset_values`]); the point list of a UI shows
+/// values in pick order (see [`crate::Figure::dataset_values`]); the point list of a UI shows
 /// them in this order so it matches the Export.
 pub fn export_order(values: &[(f64, f64)]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..values.len()).collect();
@@ -138,6 +141,9 @@ pub fn export_order(values: &[(f64, f64)]) -> Vec<usize> {
     order
 }
 
+/// A Dataset as exported: name, colour, Points.
+type ExportDataset<'a> = (&'a str, [u8; 3], Vec<Row>);
+
 /// One exported Point: pixel, then rounded value.
 #[derive(Clone, Copy)]
 struct Row {
@@ -147,12 +153,12 @@ struct Row {
     y: f64,
 }
 
-/// The Export of a Project: WPD 4.x JSON text (UTF-8, `\n` line ends, final newline).
+/// The Export of a Figure: WPD 4.x JSON text (UTF-8, `\n` line ends, final newline).
 ///
 /// Refused without a complete Calibration. Datasets without Points are left out; the Points of a
 /// Dataset are sorted by their (rounded) x value, ties in pick order.
-pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
-    let cal = &project.calibration;
+pub fn export_wpd(figure: &Figure) -> Result<String, ExportError> {
+    let cal = &figure.calibration;
     // Validates the whole Calibration, with the precise reason (incomplete, same pixel, ...).
     cal.to_value(0.0, 0.0)?;
     let (x1, x2, y1, y2) = match (cal.x1, cal.x2, cal.y1, cal.y2) {
@@ -160,38 +166,7 @@ pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
         _ => return Err(CalibrationError::Incomplete.into()),
     };
 
-    let mut datasets: Vec<(&str, [u8; 3], Vec<Row>)> = Vec::new();
-    let mut names = HashSet::new();
-    for (di, d) in project
-        .datasets
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| !d.points.is_empty())
-    {
-        if d.name.trim().is_empty() || !names.insert(d.name.as_str()) {
-            return Err(ExportError::DatasetName(d.name.clone()));
-        }
-        let mut rows = Vec::with_capacity(d.points.len());
-        for (i, p) in d.points.iter().enumerate() {
-            let (x, y) = cal.to_value(p.px, p.py)?;
-            let finite = [p.px, p.py, x, y].iter().all(|n| n.is_finite());
-            if !finite {
-                return Err(ExportError::NotFinite {
-                    dataset: d.name.clone(),
-                    point: i,
-                });
-            }
-            rows.push(Row {
-                px: p.px,
-                py: p.py,
-                x: round_significant(x),
-                y: round_significant(y),
-            });
-        }
-        let values: Vec<(f64, f64)> = rows.iter().map(|r| (r.x, r.y)).collect();
-        let rows: Vec<Row> = export_order(&values).iter().map(|&i| rows[i]).collect();
-        datasets.push((d.name.as_str(), project.colour_of(di), rows));
-    }
+    let datasets = dataset_rows(figure)?;
 
     let n = format_value;
     let mut out = String::new();
@@ -267,6 +242,46 @@ pub fn export_wpd(project: &Project) -> Result<String, ExportError> {
     Ok(out)
 }
 
+/// The Datasets with Points, each with its colour and its Points as exported: values rounded,
+/// in [`export_order`]. Refused like [`export_wpd`] (Calibration, finite values, Dataset names).
+fn dataset_rows(figure: &Figure) -> Result<Vec<ExportDataset<'_>>, ExportError> {
+    let cal = &figure.calibration;
+    cal.to_value(0.0, 0.0)?;
+    let mut datasets: Vec<ExportDataset<'_>> = Vec::new();
+    let mut names = HashSet::new();
+    for (di, d) in figure
+        .datasets
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !d.points.is_empty())
+    {
+        if d.name.trim().is_empty() || !names.insert(d.name.as_str()) {
+            return Err(ExportError::DatasetName(d.name.clone()));
+        }
+        let mut rows = Vec::with_capacity(d.points.len());
+        for (i, p) in d.points.iter().enumerate() {
+            let (x, y) = cal.to_value(p.px, p.py)?;
+            let finite = [p.px, p.py, x, y].iter().all(|n| n.is_finite());
+            if !finite {
+                return Err(ExportError::NotFinite {
+                    dataset: d.name.clone(),
+                    point: i,
+                });
+            }
+            rows.push(Row {
+                px: p.px,
+                py: p.py,
+                x: round_significant(x),
+                y: round_significant(y),
+            });
+        }
+        let values: Vec<(f64, f64)> = rows.iter().map(|r| (r.x, r.y)).collect();
+        let rows: Vec<Row> = export_order(&values).iter().map(|&i| rows[i]).collect();
+        datasets.push((d.name.as_str(), figure.colour_of(di), rows));
+    }
+    Ok(datasets)
+}
+
 fn comma(i: usize, len: usize) -> &'static str {
     if i + 1 < len { "," } else { "" }
 }
@@ -294,37 +309,220 @@ pub fn slug(text: &str) -> String {
     out
 }
 
-/// Base name of the Export and the Overlay: the slug of the figure name, else of the Project name,
-/// else `export`. Always a plain file name (no spaces, no path separator, no leading dot).
-pub fn export_name(project: &Project) -> String {
-    let figure = project.metadata.figure.as_deref().map(slug);
-    figure
+/// Base name of the Export and the Overlay: the slug of the metadata figure name, else the
+/// Figure's slug, else `export`; `-export` is added to `figure` and `project`, so the Export never
+/// overwrites a Figure's `figure.json` (nor the `project.json` of a format-1 folder). Always a
+/// plain file name (no spaces, no path separator, no leading dot).
+pub fn export_name(figure: &Figure) -> String {
+    let name = figure
+        .metadata
+        .figure
+        .as_deref()
+        .map(slug)
         .filter(|s| !s.is_empty())
-        .or_else(|| Some(slug(&project.name)).filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| FALLBACK_NAME.to_string())
+        .or_else(|| Some(slug(&figure.slug)).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| FALLBACK_NAME.to_string());
+    unreserved(&name)
+}
+
+/// Names the files kept beside the Exports have: `figure.json` in a Figure folder, `project.json`
+/// in a format-1 Project folder.
+const RESERVED_NAMES: [&str; 2] = ["figure", "project"];
+
+/// An Export name that is not one of [`RESERVED_NAMES`]: `name`, or `<name>-export`.
+pub(crate) fn unreserved(name: &str) -> String {
+    if RESERVED_NAMES.contains(&name) {
+        format!("{name}-export")
+    } else {
+        name.to_string()
+    }
 }
 
 /// File name of the Export: `<export_name>.json`.
-pub fn export_file_name(project: &Project) -> String {
-    format!("{}.json", export_name(project))
+pub fn export_file_name(figure: &Figure) -> String {
+    format!("{}.json", export_name(figure))
 }
 
-/// Write the Export into `folder` (normally the Project folder) as [`export_file_name`],
-/// replacing an earlier one; returns its path.
-pub fn save_export(project: &Project, folder: &Path) -> Result<PathBuf, ExportError> {
-    let text = export_wpd(project)?;
-    let path = folder.join(export_file_name(project));
+/// Write the Export into `folder`, the Figure's folder (see [`crate::ProjectFile::figure_folder`]),
+/// as [`export_file_name`], replacing an earlier one; returns its path.
+pub fn save_export(figure: &Figure, folder: &Path) -> Result<PathBuf, ExportError> {
+    let text = export_wpd(figure)?;
+    let path = folder.join(export_file_name(figure));
     fs::write(&path, text)?;
     Ok(path)
 }
 
-/// The arguments of `literarthur digitise` for this Project's Export at `export_path`, starting
+/// Column layout of the CSV export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CsvLayout {
+    /// `dataset,x,y` header, then one row per Point.
+    #[default]
+    Long,
+    /// A row of Dataset names, an `X,Y` row, then the Datasets side by side (two columns each, a
+    /// shorter Dataset leaves its cells empty).
+    Wpd,
+}
+
+/// A CSV field, quoted when it holds a comma, a quote, or a line break (RFC 4180: a quote inside
+/// is doubled).
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// The Export of a Figure as CSV text (UTF-8, `\n` line ends, final newline), with the values and
+/// order of [`export_wpd`] and the same refusals. Datasets without Points are left out.
+pub fn export_csv(figure: &Figure, layout: CsvLayout) -> Result<String, ExportError> {
+    let datasets = dataset_rows(figure)?;
+    let mut out = String::new();
+    match layout {
+        CsvLayout::Long => {
+            out.push_str("dataset,x,y\n");
+            for (name, _, rows) in &datasets {
+                let name = csv_field(name);
+                for r in rows {
+                    out.push_str(&format!(
+                        "{name},{},{}\n",
+                        format_value(r.x),
+                        format_value(r.y)
+                    ));
+                }
+            }
+        }
+        CsvLayout::Wpd => {
+            let names: Vec<String> = datasets
+                .iter()
+                .map(|(n, _, _)| format!("{},", csv_field(n)))
+                .collect();
+            out.push_str(names.join(",").as_str());
+            out.push('\n');
+            out.push_str(&vec!["X,Y"; datasets.len()].join(","));
+            out.push('\n');
+            let height = datasets.iter().map(|d| d.2.len()).max().unwrap_or(0);
+            for i in 0..height {
+                let cells: Vec<String> = datasets
+                    .iter()
+                    .map(|(_, _, rows)| match rows.get(i) {
+                        Some(r) => format!("{},{}", format_value(r.x), format_value(r.y)),
+                        None => ",".to_string(),
+                    })
+                    .collect();
+                out.push_str(&cells.join(","));
+                out.push('\n');
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Why a Figure was left out of [`export_all`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The Calibration is incomplete or invalid.
+    Uncalibrated,
+    /// No Dataset holds a Point.
+    NoPoints,
+    /// The image copy is missing or does not decode.
+    ImageMissing,
+    /// The Export itself was refused or could not be written (text of the error).
+    Failed(String),
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uncalibrated => write!(f, "not calibrated"),
+            Self::NoPoints => write!(f, "no points"),
+            Self::ImageMissing => write!(f, "image missing"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// What [`export_all`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportAllReport {
+    /// Every file written, in Figure order (JSON, CSV, Overlay of each Figure).
+    pub written: Vec<PathBuf>,
+    /// The Figures left out: slug and reason.
+    pub skipped: Vec<(String, SkipReason)>,
+}
+
+/// Export every calibrated Figure with Points into `out_folder` (created if missing): for each,
+/// `<name>.json`, `<name>.csv` (in `layout`) and `<name>.overlay.png`, where `<name>` is
+/// [`export_name`], with `-2`, `-3`... added when an earlier Figure took it. The image of each
+/// Figure is read from its folder under `project_folder` (see [`crate::ProjectFile::figure_folder`];
+/// a format-1 folder, with no `figures/` folder for the Figure, holds it in `project_folder`
+/// itself). A Figure that cannot be exported is reported in `skipped`, not an error.
+pub fn export_all(
+    project: &Project,
+    project_folder: &Path,
+    out_folder: &Path,
+    layout: CsvLayout,
+) -> Result<ExportAllReport, ExportError> {
+    let mut report = ExportAllReport::default();
+    let mut taken: HashSet<String> = HashSet::new();
+    for figure in &project.figures {
+        let skip = |report: &mut ExportAllReport, why| {
+            report.skipped.push((figure.slug.clone(), why));
+        };
+        if figure.calibration.to_value(0.0, 0.0).is_err() {
+            skip(&mut report, SkipReason::Uncalibrated);
+            continue;
+        }
+        if figure.datasets.iter().all(|d| d.points.is_empty()) {
+            skip(&mut report, SkipReason::NoPoints);
+            continue;
+        }
+        let mut folder = figure.folder(project_folder);
+        if !folder.is_dir() {
+            folder = project_folder.to_path_buf();
+        }
+        let image = match figure.load_image(&folder) {
+            Ok(i) => i.to_rgba8(),
+            Err(_) => {
+                skip(&mut report, SkipReason::ImageMissing);
+                continue;
+            }
+        };
+        let (json, csv) = match (export_wpd(figure), export_csv(figure, layout)) {
+            (Ok(j), Ok(c)) => (j, c),
+            (Err(e), _) | (_, Err(e)) => {
+                skip(&mut report, SkipReason::Failed(e.to_string()));
+                continue;
+            }
+        };
+        let base = export_name(figure);
+        let name = std::iter::once(base.clone())
+            .chain((2..).map(|i| format!("{base}-{i}")))
+            .find(|n| !taken.contains(n))
+            .expect("an unbounded sequence has a free name");
+        taken.insert(name.clone());
+
+        fs::create_dir_all(out_folder)?;
+        let json_path = out_folder.join(format!("{name}.json"));
+        let csv_path = out_folder.join(format!("{name}.csv"));
+        let overlay_path = out_folder.join(format!("{name}.overlay.png"));
+        fs::write(&json_path, json)?;
+        fs::write(&csv_path, csv)?;
+        crate::overlay::write_overlay_png(&render_overlay(figure, &image), &overlay_path)
+            .map_err(|e| ExportError::Io(io::Error::other(e.to_string())))?;
+        report.written.extend([json_path, csv_path, overlay_path]);
+    }
+    Ok(report)
+}
+
+/// The arguments of `literarthur digitise` for this Figure's Export at `export_path`, starting
 /// with `literarthur`, `digitise`: the paper (`<paper>` when unset), the file, then one option per
 /// metadata field that is set (`--page`, `--type`, `--x`, `--x-unit`, `--y-unit`, `--figure`,
 /// `--source`, `--note`, `--snap-x`…). A blank text field counts as unset. A value starting with
 /// `-` goes in one `--name=value` argument, so it is not read as an option.
-pub fn digitise_args(project: &Project, export_path: &Path) -> Vec<String> {
-    let m = &project.metadata;
+pub fn digitise_args(figure: &Figure, export_path: &Path) -> Vec<String> {
+    let m = &figure.metadata;
     let mut args = vec![
         "literarthur".to_string(),
         "digitise".to_string(),
@@ -361,8 +559,8 @@ fn text(v: &Option<String>) -> Option<&str> {
 }
 
 /// [`digitise_args`] as one line to paste into a POSIX shell or PowerShell (see [`shell_quote`]).
-pub fn digitise_command(project: &Project, export_path: &Path) -> String {
-    digitise_args(project, export_path)
+pub fn digitise_command(figure: &Figure, export_path: &Path) -> String {
+    digitise_args(figure, export_path)
         .iter()
         .map(|a| shell_quote(a))
         .collect::<Vec<_>>()
@@ -393,8 +591,16 @@ pub fn shell_quote(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_name_re_slugs_a_figure_slug_read_from_a_file() {
+        let mut figure = Figure::new("x");
+        figure.slug = "../My Fig".to_string();
+        assert_eq!(export_name(&figure), "my-fig");
+    }
     use crate::calibration::{CalibrationPoint, CalibrationSlot::*};
     use crate::metadata::{RecordType, Source, XCondition};
+    use crate::project::Project;
     use serde_json::Value;
 
     fn cp(px: f64, py: f64, value: f64) -> CalibrationPoint {
@@ -402,8 +608,8 @@ mod tests {
     }
 
     /// X linear: pixel 100 -> 0, 500 -> 100; Y log10: pixel 400 -> 0.01, 100 -> 10.
-    fn project() -> Project {
-        let mut p = Project::new("my fig");
+    fn figure() -> Figure {
+        let mut p = Figure::new("my-fig");
         let c = &mut p.calibration;
         c.set_y_scale(AxisScale::Log10).unwrap();
         c.set_point(X1, cp(100.0, 420.0, 0.0)).unwrap();
@@ -471,8 +677,8 @@ mod tests {
     #[test]
     fn trace_zones_and_trace_settings_do_not_reach_the_export() {
         use crate::project::{ZoneMode, ZoneShape, ZoneStamp};
-        let plain = export_wpd(&project()).unwrap();
-        let mut p = project();
+        let plain = export_wpd(&figure()).unwrap();
+        let mut p = figure();
         p.add_zone(
             0,
             ZoneStamp {
@@ -491,7 +697,7 @@ mod tests {
 
     #[test]
     fn export_has_the_wpd_shape() {
-        let text = export_wpd(&project()).unwrap();
+        let text = export_wpd(&figure()).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["version"], serde_json::json!([4, 2]));
         let axes = v["axesColl"].as_array().unwrap();
@@ -548,7 +754,7 @@ mod tests {
 
     #[test]
     fn export_no_rotation_follows_the_setting() {
-        let mut p = project();
+        let mut p = figure();
         let text = export_wpd(&p).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["axesColl"][0]["noRotation"], true);
@@ -560,13 +766,26 @@ mod tests {
         assert!(text.contains("\"noRotation\": false,"));
         // The project is axis aligned, so the values do not change.
         let on = &v["datasetColl"][0]["data"][1]["value"];
-        let off: Value = serde_json::from_str(&export_wpd(&project()).unwrap()).unwrap();
+        let off: Value = serde_json::from_str(&export_wpd(&figure()).unwrap()).unwrap();
         assert_eq!(on, &off["datasetColl"][0]["data"][1]["value"]);
     }
 
     #[test]
+    fn shared_origin_export_is_unchanged_for_the_same_four_points() {
+        let mut off = figure();
+        // X1 and Y1 at one pixel, as a shared origin has them.
+        off.calibration
+            .set_point(Y1, cp(100.0, 420.0, 0.01))
+            .unwrap();
+        let mut on = off.clone();
+        on.calibration.set_shared_origin(true).unwrap();
+        assert!(on.calibration.shared_origin);
+        assert_eq!(export_wpd(&on).unwrap(), export_wpd(&off).unwrap());
+    }
+
+    #[test]
     fn export_matches_the_project_values() {
-        let p = project();
+        let p = figure();
         let v: Value = serde_json::from_str(&export_wpd(&p).unwrap()).unwrap();
         let first = &v["datasetColl"][0]["data"][0];
         let (x, y) = p.point_value(0, 1).unwrap();
@@ -581,22 +800,24 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("fig.png");
         image::RgbImage::new(4, 4).save(&src).unwrap();
-        let (mut p, folder) = Project::create(&src, tmp.path()).unwrap();
-        let q = project();
+        let (mut project, folder) = Project::create(&src, tmp.path()).unwrap();
+        let q = figure();
+        let p = &mut project.figures[0];
         p.calibration = q.calibration.clone();
         p.datasets = q.datasets.clone();
         // Awkward pixels: binary fractions and long decimals.
         p.add_point(0, 0.1 + 0.2, 1.0 / 3.0 + 200.0).unwrap();
         p.add_point(0, 123.456_789_012_345_6, 333.333_333_333_333_3)
             .unwrap();
-        let first = export_wpd(&p).unwrap();
-        assert_eq!(export_wpd(&p).unwrap(), first);
-        p.save(&folder).unwrap();
+        let first = export_wpd(p).unwrap();
+        assert_eq!(export_wpd(p).unwrap(), first);
+        project.save(&folder).unwrap();
         let reopened = Project::open(&folder).unwrap();
-        assert_eq!(reopened, p);
-        assert_eq!(export_wpd(&reopened).unwrap(), first);
-        let path = save_export(&reopened, &folder).unwrap();
-        assert_eq!(path, folder.join("fig.json"));
+        assert_eq!(reopened, project);
+        assert_eq!(export_wpd(&reopened.figures[0]).unwrap(), first);
+        let figure_folder = reopened.figures[0].folder(&folder);
+        let path = save_export(&reopened.figures[0], &figure_folder).unwrap();
+        assert_eq!(path, folder.join("figures/fig/fig.json"));
         assert_eq!(fs::read_to_string(&path).unwrap(), first);
     }
 
@@ -607,7 +828,7 @@ mod tests {
         assert_eq!(export_order(&values), [2, 1, 3, 0]);
         assert!(export_order(&[]).is_empty());
         // The Export lists every Dataset in this order.
-        let p = project();
+        let p = figure();
         let text = export_wpd(&p).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
         let exported: Vec<f64> = v["datasetColl"][0]["data"]
@@ -626,25 +847,25 @@ mod tests {
 
     #[test]
     fn export_needs_a_complete_calibration() {
-        let mut p = project();
+        let mut p = figure();
         p.calibration.clear_point(Y2);
         assert!(matches!(
             export_wpd(&p),
             Err(ExportError::Calibration(CalibrationError::Incomplete))
         ));
-        let mut p = project();
+        let mut p = figure();
         p.calibration.x2 = p.calibration.x1; // hand-edited project file
         assert!(matches!(
             export_wpd(&p),
             Err(ExportError::Calibration(CalibrationError::SamePixel))
         ));
-        let e = export_wpd(&Project::new("x")).unwrap_err();
+        let e = export_wpd(&Figure::new("x")).unwrap_err();
         assert!(e.to_string().contains("incomplete"), "{e}");
     }
 
     #[test]
     fn export_writes_the_wpd_colour_of_each_dataset() {
-        let mut p = project();
+        let mut p = figure();
         p.set_dataset_colour(0, [1, 2, 3]).unwrap();
         let v: Value = serde_json::from_str(&export_wpd(&p).unwrap()).unwrap();
         let ds = v["datasetColl"].as_array().unwrap();
@@ -656,7 +877,7 @@ mod tests {
 
     #[test]
     fn export_without_points_has_an_empty_dataset_list() {
-        let mut p = project();
+        let mut p = figure();
         p.datasets.clear();
         let v: Value = serde_json::from_str(&export_wpd(&p).unwrap()).unwrap();
         assert_eq!(v["datasetColl"], serde_json::json!([]));
@@ -665,20 +886,20 @@ mod tests {
 
     #[test]
     fn export_refuses_values_it_cannot_write() {
-        let mut p = project();
+        let mut p = figure();
         p.add_point(0, 300.0, -1e6).unwrap(); // 10^(3333) overflows on the log axis
         assert!(matches!(
             export_wpd(&p),
             Err(ExportError::NotFinite { ref dataset, point: 3 }) if dataset == "OH"
         ));
-        let mut p = project();
+        let mut p = figure();
         p.datasets[2].name = "OH".into(); // hand-edited duplicate
         assert!(matches!(export_wpd(&p), Err(ExportError::DatasetName(n)) if n == "OH"));
-        let mut p = project();
+        let mut p = figure();
         p.datasets[0].name = " ".into();
         assert!(matches!(export_wpd(&p), Err(ExportError::DatasetName(_))));
         // A duplicate name on an empty (left out) dataset does not matter.
-        let mut p = project();
+        let mut p = figure();
         p.datasets[1].name = "OH".into();
         assert!(export_wpd(&p).is_ok());
     }
@@ -689,20 +910,111 @@ mod tests {
         assert_eq!(slug("  Figure 3(b) – inset "), "figure-3-b-inset");
         assert_eq!(slug("Fig.S2a"), "fig-s2a");
         assert_eq!(slug("..."), "");
-        let mut p = Project::new("My Scan 2");
+        let mut p = Figure::new("my-scan-2");
         assert_eq!(export_name(&p), "my-scan-2");
         p.metadata.figure = Some("Fig. 35".into());
         assert_eq!(export_name(&p), "fig-35");
         assert_eq!(export_file_name(&p), "fig-35.json");
-        p.metadata.figure = Some(" – ".into());
-        assert_eq!(export_name(&p), "my-scan-2");
-        p.name = "图".into();
+    }
+
+    #[test]
+    fn the_export_name_is_the_slug_of_the_metadata_figure_over_the_figure_slug() {
+        let mut p = Figure::new("scan-2");
+        p.metadata.figure = Some("Fig. 35".into());
+        assert_eq!(export_name(&p), "fig-35");
+        assert_eq!(export_file_name(&p), "fig-35.json");
+        // Also when the Figure has no slug.
+        p.slug = String::new();
+        assert_eq!(export_name(&p), "fig-35");
+    }
+
+    #[test]
+    fn without_a_usable_metadata_figure_the_export_name_is_the_figure_slug_then_export() {
+        let mut p = Figure::new("scan-2");
+        assert_eq!(export_name(&p), "scan-2");
+        assert_eq!(export_file_name(&p), "scan-2.json");
+        // A figure name with no letter or digit counts as none.
+        for figure in ["", " ", " – ", "..."] {
+            p.metadata.figure = Some(figure.into());
+            assert_eq!(export_name(&p), "scan-2", "{figure:?}");
+        }
+        // Neither a figure name nor a slug: `export`.
+        p.slug = String::new();
         assert_eq!(export_name(&p), "export");
+        p.metadata.figure = None;
+        assert_eq!(export_file_name(&p), "export.json");
+        assert_eq!(export_file_name(&Figure::default()), "export.json");
+    }
+
+    #[test]
+    fn an_export_never_takes_the_name_of_a_project_file() {
+        let mut p = Figure::new("figure");
+        assert_eq!(export_file_name(&p), "figure-export.json");
+        assert_eq!(crate::overlay_file_name(&p), "figure-export.overlay.png");
+        p.slug = "project".into();
+        assert_eq!(export_file_name(&p), "project-export.json");
+        p.metadata.figure = Some("Figure".into());
+        assert_eq!(export_name(&p), "figure-export");
+        // Only the exact names: others keep theirs.
+        for (figure, name) in [("Figure 1", "figure-1"), ("Project B", "project-b")] {
+            p.metadata.figure = Some(figure.into());
+            assert_eq!(export_name(&p), name);
+        }
+    }
+
+    #[test]
+    fn a_format_1_project_keeps_the_file_names_of_its_old_project_name() {
+        // What the Project name alone gave before Figures: its slug, else `export`.
+        fn old_name(name: &str, figure: Option<&str>) -> String {
+            figure
+                .map(slug)
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(slug(name)).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| "export".to_string())
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, (name, figure)) in [
+            ("My Scan 2", None),
+            ("My Scan 2", Some("Fig. 35")),
+            ("My Scan 2", Some(" – ")),
+            ("fig", None),
+            ("Fig. 7 (b)", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let folder = tmp.path().join(format!("p{i}.digiplot"));
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("image.png"), b"").unwrap();
+            let mut text = format!(
+                "{{\n  \"format_version\": 1,\n  \"name\": {},\n  \"image_file\": \"image.png\"",
+                json_string(name)
+            );
+            if let Some(f) = figure {
+                text.push_str(&format!(
+                    ",\n  \"metadata\": {{\"figure\": {}}}",
+                    json_string(f)
+                ));
+            }
+            text.push_str("\n}\n");
+            fs::write(folder.join("project.json"), text).unwrap();
+            let project = Project::open(&folder).unwrap();
+            assert_eq!(project.name, name);
+            assert_eq!(
+                export_name(&project.figures[0]),
+                old_name(name, figure),
+                "{name} {figure:?}"
+            );
+            assert_eq!(
+                export_file_name(&project.figures[0]),
+                format!("{}.json", old_name(name, figure))
+            );
+        }
     }
 
     #[test]
     fn digitise_command_uses_the_metadata_that_is_set() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let path = Path::new("out/fig-35.json");
         assert_eq!(
             digitise_command(&p, path),
@@ -754,5 +1066,147 @@ mod tests {
         assert_eq!(shell_quote("--snap-x=-2"), "--snap-x=-2");
         assert_eq!(shell_quote("Smith\u{2019}s fit"), "\"Smith\u{2019}s fit\"");
         assert_eq!(shell_quote("\u{201C}a\u{201D}"), "'\u{201C}a\u{201D}'");
+    }
+
+    #[test]
+    fn csv_long_layout_follows_the_export_order() {
+        let csv = export_csv(&figure(), CsvLayout::Long).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "dataset,x,y");
+        // OH: x 10.0 (150.5 -> 8.8125 ...) sorted by x, tie in pick order; no row for `empty`.
+        assert_eq!(lines.len(), 1 + 3 + 1);
+        assert!(lines[1].starts_with("OH,"));
+        assert!(lines[2].starts_with("OH,50.0,"));
+        assert!(lines[3].starts_with("OH,50.0,"));
+        assert!(csv.ends_with('\n'));
+        assert!(!csv.contains("empty"));
+    }
+
+    #[test]
+    fn csv_quotes_a_name_with_a_comma_or_quote() {
+        let csv = export_csv(&figure(), CsvLayout::Long).unwrap();
+        assert!(csv.contains("\"H2O2 \"\"q\"\"\","));
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(
+            csv_field(
+                "l1
+l2"
+            ),
+            "\"l1
+l2\""
+        );
+    }
+
+    #[test]
+    fn csv_wpd_layout_puts_the_datasets_side_by_side() {
+        let csv = export_csv(&figure(), CsvLayout::Wpd).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "OH,,\"H2O2 \"\"q\"\"\",");
+        assert_eq!(lines[1], "X,Y,X,Y");
+        assert_eq!(lines.len(), 2 + 3);
+        // The shorter Dataset leaves empty cells.
+        assert!(lines[3].ends_with(",,"));
+        assert!(lines[2].split(',').count() == 4, "{}", lines[2]);
+    }
+
+    #[test]
+    fn csv_of_a_figure_with_only_empty_datasets_is_a_header() {
+        let mut f = figure();
+        for d in &mut f.datasets {
+            d.points.clear();
+        }
+        assert_eq!(export_csv(&f, CsvLayout::Long).unwrap(), "dataset,x,y\n");
+        assert_eq!(export_csv(&f, CsvLayout::Wpd).unwrap(), "\n\n");
+    }
+
+    #[test]
+    fn csv_refuses_an_uncalibrated_figure_like_the_json() {
+        let f = Figure::new("a");
+        let json = export_wpd(&f).unwrap_err().to_string();
+        let csv = export_csv(&f, CsvLayout::Long).unwrap_err().to_string();
+        assert_eq!(json, csv);
+    }
+
+    fn save_png(folder: &Path, w: u32, h: u32) {
+        fs::create_dir_all(folder).unwrap();
+        image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]))
+            .save(folder.join("image.png"))
+            .unwrap();
+    }
+
+    fn with_image(mut f: Figure, slug: &str, name: Option<&str>) -> Figure {
+        f.slug = slug.to_string();
+        f.image_file = "image.png".to_string();
+        f.metadata.figure = name.map(str::to_string);
+        f
+    }
+
+    #[test]
+    fn export_all_writes_each_figure_and_suffixes_clashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let out = dir.path().join("out");
+        let a = with_image(figure(), "a", Some("Fig 1"));
+        let b = with_image(figure(), "b", Some("fig-1"));
+        let mut project = Project::from_figure("p", a);
+        project.add_figure(b).unwrap();
+        for f in &project.figures {
+            save_png(&f.folder(&root), 600, 500);
+        }
+        let report = export_all(&project, &root, &out, CsvLayout::Long).unwrap();
+        assert!(report.skipped.is_empty());
+        let names: Vec<String> = report
+            .written
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "fig-1.json",
+                "fig-1.csv",
+                "fig-1.overlay.png",
+                "fig-1-2.json",
+                "fig-1-2.csv",
+                "fig-1-2.overlay.png"
+            ]
+        );
+        assert!(report.written.iter().all(|p| p.is_file()));
+        assert_eq!(
+            fs::read_to_string(out.join("fig-1.json")).unwrap(),
+            export_wpd(&project.figures[0]).unwrap()
+        );
+    }
+
+    #[test]
+    fn export_all_reports_skipped_figures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let out = dir.path().join("out");
+        let ok = with_image(figure(), "ok", None);
+        let uncal = with_image(Figure::new("uncal"), "uncal", None);
+        let mut nopts = with_image(figure(), "nopts", None);
+        for d in &mut nopts.datasets {
+            d.points.clear();
+        }
+        let noimg = with_image(figure(), "noimg", None);
+        let mut project = Project::from_figure("p", ok);
+        for f in [uncal, nopts, noimg] {
+            project.add_figure(f).unwrap();
+        }
+        for f in project.figures.iter().take(3) {
+            save_png(&f.folder(&root), 600, 500);
+        }
+        let report = export_all(&project, &root, &out, CsvLayout::Wpd).unwrap();
+        assert_eq!(report.written.len(), 3);
+        assert_eq!(
+            report.skipped,
+            [
+                ("uncal".to_string(), SkipReason::Uncalibrated),
+                ("nopts".to_string(), SkipReason::NoPoints),
+                ("noimg".to_string(), SkipReason::ImageMissing),
+            ]
+        );
     }
 }

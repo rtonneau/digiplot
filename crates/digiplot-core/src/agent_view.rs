@@ -13,7 +13,7 @@ use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::overlay::{draw_marks, draw_text, text_width};
-use crate::project::{CropRegion, Project};
+use crate::project::{CropRegion, Figure};
 use crate::trace::{ZoneCell, rasterise_zones};
 
 /// Default cap on the long side of the output, in pixels (fits a vision model).
@@ -70,7 +70,7 @@ impl std::fmt::Display for AgentViewError {
 
 impl std::error::Error for AgentViewError {}
 
-/// Render the Agent view of `project` over `image` (its full source image).
+/// Render the Agent view of `figure` over `image` (its full source image).
 ///
 /// `region` is in full-image pixels and is rounded outwards and clamped to the image; `None`
 /// means the Crop region, else the whole image. It is refused if it misses the image. `zoom` is
@@ -78,19 +78,19 @@ impl std::error::Error for AgentViewError {}
 /// the long side of the output never exceeds `max_size` ([`DEFAULT_MAX_SIZE`] if `None`), so an
 /// over-large zoom is reduced and [`AgentViewInfo::scale`] tells the scale actually used.
 pub fn render_agent_view(
-    project: &Project,
+    figure: &Figure,
     image: &RgbaImage,
     region: Option<CropRegion>,
     zoom: Option<f64>,
     max_size: Option<u32>,
 ) -> Result<(RgbaImage, AgentViewInfo), AgentViewError> {
-    render_agent_view_with_zones(project, image, region, zoom, max_size, None)
+    render_agent_view_with_zones(figure, image, region, zoom, max_size, None)
 }
 
 /// Like [`render_agent_view`], also tinting the Trace zones of the Dataset at index `zones_of`
 /// (include green, exclude red, translucent; none if the index is out of range).
 pub fn render_agent_view_with_zones(
-    project: &Project,
+    figure: &Figure,
     image: &RgbaImage,
     region: Option<CropRegion>,
     zoom: Option<f64>,
@@ -101,7 +101,7 @@ pub fn render_agent_view_with_zones(
     if max_size == 0 || zoom.is_some_and(|z| !(z.is_finite() && z > 0.0)) {
         return Err(AgentViewError::BadScale);
     }
-    let region = region.or(project.crop);
+    let region = region.or(figure.crop);
     let (x0, y0, rw, rh) = match region {
         Some(r) => {
             clamp_region(r, image.width(), image.height()).ok_or(AgentViewError::OutsideImage)?
@@ -124,7 +124,7 @@ pub fn render_agent_view_with_zones(
     let src = |o: u32, n: u32| ((f64::from(o) / scale).floor() as u32).min(n - 1);
     let xs: Vec<u32> = (0..ow).map(|o| x0 + src(o, rw)).collect();
     let zones = zones_of
-        .and_then(|d| project.datasets.get(d))
+        .and_then(|d| figure.datasets.get(d))
         .filter(|d| !d.zones.is_empty())
         .map(|d| {
             let shown = CropRegion {
@@ -167,7 +167,7 @@ pub fn render_agent_view_with_zones(
     }
 
     let (fx, fy) = (f64::from(x0), f64::from(y0));
-    draw_marks(&mut out, project, |px, py| {
+    draw_marks(&mut out, figure, |px, py| {
         ((px - fx) * scale, (py - fy) * scale)
     });
 
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn grid_lines_and_labels_land_at_the_tick_positions() {
-        let p = Project::new("x");
+        let p = Figure::new("x");
         let (out, info) = render_agent_view(
             &p,
             &grey(400, 300),
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn region_is_clamped_or_refused() {
-        let p = Project::new("x");
+        let p = Figure::new("x");
         let img = grey(100, 80);
         let (_, info) =
             render_agent_view(&p, &img, region(-20.0, 60.5, 500.0, 500.0), None, None).unwrap();
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn default_region_is_the_crop_then_the_whole_image() {
-        let mut p = Project::new("x");
+        let mut p = Figure::new("x");
         let img = grey(200, 100);
         let (_, whole) = render_agent_view(&p, &img, None, None, None).unwrap();
         assert_eq!(
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn output_is_capped_and_scale_reported() {
-        let p = Project::new("x");
+        let p = Figure::new("x");
         let img = grey(3000, 1000);
         let (out, info) = render_agent_view(&p, &img, None, None, None).unwrap();
         assert!(out.width() <= DEFAULT_MAX_SIZE && out.height() <= DEFAULT_MAX_SIZE);
@@ -384,7 +384,7 @@ mod tests {
     fn scaling_is_nearest_neighbour() {
         let mut img = grey(10, 10);
         img.put_pixel(4, 5, Rgba([10, 20, 30, 255]));
-        let p = Project::new("x");
+        let p = Figure::new("x");
         // Zoom 100: step 1, lines every 100 output px = every image pixel; sample inside a block.
         let (out, _) =
             render_agent_view(&p, &img, region(3.0, 4.0, 3.0, 3.0), Some(100.0), Some(300))
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn marks_appear_at_the_scaled_positions() {
-        let mut p = Project::new("x");
+        let mut p = Figure::new("x");
         let a = p.add_dataset("a").unwrap();
         p.add_point(a, 130.0, 70.0).unwrap();
         p.calibration
@@ -426,7 +426,7 @@ mod tests {
     fn trace_zones_of_the_asked_dataset_are_tinted_green_and_red() {
         use crate::project::{ZoneMode, ZoneShape, ZoneStamp};
         let img = grey(100, 80);
-        let mut p = Project::new("x");
+        let mut p = Figure::new("x");
         let a = p.add_dataset("a").unwrap();
         let b = p.add_dataset("b").unwrap();
         let rect = |mode, x, w| ZoneStamp {
@@ -495,7 +495,7 @@ mod tests {
         for y in 0..450 {
             img.put_pixel(100, y, Rgba([60, 60, 60, 255]));
         }
-        let mut p = Project::new("Fig. 7");
+        let mut p = Figure::new("Fig. 7");
         let pt = |px, py, value| CalibrationPoint { px, py, value };
         let cal = &mut p.calibration;
         cal.set_point(CalibrationSlot::X1, pt(100.0, 420.0, 0.0))

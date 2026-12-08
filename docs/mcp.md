@@ -7,12 +7,15 @@ same in both modes; each one is an Operation or a query on the current Project. 
 
 ## Modes
 
-**Headless mode** works on Project folders (`<name>.digiplot`, holding `project.json` and the
-image), with no window.
+**Headless mode** works on Project folders (`<name>.digiplot`, holding `project.json` and one
+folder per Figure, `figures/<slug>/`, with its `figure.json` and the image), with no window.
 
-- Every change is saved to `project.json` at once. Undo and redo work while the server runs.
-- A change is refused if `project.json` changed on disk (the Project is probably open in the
-  window). Drive the window instead (Live mode), or call `open_project` again to reload.
+- Every change is saved at once to the Project files: `project.json` and the `figure.json` of each
+  Figure. Undo and redo work while the server runs.
+- A change is refused if one of the Project files changed on disk (the Project is probably open in
+  the window). Drive the window instead (Live mode), or call `open_project` again to reload.
+- A Project of several Figures has no Figure the server could take as the default: see
+  Figures below.
 
 ```text
 digiplot-mcp
@@ -22,7 +25,8 @@ digiplot-mcp --project <folder>.digiplot
 **Live mode** drives an open digiplot window through its Control port.
 
 - Each Operation is one undoable step in the window; the user can take it back with Ctrl+Z.
-- The Project becomes unsaved until the `save` tool or the user saves.
+- The Project becomes unsaved until the `save` tool or the user saves (the Project files are
+  written, as the user's Save does).
 - The window holds its Projects in tabs. `list_tabs` shows them (`folder`, `name`, `active`,
   `dirty`; a tab with no Project, the Start page, is not listed). Every tool that works on a
   Project takes an optional `project`, the folder of the tab to act on:
@@ -35,6 +39,7 @@ digiplot-mcp --project <folder>.digiplot
   - `open_project` and `new_project` are different: they open a tab like the user's Open does
     (they fill an empty tab, else add one, and a Project that is open already is just shown) and
     make it the active tab, so they never replace unsaved changes.
+- Without `figure`, a tool acts on the Figure the window shows in that tab; see Figures below.
 - The user may edit at the same time, so read `project_state` again before relying on indices.
 
 ```text
@@ -54,14 +59,23 @@ request, gets an error reply and the connection is closed.
 
 The Control port protocol is one JSON object per line (ADR 0005). The requests that act on a
 Project (`state`, `apply`, `view`, `detect_axes`, `image_colours`, `undo`, `redo`, `save`,
-`export`) carry an optional `project` (a folder; left out of the line when none, so a window
-older than the field reads them), and `{"request": "list_tabs"}` is answered by
-`{"tabs": [{"folder": ..., "name": ..., "active": ..., "dirty": ...}]}`. The `hello` handshake and
-`protocol` version are unchanged.
+`export`, `list_figures`, `add_figure`, `export_csv`, `export_all`) carry an optional `project` (a
+folder; left out of the line when none, so a window older than the field reads them), and
+`{"request": "list_tabs"}` is answered by
+`{"tabs": [{"folder": ..., "name": ..., "active": ..., "dirty": ...}]}`. The requests that act
+on one Figure (`state`, `apply`, `view`, `detect_axes`, `image_colours`, `export`, `export_csv`)
+also carry an optional `figure`: an index (a JSON number) or a slug (text), left out of the line
+when none and read as none when missing (`serde` default), so a request from a client older than
+the field still parses and acts on the Figure the window shows. `list_figures` is answered by
+`{"figures": [...]}`, `add_figure` (`image`, optional `name`) by `{"figure_added": ...}`, `export_csv`
+(`layout`: `long` or `wpd`) by `{"csv_exported": ...}` and `export_all` (`folder`, `layout`) by
+`{"all_exported": ...}`. The `hello` handshake and `protocol` version are unchanged.
 
-Run `digiplot-mcp` and the window from the same build. A window built before `project` existed
-cannot be relied on to refuse it: it ignores `project` on `state`, `undo`, `redo`, `save` and
-`export` and acts on its active tab instead. Mixed builds are not supported.
+Run `digiplot-mcp` and the window from the same build. A window built before `project` or
+`figure` existed cannot be relied on to refuse it: it ignores `project` on `state`, `undo`,
+`redo`, `save` and `export` and acts on its active tab instead (and the window refuses `figure`, or
+the Figure requests, as an unknown field or request, which the error says). Mixed builds are not
+supported.
 
 ## MCP client configuration
 
@@ -86,12 +100,15 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `new_project` | Create a Project from a PNG or JPEG image inside a parent folder; make it current. |
 | `open_project` | Open a Project folder; make it current. |
 | `list_tabs` | The open Projects (Live mode: the window's tabs): `folder`, `name`, `active`, `dirty`. |
-| `project_state` | The current Project: Crop region, Calibration, datasets and points, metadata, undo/redo. |
+| `list_figures` | The Project's Figures: `index`, `slug`, `name`, image size, `calibrated`, dataset and point counts; Live mode: `active` marks the Figure the window shows. |
+| `add_figure` | Add a Figure from a PNG or JPEG file (`image`, optional `name`): one undo step, a copy of the Project's Shared metadata becomes the Figure's own (returned as `metadata`). The window keeps showing its Figure. |
+| `project_state` | One Figure of the current Project: Crop region, Calibration, datasets and points, metadata, undo/redo; `figure`, `figure_slug` and `figure_count` say which Figure. |
 | `view` | The Agent view: a PNG of a region with a labelled pixel grid, Calibration points and points drawn; optional `zones_of` tints a dataset's trace zones. |
 | `set_crop` | Set the Crop region to the figure, or remove it with `clear`. |
 | `detect_axes` | Axis detection: axis lines and tick pixel positions. |
 | `set_calibration` | Calibrate with two x ticks and two y ticks (pixel and label value), optional log10 scales. |
 | `set_rotation_correction` | Map pixels with all four Calibration points, for a rotated or skewed scan. |
+| `set_shared_origin` | Put X1 and Y1 on one pixel (`on: true`), each with its own value, or let them be two pixels again (`on: false`). One undo step. |
 | `add_dataset` | Add an empty dataset (one per curve) with its colour. |
 | `rename_dataset` | Rename a dataset. |
 | `recolour_dataset` | Change a dataset's colour. |
@@ -107,13 +124,52 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `set_metadata` | Set paper, page, source, figure, record_type, x_condition, x_unit, y_unit, note, snap_x. |
 | `undo` | Undo the last change. |
 | `redo` | Redo the last undone change. |
-| `save` | Write `project.json` (refused if it changed on disk). |
-| `export` | Write the Export and the Overlay; return the `literarthur digitise` line and notes on missing metadata. |
+| `save` | Write the Project files, `project.json` and each `figure.json` (refused if one changed on disk). |
+| `export` | Write the Export and the Overlay of one Figure into its folder; return the `literarthur digitise` line and notes on missing metadata. |
+| `export_csv` | Write one Figure's points as `<export name>.csv` in its folder, in `layout` `long` (the default: `dataset,x,y`) or `wpd` (names row, `X,Y` row, datasets side by side); return the path and the text. |
+| `export_all` | Write `<name>.json`, `<name>.csv` (in `layout`) and `<name>.overlay.png` of every calibrated Figure with points into `folder`; `skipped` lists the Figures left out with the reason. An error when nothing could be exported. |
 
 Positions are pixels of the full source image (x right, y down). A dataset is named by its index
 (from 0, as in `project_state`) or its exact name. Every tool but `new_project`, `open_project`
 and `list_tabs` takes an optional `project` (a Project folder from `list_tabs`): the Project to
 act on instead of the active tab (Live mode) or the current Project (Headless mode).
+
+## Figures
+
+A Project holds one or more Figures: the images of one paper, each with its own Crop region,
+Calibration, datasets, metadata, Export and Overlay. `list_figures` names them (`index` from 0 and
+`slug`), and `add_figure` adds one. Every tool that works on one Figure takes an optional `figure`,
+its index (a number) or its exact slug (text): all the Operation tools (`set_crop`,
+`set_calibration`, `set_rotation_correction`, `set_shared_origin`, `add_dataset`,
+`rename_dataset`, `recolour_dataset`, `remove_dataset`, `add_points`, `move_point`,
+`remove_point`, `auto_trace`, `set_trace_settings`, `add_zone`, `clear_zones`, `set_metadata`), the
+views and queries (`project_state`, `view`, `detect_axes`, `image_colours`) and the exports
+(`export`, `export_csv`). `undo`, `redo`, `save`, `list_figures`, `add_figure` and `export_all`
+act on the whole Project and take no `figure`. (`set_metadata`'s field `figure`, "Fig. 3", is the
+Figure's name, not this argument.)
+
+- **The default.** Live mode: without `figure`, a tool acts on the Figure the window shows in that
+  tab (`active` in `list_figures`), so a client that never sends `figure` works as before.
+  Headless mode: without `figure`, a tool acts on the Project's only Figure; a Project of
+  several Figures has no default, and the call fails with an error that lists the Figures
+  (index, slug, name), so a call never guesses. Pass `figure`. `open_project` and `new_project`
+  answer with the first Figure's state (Live mode: the shown Figure's) and a note when there are
+  several.
+- **`figure` never changes what the window shows.** In Live mode a call with `figure` acts on
+  that Figure while the window keeps showing the Figure it showed (as `project` does for tabs).
+  Each such call is one undoable step in the window, like any other; Ctrl+Z, or the `undo` tool,
+  takes back the last step whoever made it and then shows the Figure the step changed.
+- A `figure` the Project does not have, an index out of range or an unknown slug, is an error
+  that lists the Figures; nothing changes.
+- **`add_figure`** copies the image into the Figure's own folder `figures/<slug>/` (the slug comes
+  from the file name, made unique) and starts the Figure with a copy of the Project's Shared
+  metadata (paper, source, record type, x condition, x unit, y unit), so the Figures of one paper
+  start alike; later edits of one do not reach the other. Headless: saved at once. Live: one undo
+  step, saved by `save` or the user. Undoing the add removes the Figure; its folder is deleted by
+  the next save. Headless mode saves at once, so after an undo of an add the redo is gone with
+  the folder.
+- **`export_all`** writes into any folder, the Figures' Exports with their CSV and Overlay. Where
+  two Figures would take the same name the second gets `-2`, then `-3`.
 
 ## Colour metric
 
@@ -136,8 +192,8 @@ dataset's, passed without a `tolerance`, brings its own default tolerance: the s
 counted in another unit. Likewise `set_trace_settings` resets the tolerance to the new metric's
 default when it changes the metric (unless a `tolerance` is given); with the same metric and no
 `tolerance`, the stored one is kept. At least one of the two must be given. Settings are saved in
-`project.json` per dataset (fields `metric` and `tolerance`, left out when unset); the Export is
-unchanged.
+the Figure's `figure.json` per dataset (fields `metric` and `tolerance`, left out when unset); the
+Export is unchanged.
 
 **Break from earlier versions.** The default metric is now `delta_e`, in headless mode too, and a
 dataset saved without a metric reads as `delta_e`. A `tolerance` that an agent wrote for the old
@@ -197,14 +253,15 @@ the dataset asked for is drawn; the zones of the other datasets are neither draw
 `project_state` gives each dataset's `zone_stamps` count (left out at 0). `clear_zones` removes all
 the stamps of a dataset. `add_zone` and `clear_zones` are one undo step each.
 
-Zones are saved in `project.json` per dataset (field `zones`, an ordered list of
+Zones are saved in the Figure's `figure.json` per dataset (field `zones`, an ordered list of
 `{"mode", "shape": {"kind", ...}}`, left out when there are none); a Project saved without them
 loads with none. The Export is unchanged.
 
 ## Agent workflow
 
 1. `new_project` or `open_project` (Live mode: `list_tabs` first shows what the user has open;
-   pass `project` to work on one of those tabs).
+   pass `project` to work on one of those tabs). For a Project of several Figures: `list_figures`,
+   then pass `figure` on every call below (`add_figure` adds one from an image file).
 2. `view` the whole image; `set_crop` to the figure if the image holds more (a page).
 3. `detect_axes`.
 4. `view` zoomed on each axis and read the tick labels. Values come only from the labels.
@@ -217,7 +274,7 @@ loads with none. The Export is unchanged.
    curve, `exclude` the legend) and check with `view` and `zones_of`.
 8. `view` again and `project_state` to check the points against the figure.
 9. `set_metadata`.
-10. `export`.
+10. `export`, then for the whole Project `export_csv` or `export_all` if a CSV is wanted.
 
 ## LiterArthur rules
 

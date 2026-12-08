@@ -1,15 +1,18 @@
 //! digiplot core: the digitisation model, with no UI.
 //!
-//! The model: a [`Project`] holds a [`Calibration`] (pixel to data value, linear or log10 axes),
-//! named [`Dataset`]s of picked [`Point`]s (stored as pixels), an optional [`CropRegion`] and
-//! LiterArthur [`Metadata`]. [`History`] gives undo/redo over Project snapshots. [`export_wpd`]
-//! writes the Export, the WebPlotDigitizer JSON subset that LiterArthur imports (see
-//! `docs/literarthur-interface.md`), and [`digitise_command`] the `literarthur digitise` line.
+//! The model: a [`Project`] holds the Shared metadata and one or more [`Figure`]s. A Figure holds
+//! a [`Calibration`] (pixel to data value, linear or log10 axes), named [`Dataset`]s of picked
+//! [`Point`]s (stored as pixels), an optional [`CropRegion`] and LiterArthur [`Metadata`]; the
+//! per-image work (Operations, Export, Overlay, Agent view) is on a Figure. [`History`] gives
+//! undo/redo over Project snapshots. [`export_wpd`] writes the Export, the WebPlotDigitizer JSON
+//! subset that LiterArthur imports (see `docs/literarthur-interface.md`), and [`digitise_command`]
+//! the `literarthur digitise` line.
 //!
-//! [`Operation`] is the vocabulary an agent changes a Project with, applied to a [`History`] by
-//! [`apply`] (one undo step each); [`ProjectState`] summarises a Project for it, and
-//! [`ProjectFile`] guards `project.json` against a second writer. [`detect_axes`] finds the plot's
-//! axis lines and tick pixels (candidates for the Calibration, which it never sets), and
+//! [`Operation`] is the vocabulary an agent changes a Figure with, applied to a [`History`] by
+//! [`apply`] (one undo step each); [`ProjectState`] summarises a Figure for it, and
+//! [`ProjectFile`] guards the Project files (`project.json` and each Figure's `figure.json`)
+//! against a second writer and knows where each Figure's files are. [`detect_axes`] finds the
+//! plot's axis lines and tick pixels (candidates for the Calibration, which it never sets), and
 //! [`auto_trace`] finds a curve or marker symbols of a colour (the `auto_trace` Operation, which
 //! needs the source image: [`apply_with_image`]). [`control`] is the Control port protocol by
 //! which `digiplot-mcp --connect` drives a window started with `digiplot --control` (Live mode).
@@ -40,25 +43,29 @@ pub use calibration::{
 };
 pub use colours::{format_hex, image_colours, parse_hex, starting_colour};
 pub use export::{
-    ExportError, digitise_args, digitise_command, export_file_name, export_name, export_order,
-    export_wpd, format_value, round_significant, save_export,
+    CsvLayout, ExportAllReport, ExportError, SkipReason, digitise_args, digitise_command,
+    export_all, export_csv, export_file_name, export_name, export_order, export_wpd, format_value,
+    round_significant, save_export,
 };
-pub use history::History;
+pub use history::{History, StepReport};
 pub use image::RgbaImage;
 pub use io::{
-    Dropped, FORMAT_VERSION, IoError, ProjectFile, ProjectStamp, classify_dropped, pasted_name,
+    Dropped, FORMAT_VERSION, IoError, Moved, ProjectFile, ProjectStamp, classify_dropped,
+    move_project_folder, pasted_name,
 };
 pub use metadata::{
-    MetaField, Metadata, RecordType, Source, UNSET, XCondition, field_text, format_snap_x,
-    parse_snap_x, parse_value, set_field,
+    MetaField, Metadata, RecordType, SHARED_FIELDS, Source, UNSET, XCondition, field_text,
+    format_snap_x, parse_snap_x, parse_value, set_field,
 };
 pub use ops::{
-    CalibrationState, ColourSpec, DatasetRef, DatasetState, MetaValue, OpError, OpOutcome,
-    Operation, PointState, ProjectState, apply, apply_with_image,
+    CalibrationState, ColourSpec, DatasetRef, DatasetState, FigureInfo, FigureRef, MetaValue,
+    OpError, OpOutcome, Operation, PointState, ProjectState, add_figure, apply, apply_shared_field,
+    apply_with_image, remove_figure, rename_figure, resolve_figure, set_shared_field,
 };
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
 pub use project::{
-    CropRegion, Dataset, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
+    CropRegion, Dataset, Figure, Point, Project, ProjectError, SharedMetadata, ZoneMode, ZoneShape,
+    ZoneStamp,
 };
 pub use trace::{
     ColourMetric, DEFAULT_DELTA_E_TOLERANCE, DEFAULT_POINTS, DEFAULT_RGB_TOLERANCE, LineSampling,
