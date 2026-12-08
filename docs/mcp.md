@@ -23,10 +23,18 @@ digiplot-mcp --project <folder>.digiplot
 
 - Each Operation is one undoable step in the window; the user can take it back with Ctrl+Z.
 - The Project becomes unsaved until the `save` tool or the user saves.
-- The window holds its Projects in tabs. Requests act on the active tab (the one the user is
-  on); `open_project` and `new_project` open a tab like the user's Open does (they fill an
-  empty tab, else add one, and a Project that is open already is just shown), so they never
-  replace unsaved changes.
+- The window holds its Projects in tabs. `list_tabs` shows them (`folder`, `name`, `active`,
+  `dirty`; a tab with no Project, the Start page, is not listed). Every tool that works on a
+  Project takes an optional `project`, the folder of the tab to act on:
+  - Without `project`, a tool acts on the active tab, the one the user is on. A client that never
+    sends `project` works as before.
+  - With `project`, the tool acts on that tab's Project and its History, without showing the tab:
+    the user keeps looking at theirs while the agent edits another, and the tab's `*` mark in the
+    strip shows the change. Ctrl+Z takes the change back once the user shows that tab.
+  - A `project` that no open tab holds is an error that lists the open tabs.
+  - `open_project` and `new_project` are different: they open a tab like the user's Open does
+    (they fill an empty tab, else add one, and a Project that is open already is just shown) and
+    make it the active tab, so they never replace unsaved changes.
 - The user may edit at the same time, so read `project_state` again before relying on indices.
 
 ```text
@@ -36,9 +44,24 @@ digiplot-mcp --connect 7994
 
 The port is optional in both commands (default 7994). `--project` is for Headless mode only.
 
+In Headless mode the Projects opened by the server play the part of the tabs: `list_tabs` lists
+them (the current one is `active`, `dirty` is never set) and `project` names one of them, which a
+tool then acts on without making it current.
+
 The Control port listens on 127.0.0.1 only, with no authentication, and serves one client at a
 time. A client must open with `hello`; a first request of another kind, or a line that is not a
 request, gets an error reply and the connection is closed.
+
+The Control port protocol is one JSON object per line (ADR 0005). The requests that act on a
+Project (`state`, `apply`, `view`, `detect_axes`, `image_colours`, `undo`, `redo`, `save`,
+`export`) carry an optional `project` (a folder; left out of the line when none, so a window
+older than the field reads them), and `{"request": "list_tabs"}` is answered by
+`{"tabs": [{"folder": ..., "name": ..., "active": ..., "dirty": ...}]}`. The `hello` handshake and
+`protocol` version are unchanged.
+
+Run `digiplot-mcp` and the window from the same build. A window built before `project` existed
+cannot be relied on to refuse it: it ignores `project` on `state`, `undo`, `redo`, `save` and
+`export` and acts on its active tab instead. Mixed builds are not supported.
 
 ## MCP client configuration
 
@@ -62,6 +85,7 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 |---|---|
 | `new_project` | Create a Project from a PNG or JPEG image inside a parent folder; make it current. |
 | `open_project` | Open a Project folder; make it current. |
+| `list_tabs` | The open Projects (Live mode: the window's tabs): `folder`, `name`, `active`, `dirty`. |
 | `project_state` | The current Project: Crop region, Calibration, datasets and points, metadata, undo/redo. |
 | `view` | The Agent view: a PNG of a region with a labelled pixel grid, Calibration points and points drawn; optional `zones_of` tints a dataset's trace zones. |
 | `set_crop` | Set the Crop region to the figure, or remove it with `clear`. |
@@ -87,7 +111,9 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `export` | Write the Export and the Overlay; return the `literarthur digitise` line and notes on missing metadata. |
 
 Positions are pixels of the full source image (x right, y down). A dataset is named by its index
-(from 0, as in `project_state`) or its exact name.
+(from 0, as in `project_state`) or its exact name. Every tool but `new_project`, `open_project`
+and `list_tabs` takes an optional `project` (a Project folder from `list_tabs`): the Project to
+act on instead of the active tab (Live mode) or the current Project (Headless mode).
 
 ## Colour metric
 
@@ -159,7 +185,8 @@ loads with none. The Export is unchanged.
 
 ## Agent workflow
 
-1. `new_project` or `open_project`.
+1. `new_project` or `open_project` (Live mode: `list_tabs` first shows what the user has open;
+   pass `project` to work on one of those tabs).
 2. `view` the whole image; `set_crop` to the figure if the image holds more (a page).
 3. `detect_axes`.
 4. `view` zoomed on each axis and read the tick labels. Values come only from the labels.

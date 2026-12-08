@@ -144,7 +144,8 @@ struct App {
     /// changes (or `force_cal_values`), so a refresh never overwrites what the user is typing.
     shown_cal_values: Option<[String; 4]>,
     force_cal_values: bool,
-    /// One-shot requests to the window, applied by [`push`].
+    /// One-shot requests to the window: `focus_cal_value` and the others below are applied by
+    /// [`push`]; `focus_canvas` by [`refresh`], after `push` has set what the window shows.
     focus_cal_value: bool,
     focus_canvas: bool,
     clear_dataset_name: bool,
@@ -1485,38 +1486,56 @@ impl App {
             control::Change::None => {}
             control::Change::Switched => {
                 self.show_active(ui);
+                self.focus_canvas = true;
             }
             control::Change::Loaded => {
                 self.show_active(ui);
+                self.focus_canvas = true;
                 if let Some(folder) = self.tab().folder().map(Path::to_path_buf) {
                     self.remember_folder(&folder);
                 }
             }
-            control::Change::Edited { crop, calibration } => {
-                // A drag in progress holds indexes the agent may just have changed: drop it.
-                let tab = self.tabs.active_mut();
-                tab.drag = Drag::None;
-                // Indexes may now name other Points: drop the selected one.
-                tab.selection.point = None;
-                if let Some(s) = &tab.session {
-                    tab.selection.normalise(s.project());
-                    if calibration {
-                        let cal = &s.project().calibration;
-                        tab.calibrate.typed = None;
-                        if tab.mode == state::Mode::Calibrate {
-                            tab.calibrate.after_history(cal);
-                        } else if tab
-                            .calibrate
-                            .slot
-                            .is_some_and(|slot| cal.point(slot).is_none())
-                        {
-                            tab.calibrate.slot = None;
+            control::Change::Edited {
+                tab: id,
+                crop,
+                calibration,
+            } => {
+                // The edited tab may be a background one: its own state is kept right now, and
+                // what only the shown tab needs (the Calibration fields, the framing) waits for
+                // the user to show it: `show_active` pushes the fields, and frames the view if
+                // `auto_fit` is set, which a changed Crop region of a background tab sets.
+                let shown = self.tabs.is_active_id(id);
+                if let Some(tab) = self.tabs.by_id_mut(id) {
+                    // A drag in progress holds indexes the agent may just have changed: drop it.
+                    tab.drag = Drag::None;
+                    // Indexes may now name other Points: drop the selected one.
+                    tab.selection.point = None;
+                    if let Some(s) = &tab.session {
+                        tab.selection.normalise(s.project());
+                        if calibration {
+                            let cal = &s.project().calibration;
+                            tab.calibrate.typed = None;
+                            if tab.mode == state::Mode::Calibrate {
+                                tab.calibrate.after_history(cal);
+                            } else if tab
+                                .calibrate
+                                .slot
+                                .is_some_and(|slot| cal.point(slot).is_none())
+                            {
+                                tab.calibrate.slot = None;
+                            }
                         }
-                        self.force_cal_values = true;
                     }
                 }
-                if crop {
-                    self.frame(ui);
+                if shown {
+                    if calibration {
+                        self.force_cal_values = true;
+                    }
+                    if crop {
+                        self.frame(ui);
+                    }
+                } else if crop {
+                    self.tabs.frame_when_shown(id);
                 }
             }
         }

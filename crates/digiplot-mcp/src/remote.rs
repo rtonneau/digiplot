@@ -14,7 +14,7 @@ pub use digiplot_core::control::Remote;
 use digiplot_core::{CropRegion, DetectedAxes, OpOutcome, Operation};
 
 use crate::tools::{
-    ExecResult, Executor, Exported, Mode, ProjectInfo, Saved, Step, View, ViewRequest,
+    ExecResult, Executor, Exported, Mode, ProjectInfo, Saved, Step, TabInfo, View, ViewRequest,
 };
 
 // Each method calls Remote's inherent method of the same name (inherent methods come first).
@@ -31,40 +31,52 @@ impl Executor for Remote {
         Remote::new_project(self, image, parent)
     }
 
-    fn state(&mut self) -> ExecResult<ProjectInfo> {
-        Remote::state(self)
+    fn list_tabs(&mut self) -> ExecResult<Vec<TabInfo>> {
+        Remote::list_tabs(self)
     }
 
-    fn apply(&mut self, op: Operation) -> ExecResult<OpOutcome> {
-        Remote::apply(self, op)
+    fn state(&mut self, project: Option<&Path>) -> ExecResult<ProjectInfo> {
+        Remote::state(self, project)
+    }
+
+    fn apply(&mut self, project: Option<&Path>, op: Operation) -> ExecResult<OpOutcome> {
+        Remote::apply(self, project, op)
     }
 
     fn view(&mut self, request: ViewRequest) -> ExecResult<View> {
         Remote::view(self, request)
     }
 
-    fn detect_axes(&mut self, region: Option<CropRegion>) -> ExecResult<DetectedAxes> {
-        Remote::detect_axes(self, region)
+    fn detect_axes(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> ExecResult<DetectedAxes> {
+        Remote::detect_axes(self, project, region)
     }
 
-    fn image_colours(&mut self, region: Option<CropRegion>) -> ExecResult<Vec<[u8; 3]>> {
-        Remote::image_colours(self, region)
+    fn image_colours(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> ExecResult<Vec<[u8; 3]>> {
+        Remote::image_colours(self, project, region)
     }
 
-    fn undo(&mut self) -> ExecResult<Step> {
-        Remote::undo(self)
+    fn undo(&mut self, project: Option<&Path>) -> ExecResult<Step> {
+        Remote::undo(self, project)
     }
 
-    fn redo(&mut self) -> ExecResult<Step> {
-        Remote::redo(self)
+    fn redo(&mut self, project: Option<&Path>) -> ExecResult<Step> {
+        Remote::redo(self, project)
     }
 
-    fn save(&mut self) -> ExecResult<Saved> {
-        Remote::save(self)
+    fn save(&mut self, project: Option<&Path>) -> ExecResult<Saved> {
+        Remote::save(self, project)
     }
 
-    fn export(&mut self) -> ExecResult<Exported> {
-        Remote::export(self)
+    fn export(&mut self, project: Option<&Path>) -> ExecResult<Exported> {
+        Remote::export(self, project)
     }
 }
 
@@ -91,17 +103,25 @@ mod tests {
             let mut history = History::new(Project::new("fig"));
             match request {
                 Request::Hello => Reply::Hello(Hello::this()),
-                Request::State | Request::OpenProject { .. } => {
+                Request::State { .. } | Request::OpenProject { .. } => {
                     Reply::Project(Box::new(ProjectInfo {
                         unsaved: true,
                         ..ProjectInfo::new(Path::new("/w/fig.digiplot"), &history)
                     }))
                 }
-                Request::Apply { op } => match digiplot_core::apply(&mut history, op) {
+                Request::Apply { op, .. } => match digiplot_core::apply(&mut history, op) {
                     Ok(outcome) => Reply::Outcome(outcome),
                     Err(e) => Reply::Error(e.to_string()),
                 },
-                Request::Save => Reply::Error("refused: project.json changed on disk".into()),
+                Request::Save { .. } => {
+                    Reply::Error("refused: project.json changed on disk".into())
+                }
+                Request::ListTabs => Reply::Tabs(vec![TabInfo {
+                    folder: "/w/fig.digiplot".into(),
+                    name: "fig".into(),
+                    active: true,
+                    dirty: true,
+                }]),
                 other => Reply::Error(format!("not in this stand-in: {other:?}")),
             }
         });
@@ -114,26 +134,33 @@ mod tests {
         let mut remote: Box<dyn Executor> = Box::new(Remote::new(port));
         assert_eq!(remote.mode(), Mode::Live { port });
 
-        let info = remote.state().unwrap();
+        let info = remote.state(None).unwrap();
         assert!(info.unsaved);
         assert_eq!(info.state.name, "fig");
         let outcome = remote
-            .apply(Operation::AddDataset {
-                name: "OH".into(),
-                colour: None,
-            })
+            .apply(
+                None,
+                Operation::AddDataset {
+                    name: "OH".into(),
+                    colour: None,
+                },
+            )
             .unwrap();
         assert!(outcome.changed && outcome.dataset == Some(0));
         // The window's refusal reaches the agent as it is.
-        assert!(remote.save().unwrap_err().contains("changed on disk"));
+        assert!(remote.save(None).unwrap_err().contains("changed on disk"));
         // A relative folder is made absolute here: the window's working directory differs.
         remote.open_project(Path::new("rel.digiplot")).unwrap();
+        // A named Project is forwarded as an absolute folder; none is left out of the request.
+        let tabs = remote.list_tabs().unwrap();
+        assert!(tabs[0].active && tabs[0].dirty && tabs[0].name == "fig");
+        remote.state(Some(Path::new("rel.digiplot"))).unwrap();
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0], Request::Hello, "greets the window first");
-        assert!(matches!(seen[1], Request::State));
+        assert_eq!(seen[1], Request::State { project: None });
         assert!(matches!(seen[2], Request::Apply { .. }));
-        assert!(matches!(seen[3], Request::Save));
+        assert_eq!(seen[3], Request::Save { project: None });
         match &seen[4] {
             Request::OpenProject { folder } => {
                 assert!(folder.is_absolute(), "{}", folder.display());
@@ -141,7 +168,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(seen.len(), 5, "one connection, one request per call");
+        assert_eq!(seen[5], Request::ListTabs);
+        match &seen[6] {
+            Request::State {
+                project: Some(folder),
+            } => assert!(folder.is_absolute() && folder.ends_with("rel.digiplot")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(seen.len(), 7, "one connection, one request per call");
     }
 
     #[test]
@@ -152,7 +186,7 @@ mod tests {
             .find_map(|_| {
                 let port = bind(0).unwrap().local_addr().unwrap().port();
                 let mut remote = Remote::new(port);
-                let err = Executor::state(&mut remote).unwrap_err();
+                let err = Executor::state(&mut remote, None).unwrap_err();
                 err.contains(&format!("digiplot --control {port}"))
                     .then_some((port, Remote::new(port)))
             })

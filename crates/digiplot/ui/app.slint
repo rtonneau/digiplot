@@ -868,7 +868,6 @@ export component AppWindow inherits Window {
         cal-row-0.focus-edit();
     }
 
-    // Give the keyboard back to the canvas (after Apply), so Esc and the arrow keys work.
     // Commit, with the text each holds now, every field that commits when it loses the keyboard
     // focus: the Metadata text fields and the Dataset colour. The Rust side calls this before it
     // reads or changes anything a field being typed in belongs to (another tab shown, a Project

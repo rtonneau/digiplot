@@ -8,11 +8,11 @@
 //! (`isError: true` with a message that says what was wrong and what is available).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
-pub use digiplot_core::control::{Exported, ProjectInfo, Saved, Step, View, ViewRequest};
+pub use digiplot_core::control::{Exported, ProjectInfo, Saved, Step, TabInfo, View, ViewRequest};
 use digiplot_core::{
     AxisScale, CalibrationPoint, ColourMetric, ColourSpec, CropRegion, DatasetRef, DetectedAxes,
     MetaField, MetaValue, OpOutcome, Operation, Point, TraceKind, ZoneMode, ZoneShape, format_hex,
@@ -36,8 +36,10 @@ pub enum Mode {
     Live { port: u16 },
 }
 
-/// Where the tools' work is done. Every method acts on the current Project (set by
-/// `open_project` / `new_project`) and fails with a readable message when there is none.
+/// Where the tools' work is done. Every method acts on the Project named by `project` (a Project
+/// folder, one of those [`Executor::list_tabs`] gives), else on the current one (set by
+/// `open_project` / `new_project`; in Live mode, the window's active tab), and fails with a
+/// readable message when there is none or when `project` is not open.
 pub trait Executor: Send {
     /// Headless or Live.
     fn mode(&self) -> Mode;
@@ -45,22 +47,32 @@ pub trait Executor: Send {
     fn open_project(&mut self, folder: &Path) -> ExecResult<ProjectInfo>;
     /// Create a Project folder from an image inside `parent` and make it the current Project.
     fn new_project(&mut self, image: &Path, parent: &Path) -> ExecResult<ProjectInfo>;
-    /// The current Project.
-    fn state(&mut self) -> ExecResult<ProjectInfo>;
+    /// The open Projects (Live mode: the window's tabs that hold one), in order.
+    fn list_tabs(&mut self) -> ExecResult<Vec<TabInfo>>;
+    /// The Project.
+    fn state(&mut self, project: Option<&Path>) -> ExecResult<ProjectInfo>;
     /// Apply one Operation as one undo step.
-    fn apply(&mut self, op: Operation) -> ExecResult<OpOutcome>;
-    /// Render the Agent view.
+    fn apply(&mut self, project: Option<&Path>, op: Operation) -> ExecResult<OpOutcome>;
+    /// Render the Agent view (of the Project named by `request.project`).
     fn view(&mut self, request: ViewRequest) -> ExecResult<View>;
     /// Axis detection in `region`, else the Crop region, else the whole image.
-    fn detect_axes(&mut self, region: Option<CropRegion>) -> ExecResult<DetectedAxes>;
+    fn detect_axes(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> ExecResult<DetectedAxes>;
     /// The saturated colours of the image in `region`, else the Crop region, else all of it.
-    fn image_colours(&mut self, region: Option<CropRegion>) -> ExecResult<Vec<[u8; 3]>>;
-    fn undo(&mut self) -> ExecResult<Step>;
-    fn redo(&mut self) -> ExecResult<Step>;
+    fn image_colours(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> ExecResult<Vec<[u8; 3]>>;
+    fn undo(&mut self, project: Option<&Path>) -> ExecResult<Step>;
+    fn redo(&mut self, project: Option<&Path>) -> ExecResult<Step>;
     /// Write `project.json`.
-    fn save(&mut self) -> ExecResult<Saved>;
+    fn save(&mut self, project: Option<&Path>) -> ExecResult<Saved>;
     /// Write the Export and the Overlay into the Project folder.
-    fn export(&mut self) -> ExecResult<Exported>;
+    fn export(&mut self, project: Option<&Path>) -> ExecResult<Exported>;
 }
 
 const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its axes, find its \
@@ -102,11 +114,13 @@ fn instructions(mode: Mode) -> String {
              in project_state, `*` in the window title) until the save tool or the user saves \
              it. The user may edit at the same time: read project_state again before relying on \
              indices, and know that undo takes back the last change in the window, whoever made \
-             it. The window holds its Projects in tabs and every tool acts on the active tab; \
-             open_project and new_project open a tab, as the user's Open does (an empty tab is \
-             filled, a Project that is open already is shown), so no unsaved changes are \
-             replaced. If a tool says no window listens, ask the user to \
-             start `digiplot --control {port}`."
+             it. The window holds its Projects in tabs: list_tabs shows them, and a tool acts on the \
+             active tab (the one the user is on) unless you pass `project`, a Project folder from \
+             list_tabs, which acts on that tab without showing it, so you can work on a Project \
+             while the user looks at another. open_project and new_project open a tab and show \
+             it, as the user's Open does (an empty tab is filled, a Project that is open \
+             already is shown), so no unsaved changes are replaced. If a tool says no window \
+             listens, ask the user to start `digiplot --control {port}`."
         ),
     };
     format!("{INSTRUCTIONS}{mode}")
@@ -139,6 +153,25 @@ enum ColourSchema {
     Hex(String),
     /// `[r, g, b]`, each 0 to 255.
     Rgb([u8; 3]),
+}
+
+/// Which Project a tool acts on, taken by every tool that works on one.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct Target {
+    /// The Project to act on: its folder, as list_tabs gives it. Default: the active tab in Live
+    /// mode (the one the user is on), else the current Project. In Live mode a tab that is not
+    /// shown is changed in the background, without showing it.
+    project: Option<String>,
+}
+
+impl Target {
+    fn path(&self) -> Option<&Path> {
+        self.project.as_deref().map(Path::new)
+    }
+
+    fn buf(&self) -> Option<PathBuf> {
+        self.path().map(Path::to_path_buf)
+    }
 }
 
 /// A rectangle in full-image pixels; `x`, `y` is its top-left corner.
@@ -185,6 +218,8 @@ struct NewProjectArgs {
 /// Arguments of `view`.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct ViewArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The part of the image to show, in full-image pixels. Default: the Crop region, else the
     /// whole image.
     region: Option<RegionArg>,
@@ -202,6 +237,8 @@ struct ViewArgs {
 /// Arguments of `detect_axes` and `image_colours`.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct RegionArgs {
+    #[serde(flatten)]
+    target: Target,
     /// Where to look, in full-image pixels. Default: the Crop region, else the whole image.
     region: Option<RegionArg>,
 }
@@ -209,6 +246,8 @@ struct RegionArgs {
 /// Arguments of `set_crop`.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct SetCropArgs {
+    #[serde(flatten)]
+    target: Target,
     /// Left edge, full-image pixels.
     x: Option<f64>,
     /// Top edge, full-image pixels.
@@ -262,6 +301,8 @@ impl From<ScaleArg> for AxisScale {
 /// Arguments of `set_calibration`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SetCalibrationArgs {
+    #[serde(flatten)]
+    target: Target,
     /// First x axis tick (e.g. the leftmost labelled one).
     x1: CalPointArg,
     /// Second x axis tick, far from x1, with a different value.
@@ -282,6 +323,8 @@ struct SetCalibrationArgs {
 /// Arguments of `set_rotation_correction`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RotationArgs {
+    #[serde(flatten)]
+    target: Target,
     /// True to map pixels with all four Calibration points (a rotated or skewed scan).
     on: bool,
 }
@@ -289,6 +332,8 @@ struct RotationArgs {
 /// Arguments of `add_dataset`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AddDatasetArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset (curve) name, unique, as the LiterArthur record text will be (species,
     /// reaction, particle).
     name: String,
@@ -301,6 +346,8 @@ struct AddDatasetArgs {
 /// Arguments of `rename_dataset`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RenameDatasetArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -311,6 +358,8 @@ struct RenameDatasetArgs {
 /// Arguments of `recolour_dataset`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RecolourDatasetArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -322,6 +371,8 @@ struct RecolourDatasetArgs {
 /// Arguments of `remove_dataset`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DatasetArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -339,6 +390,8 @@ struct PointArg {
 /// Arguments of `add_points`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AddPointsArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -349,6 +402,8 @@ struct AddPointsArgs {
 /// Arguments of `move_point`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct MovePointArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -363,6 +418,8 @@ struct MovePointArgs {
 /// Arguments of `remove_point`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RemovePointArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -412,6 +469,8 @@ impl From<ColourMetricArg> for ColourMetric {
 /// Arguments of `auto_trace`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AutoTraceArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset whose colour is followed: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -435,6 +494,8 @@ struct AutoTraceArgs {
 /// Arguments of `set_trace_settings`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SetTraceSettingsArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -483,6 +544,8 @@ enum ZoneShapeArg {
 /// Arguments of `add_zone`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AddZoneArgs {
+    #[serde(flatten)]
+    target: Target,
     /// The dataset: its index (from 0) or its exact name.
     #[schemars(with = "DatasetSchema")]
     dataset: Value,
@@ -583,6 +646,8 @@ impl AddZoneArgs {
 /// Arguments of `set_metadata`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SetMetadataArgs {
+    #[serde(flatten)]
+    target: Target,
     /// Fields to set, all or none: `paper` (LiterArthur paper key or folder), `page` (PDF page
     /// index), `source` (`main` or `si`), `figure` (e.g. "Fig. 3"), `record_type` (`gvalue`,
     /// `rate`, `beam` or `amount`), `x_condition` (`dose`, `dose_rate`, `dpp`, `pulse_length`,
@@ -716,8 +781,8 @@ impl DigiplotMcp {
         self.executor.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn apply(&self, op: Operation) -> Result<String, String> {
-        to_text(&self.exec().apply(op)?)
+    fn apply(&self, project: Option<&Path>, op: Operation) -> Result<String, String> {
+        to_text(&self.exec().apply(project, op)?)
     }
 
     #[tool(
@@ -725,8 +790,9 @@ impl DigiplotMcp {
                        image) and make it the current Project; returns its state. Opening the \
                        current Project again reloads it from disk when project.json changed \
                        there (the undo history is then dropped). In Live mode the window shows \
-                       it in a tab (the active one if it is empty, else a new one; the tab \
-                       that already holds it, if open), so unsaved changes are never replaced.",
+                       it in a tab and makes that the active tab (the active one if it is \
+                       empty, else a new one; the tab that already holds it, if open), so \
+                       unsaved changes are never replaced.",
         annotations(read_only_hint = false)
     )]
     fn open_project(&self, Parameters(a): Parameters<OpenProjectArgs>) -> Result<String, String> {
@@ -749,14 +815,27 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "The current Project: folder, image size, Crop region, Calibration \
+        description = "List the Projects that can be named as `project`: in Live mode the window's \
+                       tabs that hold one, in order, in Headless mode the Projects this server \
+                       opened. Each has its `folder`, `name`, `active` (the tab the other tools \
+                       act on when `project` is left out; Headless: the current Project) and \
+                       `dirty` (unsaved changes; never set in Headless mode, which saves at \
+                       once). A tab with no Project (the Start page) is not listed.",
+        annotations(read_only_hint = true)
+    )]
+    fn list_tabs(&self) -> Result<String, String> {
+        to_text(&json!({ "tabs": self.exec().list_tabs()? }))
+    }
+
+    #[tool(
+        description = "The current Project (or the one named by `project`): folder, image size, Crop region, Calibration \
                        (`complete`, what is `missing`, any `problem`), datasets with their \
                        colour and points (pixel px/py and, once the Calibration is complete, \
                        data values x/y), metadata, and whether undo/redo are available.",
         annotations(read_only_hint = true)
     )]
-    fn project_state(&self) -> Result<String, String> {
-        to_text(&self.exec().state()?)
+    fn project_state(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+        to_text(&self.exec().state(a.path())?)
     }
 
     #[tool(
@@ -777,6 +856,7 @@ impl DigiplotMcp {
             zoom: a.zoom,
             max_size: a.max_size,
             zones_of: a.zones_of.map(dataset_ref).transpose()?,
+            project: a.target.buf(),
         };
         let view = self.exec().view(request)?;
         let data = base64::engine::general_purpose::STANDARD.encode(&view.png);
@@ -811,7 +891,7 @@ impl DigiplotMcp {
                 );
             }
         };
-        self.apply(op)
+        self.apply(a.target.path(), op)
     }
 
     #[tool(
@@ -825,7 +905,7 @@ impl DigiplotMcp {
     )]
     fn detect_axes(&self, Parameters(a): Parameters<RegionArgs>) -> Result<String, String> {
         let region = region(a.region)?;
-        to_text(&self.exec().detect_axes(region)?)
+        to_text(&self.exec().detect_axes(a.target.path(), region)?)
     }
 
     #[tool(
@@ -841,15 +921,18 @@ impl DigiplotMcp {
         &self,
         Parameters(a): Parameters<SetCalibrationArgs>,
     ) -> Result<String, String> {
-        self.apply(Operation::SetCalibration {
-            x1: a.x1.into(),
-            x2: a.x2.into(),
-            y1: a.y1.into(),
-            y2: a.y2.into(),
-            x_scale: a.x_scale.map(Into::into),
-            y_scale: a.y_scale.map(Into::into),
-            rotation_correction: a.rotation_correction,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::SetCalibration {
+                x1: a.x1.into(),
+                x2: a.x2.into(),
+                y1: a.y1.into(),
+                y2: a.y2.into(),
+                x_scale: a.x_scale.map(Into::into),
+                y_scale: a.y_scale.map(Into::into),
+                rotation_correction: a.rotation_correction,
+            },
+        )
     }
 
     #[tool(
@@ -862,7 +945,10 @@ impl DigiplotMcp {
         &self,
         Parameters(a): Parameters<RotationArgs>,
     ) -> Result<String, String> {
-        self.apply(Operation::SetRotationCorrection { on: a.on })
+        self.apply(
+            a.target.path(),
+            Operation::SetRotationCorrection { on: a.on },
+        )
     }
 
     #[tool(
@@ -874,10 +960,13 @@ impl DigiplotMcp {
     )]
     fn add_dataset(&self, Parameters(a): Parameters<AddDatasetArgs>) -> Result<String, String> {
         let colour = a.colour.map(colour).transpose()?;
-        self.apply(Operation::AddDataset {
-            name: a.name,
-            colour,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::AddDataset {
+                name: a.name,
+                colour,
+            },
+        )
     }
 
     #[tool(
@@ -888,10 +977,13 @@ impl DigiplotMcp {
         &self,
         Parameters(a): Parameters<RenameDatasetArgs>,
     ) -> Result<String, String> {
-        self.apply(Operation::RenameDataset {
-            dataset: dataset_ref(a.dataset)?,
-            name: a.name,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::RenameDataset {
+                dataset: dataset_ref(a.dataset)?,
+                name: a.name,
+            },
+        )
     }
 
     #[tool(
@@ -903,10 +995,13 @@ impl DigiplotMcp {
         &self,
         Parameters(a): Parameters<RecolourDatasetArgs>,
     ) -> Result<String, String> {
-        self.apply(Operation::RecolourDataset {
-            dataset: dataset_ref(a.dataset)?,
-            colour: colour(a.colour)?,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::RecolourDataset {
+                dataset: dataset_ref(a.dataset)?,
+                colour: colour(a.colour)?,
+            },
+        )
     }
 
     #[tool(
@@ -915,9 +1010,12 @@ impl DigiplotMcp {
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     fn remove_dataset(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
-        self.apply(Operation::RemoveDataset {
-            dataset: dataset_ref(a.dataset)?,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::RemoveDataset {
+                dataset: dataset_ref(a.dataset)?,
+            },
+        )
     }
 
     #[tool(
@@ -929,7 +1027,7 @@ impl DigiplotMcp {
     )]
     fn image_colours(&self, Parameters(a): Parameters<RegionArgs>) -> Result<String, String> {
         let region = region(a.region)?;
-        let colours = self.exec().image_colours(region)?;
+        let colours = self.exec().image_colours(a.target.path(), region)?;
         let list: Vec<Value> = colours
             .iter()
             .map(|c| json!({"hex": format_hex(*c), "rgb": c}))
@@ -944,14 +1042,17 @@ impl DigiplotMcp {
         annotations(read_only_hint = false)
     )]
     fn add_points(&self, Parameters(a): Parameters<AddPointsArgs>) -> Result<String, String> {
-        self.apply(Operation::AddPoints {
-            dataset: dataset_ref(a.dataset)?,
-            points: a
-                .points
-                .iter()
-                .map(|p| Point { px: p.px, py: p.py })
-                .collect(),
-        })
+        self.apply(
+            a.target.path(),
+            Operation::AddPoints {
+                dataset: dataset_ref(a.dataset)?,
+                points: a
+                    .points
+                    .iter()
+                    .map(|p| Point { px: p.px, py: p.py })
+                    .collect(),
+            },
+        )
     }
 
     #[tool(
@@ -960,12 +1061,15 @@ impl DigiplotMcp {
         annotations(read_only_hint = false)
     )]
     fn move_point(&self, Parameters(a): Parameters<MovePointArgs>) -> Result<String, String> {
-        self.apply(Operation::MovePoint {
-            dataset: dataset_ref(a.dataset)?,
-            point: a.point,
-            px: a.px,
-            py: a.py,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::MovePoint {
+                dataset: dataset_ref(a.dataset)?,
+                point: a.point,
+                px: a.px,
+                py: a.py,
+            },
+        )
     }
 
     #[tool(
@@ -974,10 +1078,13 @@ impl DigiplotMcp {
         annotations(read_only_hint = false)
     )]
     fn remove_point(&self, Parameters(a): Parameters<RemovePointArgs>) -> Result<String, String> {
-        self.apply(Operation::RemovePoint {
-            dataset: dataset_ref(a.dataset)?,
-            point: a.point,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::RemovePoint {
+                dataset: dataset_ref(a.dataset)?,
+                point: a.point,
+            },
+        )
     }
 
     #[tool(
@@ -994,14 +1101,17 @@ impl DigiplotMcp {
         annotations(read_only_hint = false)
     )]
     fn auto_trace(&self, Parameters(a): Parameters<AutoTraceArgs>) -> Result<String, String> {
-        self.apply(Operation::AutoTrace {
-            dataset: dataset_ref(a.dataset)?,
-            kind: a.kind.into(),
-            n: a.n,
-            metric: a.metric.map(Into::into),
-            tolerance: a.tolerance,
-            replace: a.replace.unwrap_or(false),
-        })
+        self.apply(
+            a.target.path(),
+            Operation::AutoTrace {
+                dataset: dataset_ref(a.dataset)?,
+                kind: a.kind.into(),
+                n: a.n,
+                metric: a.metric.map(Into::into),
+                tolerance: a.tolerance,
+                replace: a.replace.unwrap_or(false),
+            },
+        )
     }
 
     #[tool(
@@ -1012,11 +1122,14 @@ impl DigiplotMcp {
         &self,
         Parameters(a): Parameters<SetTraceSettingsArgs>,
     ) -> Result<String, String> {
-        self.apply(Operation::SetTraceSettings {
-            dataset: dataset_ref(a.dataset)?,
-            metric: a.metric.map(Into::into),
-            tolerance: a.tolerance,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::SetTraceSettings {
+                dataset: dataset_ref(a.dataset)?,
+                metric: a.metric.map(Into::into),
+                tolerance: a.tolerance,
+            },
+        )
     }
 
     #[tool(
@@ -1032,11 +1145,14 @@ impl DigiplotMcp {
     )]
     fn add_zone(&self, Parameters(a): Parameters<AddZoneArgs>) -> Result<String, String> {
         let shape = a.shape()?;
-        self.apply(Operation::AddZone {
-            dataset: dataset_ref(a.dataset)?,
-            mode: a.mode.into(),
-            shape,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::AddZone {
+                dataset: dataset_ref(a.dataset)?,
+                mode: a.mode.into(),
+                shape,
+            },
+        )
     }
 
     #[tool(
@@ -1045,9 +1161,12 @@ impl DigiplotMcp {
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     fn clear_zones(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
-        self.apply(Operation::ClearZones {
-            dataset: dataset_ref(a.dataset)?,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::ClearZones {
+                dataset: dataset_ref(a.dataset)?,
+            },
+        )
     }
 
     #[tool(
@@ -1057,20 +1176,23 @@ impl DigiplotMcp {
         annotations(read_only_hint = false)
     )]
     fn set_metadata(&self, Parameters(a): Parameters<SetMetadataArgs>) -> Result<String, String> {
-        self.apply(Operation::SetMetadata {
-            fields: metadata_fields(a.fields)?,
-        })
+        self.apply(
+            a.target.path(),
+            Operation::SetMetadata {
+                fields: metadata_fields(a.fields)?,
+            },
+        )
     }
 
     #[tool(
-        description = "Undo the last change of the current Project, as Ctrl+Z does. Headless \
+        description = "Undo the last change of the current Project (or the one named by `project`), as Ctrl+Z does. Headless \
                        mode saves the result at once; in Live mode it is the window's last \
                        change, whoever made it, and stays unsaved until save. Fails when there \
                        is nothing to undo.",
         annotations(read_only_hint = false)
     )]
-    fn undo(&self) -> Result<String, String> {
-        to_text(&self.exec().undo()?)
+    fn undo(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+        to_text(&self.exec().undo(a.path())?)
     }
 
     #[tool(
@@ -1079,8 +1201,8 @@ impl DigiplotMcp {
                        until save. Fails when there is nothing to redo.",
         annotations(read_only_hint = false)
     )]
-    fn redo(&self) -> Result<String, String> {
-        to_text(&self.exec().redo()?)
+    fn redo(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+        to_text(&self.exec().redo(a.path())?)
     }
 
     #[tool(
@@ -1091,8 +1213,8 @@ impl DigiplotMcp {
                        does.",
         annotations(read_only_hint = false)
     )]
-    fn save(&self) -> Result<String, String> {
-        to_text(&self.exec().save()?)
+    fn save(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
+        to_text(&self.exec().save(a.path())?)
     }
 
     #[tool(
@@ -1106,10 +1228,13 @@ impl DigiplotMcp {
                        `verified` is set; never set it yourself.",
         annotations(read_only_hint = false)
     )]
-    fn export(&self) -> Result<String, String> {
+    fn export(&self, Parameters(a): Parameters<Target>) -> Result<String, String> {
         let mut exec = self.exec();
-        let exported = exec.export()?;
-        let notes = exec.state().map(|i| export_notes(&i)).unwrap_or_default();
+        let exported = exec.export(a.path())?;
+        let notes = exec
+            .state(a.path())
+            .map(|i| export_notes(&i))
+            .unwrap_or_default();
         let mut out = serde_json::to_value(&exported)
             .map_err(|e| format!("cannot serialise the result: {e}"))?;
         if let Value::Object(map) = &mut out {
@@ -1175,6 +1300,7 @@ mod tests {
                 "detect_axes",
                 "export",
                 "image_colours",
+                "list_tabs",
                 "move_point",
                 "new_project",
                 "open_project",
@@ -1261,6 +1387,8 @@ mod tests {
         assert!(!live.contains("saved to project.json at once"), "{live}");
         assert!(
             live.contains("127.0.0.1:7995")
+                && live.contains("list_tabs")
+                && live.contains("`project`")
                 && live.contains("Ctrl+Z")
                 && live.contains("`digiplot --control 7995`"),
             "{live}"

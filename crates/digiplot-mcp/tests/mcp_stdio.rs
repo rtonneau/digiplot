@@ -265,6 +265,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "detect_axes",
             "export",
             "image_colours",
+            "list_tabs",
             "move_point",
             "new_project",
             "open_project",
@@ -290,6 +291,22 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "{t}"
         );
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+        // Every tool that works on a Project takes the optional `project`; none requires it.
+        let name = t["name"].as_str().unwrap();
+        let takes_project = t["inputSchema"]["properties"].get("project").is_some();
+        let on_a_project = !matches!(name, "list_tabs" | "new_project" | "open_project");
+        assert_eq!(takes_project, on_a_project, "{t}");
+        let required = t["inputSchema"]["required"].as_array();
+        assert!(
+            required.is_none_or(|r| !r.iter().any(|n| n == "project")),
+            "{t}"
+        );
+        // The descriptions are one line of single-spaced text (no continuation indent).
+        assert!(
+            !t["description"].as_str().unwrap().contains("  "),
+            "{name}: {}",
+            t["description"]
+        );
     }
 
     // Nothing open yet.
@@ -727,8 +744,70 @@ fn opens_the_project_given_at_start() {
 }
 
 #[test]
+fn headless_lists_the_opened_projects_and_acts_on_a_named_one() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fig2.png");
+    write_plot(&image);
+    let other_image = dir.path().join("fig3.png");
+    write_plot(&other_image);
+
+    let mut c = Client::start();
+    c.handshake();
+    assert!(
+        c.call("list_tabs", json!({})).json()["tabs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let first = c
+        .call(
+            "new_project",
+            json!({"image": image.to_str().unwrap(), "parent": dir.path().to_str().unwrap()}),
+        )
+        .json();
+    let second = c
+        .call(
+            "new_project",
+            json!({"image": other_image.to_str().unwrap(), "parent": dir.path().to_str().unwrap()}),
+        )
+        .json();
+    let (first, second) = (
+        first["folder"].as_str().unwrap().to_string(),
+        second["folder"].as_str().unwrap().to_string(),
+    );
+    let tabs = c.call("list_tabs", json!({})).json();
+    let names: Vec<&str> = tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["fig2", "fig3"], "{tabs}");
+    assert_eq!(tabs["tabs"][1]["active"], true, "{tabs}");
+
+    // An Operation with `project` lands there; the current Project does not change.
+    c.call("add_dataset", json!({"name": "OH", "project": first}))
+        .json();
+    let state = c.call("project_state", json!({"project": first})).json();
+    assert_eq!(state["datasets"][0]["name"], "OH");
+    let current = c.call("project_state", json!({})).json();
+    assert_eq!(current["name"], "fig3");
+    assert!(current["datasets"].as_array().unwrap().is_empty());
+    let err = c.call(
+        "project_state",
+        json!({"project": dir.path().join("x.digiplot").to_str().unwrap()}),
+    );
+    assert!(
+        err.error().contains("no open tab holds") && err.text().contains(&second),
+        "{}",
+        err.text()
+    );
+    c.shutdown();
+}
+
+#[test]
 fn live_mode_forwards_the_tools_to_the_window() {
-    use digiplot_core::control::{Hello, ProjectInfo, Reply, Request, View, bind, serve};
+    use digiplot_core::control::{Hello, ProjectInfo, Reply, Request, TabInfo, View, bind, serve};
 
     // A stand-in window on an in-process Control port, with a Project that has unsaved changes.
     let mut history = digiplot_core::History::new(digiplot_core::Project::new("fig2"));
@@ -743,15 +822,40 @@ fn live_mode_forwards_the_tools_to_the_window() {
     let port = listener.local_addr().unwrap().port();
     serve(listener, move |request| match request {
         Request::Hello => Reply::Hello(Hello::this()),
-        Request::State => Reply::Project(Box::new(ProjectInfo {
-            unsaved: true,
-            ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history)
-        })),
+        Request::ListTabs => Reply::Tabs(vec![
+            TabInfo {
+                folder: "/w/fig2.digiplot".into(),
+                name: "fig2".into(),
+                active: true,
+                dirty: true,
+            },
+            TabInfo {
+                folder: "/w/other.digiplot".into(),
+                name: "other".into(),
+                active: false,
+                dirty: false,
+            },
+        ]),
+        // `project` is passed on to the window as it was given (made absolute); this stand-in
+        // knows one of the two tabs.
+        Request::State { project } => match project {
+            Some(p) if !p.ends_with("other.digiplot") && !p.ends_with("fig2.digiplot") => {
+                Reply::Error("no open tab holds that Project".into())
+            }
+            Some(p) if p.ends_with("other.digiplot") => {
+                let other = digiplot_core::History::new(digiplot_core::Project::new("other"));
+                Reply::Project(Box::new(ProjectInfo::new(&p, &other)))
+            }
+            _ => Reply::Project(Box::new(ProjectInfo {
+                unsaved: true,
+                ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history)
+            })),
+        },
         Request::View(view) => match View::render(history.project(), &image, view) {
             Ok(view) => Reply::View(view),
             Err(e) => Reply::Error(e),
         },
-        Request::Undo => Reply::Error("nothing to undo".into()),
+        Request::Undo { .. } => Reply::Error("nothing to undo".into()),
         other => Reply::Error(format!("not in this stand-in: {other:?}")),
     });
 
@@ -778,6 +882,20 @@ fn live_mode_forwards_the_tools_to_the_window() {
     assert_eq!(info["output_width"], 80);
     let err = c.call("undo", json!({}));
     assert_eq!(err.error(), "nothing to undo");
+
+    // list_tabs, and `project` reaching the window as an absolute folder.
+    let tabs = c.call("list_tabs", json!({})).json();
+    assert_eq!(tabs["tabs"][0]["name"], "fig2", "{tabs}");
+    assert_eq!(
+        (&tabs["tabs"][0]["active"], &tabs["tabs"][1]["dirty"]),
+        (&json!(true), &json!(false))
+    );
+    let other = c
+        .call("project_state", json!({"project": "/w/other.digiplot"}))
+        .json();
+    assert_eq!(other["name"], "other", "{other}");
+    let err = c.call("project_state", json!({"project": "/w/nowhere.digiplot"}));
+    assert_eq!(err.error(), "no open tab holds that Project");
     c.shutdown();
 }
 

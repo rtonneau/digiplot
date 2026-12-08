@@ -270,7 +270,6 @@ impl Tabs {
         self.tabs.get(index)
     }
 
-    #[cfg(test)]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut Tab> {
         self.tabs.get_mut(index)
     }
@@ -278,6 +277,15 @@ impl Tabs {
     /// The tab with `id`, if it is still open: what a dialog that began on one tab acts on.
     pub fn by_id_mut(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The Crop region of tab `id` changed while another tab was shown: have the tab framed
+    /// again when it is shown (`App::sync_view` fits only a view the user has not zoomed or
+    /// panned, so a view they did move would keep the old region).
+    pub fn frame_when_shown(&mut self, id: u64) {
+        if let Some(s) = self.by_id_mut(id).and_then(|t| t.session.as_mut()) {
+            s.auto_fit = true;
+        }
     }
 
     /// The tab `id` is the active one: what a text field typed on that tab may still write to.
@@ -509,6 +517,26 @@ mod tests {
             .edit(|p| p.add_dataset("OH").map(|_| ()))
             .unwrap();
         assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn a_background_tab_whose_crop_changed_is_framed_again_when_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        tabs.open(project(dir.path(), "a"));
+        tabs.open(project(dir.path(), "b"));
+        let first = tabs.get(0).unwrap().id;
+        // The user zoomed or panned the first tab, which is no longer the shown one.
+        tabs.get_mut(0).unwrap().session.as_mut().unwrap().auto_fit = false;
+        tabs.frame_when_shown(first);
+        let fits = |tabs: &Tabs| tabs.get(0).unwrap().session.as_ref().unwrap().auto_fit;
+        assert!(fits(&tabs), "framed again when the user shows it");
+        // An unknown tab, or the Start page, is left alone.
+        tabs.frame_when_shown(999);
+        tabs.new_tab();
+        let empty = tabs.active().id;
+        tabs.frame_when_shown(empty);
+        assert!(tabs.active().is_empty());
     }
 
     #[test]

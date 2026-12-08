@@ -9,13 +9,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use digiplot_core::control::unknown_project;
 use digiplot_core::{
     CropRegion, DetectedAxes, History, IoError, OpOutcome, Operation, ProjectFile, RgbaImage,
     apply_with_image, detect_axes, image_colours,
 };
 
 use crate::tools::{
-    ExecResult, Executor, Exported, Mode, ProjectInfo, Saved, Step, View, ViewRequest,
+    ExecResult, Executor, Exported, Mode, ProjectInfo, Saved, Step, TabInfo, View, ViewRequest,
 };
 
 /// One open Project.
@@ -100,15 +101,40 @@ impl Headless {
         Self::default()
     }
 
-    fn session(&mut self) -> ExecResult<&mut Session> {
-        self.current
-            .as_ref()
-            .and_then(|k| self.sessions.get_mut(k))
-            .ok_or_else(|| {
-                "no Project is open: call new_project with an image, or open_project with a \
-                 Project folder (`<name>.digiplot`)"
-                    .to_string()
+    /// The Project in the folder `project` (it must be open here), else the current one.
+    fn session(&mut self, project: Option<&Path>) -> ExecResult<&mut Session> {
+        let Some(folder) = project else {
+            return self
+                .current
+                .as_ref()
+                .and_then(|k| self.sessions.get_mut(k))
+                .ok_or_else(|| {
+                    "no Project is open: call new_project with an image, or open_project with a \
+                     Project folder (`<name>.digiplot`)"
+                        .to_string()
+                });
+        };
+        let folder = absolute(folder);
+        let key = key(&folder);
+        if !self.sessions.contains_key(&key) {
+            return Err(unknown_project(&folder, &self.tabs()));
+        }
+        self.sessions
+            .get_mut(&key)
+            .ok_or_else(|| "the Project is no longer open".to_string())
+    }
+
+    /// The opened Projects, as a window lists its tabs: the current one is the active one.
+    fn tabs(&self) -> Vec<TabInfo> {
+        self.sessions
+            .iter()
+            .map(|(k, s)| TabInfo {
+                folder: s.file.folder().to_path_buf(),
+                name: s.history.project().name.clone(),
+                active: self.current.as_ref() == Some(k),
+                dirty: false,
             })
+            .collect()
     }
 
     fn make_current(
@@ -169,12 +195,16 @@ impl Executor for Headless {
         Ok(self.make_current(key, session, None))
     }
 
-    fn state(&mut self) -> ExecResult<ProjectInfo> {
-        Ok(self.session()?.info(None))
+    fn list_tabs(&mut self) -> ExecResult<Vec<TabInfo>> {
+        Ok(self.tabs())
     }
 
-    fn apply(&mut self, op: Operation) -> ExecResult<OpOutcome> {
-        let s = self.session()?;
+    fn state(&mut self, project: Option<&Path>) -> ExecResult<ProjectInfo> {
+        Ok(self.session(project)?.info(None))
+    }
+
+    fn apply(&mut self, project: Option<&Path>, op: Operation) -> ExecResult<OpOutcome> {
+        let s = self.session(project)?;
         let before = s.history.clone();
         let outcome =
             apply_with_image(&mut s.history, op, Some(&s.image)).map_err(|e| e.to_string())?;
@@ -185,22 +215,30 @@ impl Executor for Headless {
     }
 
     fn view(&mut self, request: ViewRequest) -> ExecResult<View> {
-        let s = self.session()?;
+        let s = self.session(request.project.as_deref())?;
         View::render(s.history.project(), &s.image, request)
     }
 
-    fn detect_axes(&mut self, region: Option<CropRegion>) -> ExecResult<DetectedAxes> {
-        let s = self.session()?;
+    fn detect_axes(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> ExecResult<DetectedAxes> {
+        let s = self.session(project)?;
         Ok(detect_axes(&s.image, region.or(s.history.project().crop)))
     }
 
-    fn image_colours(&mut self, region: Option<CropRegion>) -> ExecResult<Vec<[u8; 3]>> {
-        let s = self.session()?;
+    fn image_colours(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> ExecResult<Vec<[u8; 3]>> {
+        let s = self.session(project)?;
         Ok(image_colours(&s.image, region.or(s.history.project().crop)))
     }
 
-    fn undo(&mut self) -> ExecResult<Step> {
-        let s = self.session()?;
+    fn undo(&mut self, project: Option<&Path>) -> ExecResult<Step> {
+        let s = self.session(project)?;
         let before = s.history.clone();
         if !s.history.undo() {
             return Err("nothing to undo".into());
@@ -213,8 +251,8 @@ impl Executor for Headless {
         })
     }
 
-    fn redo(&mut self) -> ExecResult<Step> {
-        let s = self.session()?;
+    fn redo(&mut self, project: Option<&Path>) -> ExecResult<Step> {
+        let s = self.session(project)?;
         let before = s.history.clone();
         if !s.history.redo() {
             return Err("nothing to redo".into());
@@ -227,8 +265,8 @@ impl Executor for Headless {
         })
     }
 
-    fn save(&mut self) -> ExecResult<Saved> {
-        let s = self.session()?;
+    fn save(&mut self, project: Option<&Path>) -> ExecResult<Saved> {
+        let s = self.session(project)?;
         s.file.save_checked(s.history.project()).map_err(refusal)?;
         Ok(Saved {
             message: "project.json saved (in Headless mode every change is saved at once)".into(),
@@ -236,8 +274,8 @@ impl Executor for Headless {
         })
     }
 
-    fn export(&mut self) -> ExecResult<Exported> {
-        let s = self.session()?;
+    fn export(&mut self, project: Option<&Path>) -> ExecResult<Exported> {
+        let s = self.session(project)?;
         // An Export of what this server holds, while project.json says something else, would
         // be evidence of a Project nobody sees: refuse like a save.
         if s.file.changed_on_disk().map_err(|e| e.to_string())? {
@@ -270,10 +308,13 @@ mod tests {
     }
 
     fn add(h: &mut Headless, name: &str) -> ExecResult<OpOutcome> {
-        h.apply(Operation::AddDataset {
-            name: name.into(),
-            colour: None,
-        })
+        h.apply(
+            None,
+            Operation::AddDataset {
+                name: name.into(),
+                colour: None,
+            },
+        )
     }
 
     fn on_disk(folder: &Path) -> digiplot_core::Project {
@@ -283,7 +324,7 @@ mod tests {
     #[test]
     fn nothing_open_is_a_readable_error() {
         let mut h = Headless::new();
-        let err = h.state().unwrap_err();
+        let err = h.state(None).unwrap_err();
         assert!(
             err.contains("new_project") && err.contains("open_project"),
             "{err}"
@@ -293,7 +334,7 @@ mod tests {
                 .unwrap_err()
                 .contains("no Project is open")
         );
-        assert!(h.undo().is_err() && h.export().is_err());
+        assert!(h.undo(None).is_err() && h.export(None).is_err());
     }
 
     #[test]
@@ -309,13 +350,13 @@ mod tests {
 
         add(&mut h, "OH").unwrap();
         assert_eq!(on_disk(&info.folder).datasets.len(), 1);
-        h.undo().unwrap();
+        h.undo(None).unwrap();
         assert!(on_disk(&info.folder).datasets.is_empty());
-        let step = h.redo().unwrap();
+        let step = h.redo(None).unwrap();
         assert!(step.can_undo && !step.can_redo);
         assert_eq!(on_disk(&info.folder).datasets.len(), 1);
-        assert_eq!(h.redo().unwrap_err(), "nothing to redo");
-        h.save().unwrap();
+        assert_eq!(h.redo(None).unwrap_err(), "nothing to redo");
+        h.save(None).unwrap();
     }
 
     #[test]
@@ -333,9 +374,9 @@ mod tests {
 
         for err in [
             add(&mut h, "H2O2").unwrap_err(),
-            h.undo().unwrap_err(),
-            h.save().unwrap_err(),
-            h.export().unwrap_err(),
+            h.undo(None).unwrap_err(),
+            h.save(None).unwrap_err(),
+            h.export(None).unwrap_err(),
         ] {
             assert!(err.contains("changed on disk"), "{err}");
             assert!(err.contains("Live mode"), "{err}");
@@ -343,7 +384,7 @@ mod tests {
         }
         assert_eq!(std::fs::read(folder.join("project.json")).unwrap(), bytes);
         // Memory rolled back too: only `OH`, and the undo step of `OH` still there.
-        let state = h.state().unwrap().state;
+        let state = h.state(None).unwrap().state;
         assert_eq!(state.datasets.len(), 1);
         assert!(state.can_undo);
 
@@ -367,6 +408,59 @@ mod tests {
     }
 
     #[test]
+    fn a_named_project_is_acted_on_without_becoming_current_and_an_unknown_one_lists_them() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        let first = h.new_project(&img, dir.path()).unwrap().folder;
+        let other = tempfile::tempdir().unwrap();
+        let second_image = other.path().join("second.png");
+        std::fs::copy(&img, &second_image).unwrap();
+        let second = h.new_project(&second_image, other.path()).unwrap().folder;
+
+        let tabs = h.list_tabs().unwrap();
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs.iter().all(|t| !t.dirty));
+        let active: Vec<&str> = tabs
+            .iter()
+            .filter(|t| t.active)
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(active, ["second"], "the current Project is the active one");
+
+        // An Operation on the other Project is saved there, and the current one is untouched.
+        h.apply(
+            Some(&first),
+            Operation::AddDataset {
+                name: "OH".into(),
+                colour: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(on_disk(&first).datasets.len(), 1);
+        assert!(on_disk(&second).datasets.is_empty());
+        assert_eq!(h.state(Some(&first)).unwrap().state.datasets.len(), 1);
+        assert!(h.state(None).unwrap().state.datasets.is_empty());
+        assert!(
+            h.list_tabs()
+                .unwrap()
+                .iter()
+                .any(|t| t.active && t.name == "second")
+        );
+        h.undo(Some(&first)).unwrap();
+        assert!(on_disk(&first).datasets.is_empty());
+
+        let nowhere = dir.path().join("nowhere.digiplot");
+        let err = h.state(Some(&nowhere)).unwrap_err();
+        assert!(
+            err.contains("nowhere.digiplot")
+                && err.contains(&first.display().to_string())
+                && err.contains("active"),
+            "{err}"
+        );
+        assert!(h.export(Some(&nowhere)).is_err());
+    }
+
+    #[test]
     fn new_project_over_an_existing_folder_points_to_open_project() {
         let (dir, img) = image();
         let mut h = Headless::new();
@@ -383,9 +477,9 @@ mod tests {
         let view = h.view(ViewRequest::default()).unwrap();
         assert_eq!(&view.png[1..4], b"PNG");
         assert_eq!((view.info.width, view.info.height), (200, 100));
-        let colours = h.image_colours(None).unwrap();
+        let colours = h.image_colours(None, None).unwrap();
         assert_eq!(colours.first(), Some(&[230, 25, 75]));
-        let axes = h.detect_axes(None).unwrap();
+        let axes = h.detect_axes(None, None).unwrap();
         assert!(axes.x_axis.is_none());
         let err = h
             .view(ViewRequest {
@@ -402,20 +496,26 @@ mod tests {
         let (dir, img) = image();
         let mut h = Headless::new();
         let folder = h.new_project(&img, dir.path()).unwrap().folder;
-        h.apply(Operation::AddDataset {
-            name: "blob".into(),
-            colour: Some(digiplot_core::ColourSpec::Hex("#e6194b".into())),
-        })
+        h.apply(
+            None,
+            Operation::AddDataset {
+                name: "blob".into(),
+                colour: Some(digiplot_core::ColourSpec::Hex("#e6194b".into())),
+            },
+        )
         .unwrap();
         let trace = |h: &mut Headless| {
-            h.apply(Operation::AutoTrace {
-                dataset: "blob".into(),
-                kind: digiplot_core::TraceKind::Markers,
-                n: None,
-                metric: None,
-                tolerance: None,
-                replace: true,
-            })
+            h.apply(
+                None,
+                Operation::AutoTrace {
+                    dataset: "blob".into(),
+                    kind: digiplot_core::TraceKind::Markers,
+                    n: None,
+                    metric: None,
+                    tolerance: None,
+                    replace: true,
+                },
+            )
         };
         // The block sits at x 20..40: excluded, nothing is found; erased, it is found again.
         let zone = |mode| Operation::AddZone {
@@ -428,11 +528,11 @@ mod tests {
                 height: 100.0,
             },
         };
-        h.apply(zone(ZoneMode::Exclude)).unwrap();
+        h.apply(None, zone(ZoneMode::Exclude)).unwrap();
         assert_eq!(on_disk(&folder).datasets[0].zones.len(), 1, "saved at once");
         let err = trace(&mut h).unwrap_err();
         assert!(err.contains("found no"), "{err}");
-        h.apply(zone(ZoneMode::Erase)).unwrap();
+        h.apply(None, zone(ZoneMode::Erase)).unwrap();
         assert_eq!(trace(&mut h).unwrap().new_points, [0]);
         // The view tints the zones of the dataset asked for.
         let plain = h.view(ViewRequest::default()).unwrap();
@@ -449,10 +549,10 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("nope"), "{err}");
         // Undo takes the last stamp back, and the file follows.
-        h.undo().unwrap();
-        h.undo().unwrap();
+        h.undo(None).unwrap();
+        h.undo(None).unwrap();
         assert_eq!(on_disk(&folder).datasets[0].zones.len(), 1);
-        h.apply(Operation::ClearZones { dataset: 0.into() })
+        h.apply(None, Operation::ClearZones { dataset: 0.into() })
             .unwrap();
         assert!(on_disk(&folder).datasets[0].zones.is_empty());
     }
@@ -462,44 +562,56 @@ mod tests {
         let (dir, img) = image();
         let mut h = Headless::new();
         h.new_project(&img, dir.path()).unwrap();
-        h.apply(Operation::AddDataset {
-            name: "blob".into(),
-            colour: Some(digiplot_core::ColourSpec::Hex("#e6194b".into())),
-        })
+        h.apply(
+            None,
+            Operation::AddDataset {
+                name: "blob".into(),
+                colour: Some(digiplot_core::ColourSpec::Hex("#e6194b".into())),
+            },
+        )
         .unwrap();
         let o = h
-            .apply(Operation::AutoTrace {
-                dataset: 0.into(),
-                kind: digiplot_core::TraceKind::Markers,
-                n: None,
-                metric: None,
-                tolerance: None,
-                replace: false,
-            })
+            .apply(
+                None,
+                Operation::AutoTrace {
+                    dataset: 0.into(),
+                    kind: digiplot_core::TraceKind::Markers,
+                    n: None,
+                    metric: None,
+                    tolerance: None,
+                    replace: false,
+                },
+            )
             .unwrap();
         assert_eq!(o.new_points, [0]);
         // No Calibration yet: the export is refused with the reason.
-        assert!(h.export().unwrap_err().contains("cannot export"));
+        assert!(h.export(None).unwrap_err().contains("cannot export"));
         let p = |px, py, value| CalibrationPoint { px, py, value };
-        h.apply(Operation::SetCalibration {
-            x1: p(0.0, 100.0, 0.0),
-            x2: p(200.0, 100.0, 2.0),
-            y1: p(0.0, 100.0, 0.0),
-            y2: p(0.0, 0.0, 1.0),
-            x_scale: None,
-            y_scale: None,
-            rotation_correction: None,
-        })
+        h.apply(
+            None,
+            Operation::SetCalibration {
+                x1: p(0.0, 100.0, 0.0),
+                x2: p(200.0, 100.0, 2.0),
+                y1: p(0.0, 100.0, 0.0),
+                y2: p(0.0, 0.0, 1.0),
+                x_scale: None,
+                y_scale: None,
+                rotation_correction: None,
+            },
+        )
         .unwrap();
-        h.apply(Operation::AddPoints {
-            dataset: 0.into(),
-            points: vec![Point {
-                px: 100.0,
-                py: 50.0,
-            }],
-        })
+        h.apply(
+            None,
+            Operation::AddPoints {
+                dataset: 0.into(),
+                points: vec![Point {
+                    px: 100.0,
+                    py: 50.0,
+                }],
+            },
+        )
         .unwrap();
-        let e = h.export().unwrap();
+        let e = h.export(None).unwrap();
         assert!(e.export.is_file() && e.overlay.is_file());
         assert!(
             e.digitise_command

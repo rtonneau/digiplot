@@ -4,19 +4,22 @@
 //! [`dispatch`] is Slint-free, so it is unit-tested without a window. `main.rs` binds the port,
 //! and its listener thread hands each request to the UI thread (`slint::invoke_from_event_loop`),
 //! which runs [`dispatch`] on the window's tabs, follows the [`Change`], refreshes the window and
-//! sends the reply back. A request acts on the active tab's Project (an empty tab, the Start page,
-//! has none). A change goes through that tab's History exactly as a user's edit: one undo step
-//! that Ctrl+Z takes back, and the Project is unsaved until the agent's `save` or the user's Save.
-//! Opening a Project is opening a tab, as the user's Open does: it fills the active tab when that
-//! is empty, else a new tab, and a Project that is open already just becomes the active tab, so no
-//! unsaved work is ever replaced. Nothing here writes over a `project.json` changed on disk:
-//! such a request is refused with a message for the agent.
+//! sends the reply back. A request acts on the Project of the tab it names (`project`, a Project
+//! folder), else on the active tab's (an empty tab, the Start page, has none). A request on a
+//! background tab goes to that tab's History without showing it; a folder no tab holds is an error
+//! that lists the open tabs. A change goes through the tab's History exactly as a user's edit: one
+//! undo step that Ctrl+Z takes back (once the tab is shown), and the Project is unsaved until the
+//! agent's `save` or the user's Save. Opening a Project is opening a tab, as the user's Open does:
+//! it fills the active tab when that is empty, else a new tab, and a Project that is open already
+//! just becomes the active tab, so no unsaved work is ever replaced. Nothing here writes over a
+//! `project.json` changed on disk: such a request is refused with a message for the agent.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use digiplot_core::control::{
-    DEFAULT_PORT, Exported, Hello, ProjectInfo, Reply, Request, Saved, Step, View,
+    DEFAULT_PORT, Exported, Hello, ProjectInfo, Reply, Request, Saved, Step, TabInfo, View,
+    unknown_project,
 };
 use digiplot_core::{
     IoError, Operation, Project, ProjectFile, apply_with_image, detect_axes, image_colours,
@@ -29,9 +32,13 @@ use crate::tabs::{Session, Tabs, absolute};
 pub enum Change {
     /// Nothing in the Project: a query, a save or an export, a refused or no-op request.
     None,
-    /// One History step (an Operation, an undo or a redo) of the active tab, and which parts it
-    /// touched.
-    Edited { crop: bool, calibration: bool },
+    /// One History step (an Operation, an undo or a redo) of the tab with this id, which may be a
+    /// background tab, and which parts it touched.
+    Edited {
+        tab: u64,
+        crop: bool,
+        calibration: bool,
+    },
     /// Another tab is the active one now (a Project that was open already): show it as the user
     /// does when switching to it.
     Switched,
@@ -64,45 +71,105 @@ impl Handled {
 }
 
 const NO_PROJECT: &str = "the digiplot window has no Project open in its active tab: call \
-    open_project with a Project folder or new_project with an image (or ask the user to open one)";
+    open_project with a Project folder or new_project with an image (or ask the user to open one), \
+    or name an open tab with `project` (list_tabs shows them)";
 
-/// Run one request on the window's tabs: on the Project of the active tab (an error when it is
-/// empty), or, for opening a Project, on the list of tabs.
+/// Run one request on the window's tabs: on the Project of the tab it names, else of the active
+/// tab (an error when that is empty), or, for opening a Project, on the list of tabs.
 pub fn dispatch(tabs: &mut Tabs, request: Request) -> Handled {
     match request {
         Request::Hello => Handled::reply(Reply::Hello(Hello::this())),
         Request::OpenProject { folder } => open_project(tabs, &folder),
         Request::NewProject { image, parent } => new_project(tabs, &image, &parent),
-        Request::State => with(tabs, |s| {
+        Request::ListTabs => Handled::reply(Reply::Tabs(list_tabs(tabs))),
+        Request::State { project } => with(tabs, project.as_deref(), |s, _| {
             Handled::reply(Reply::Project(Box::new(info(s, None))))
         }),
-        Request::Apply { op } => with(tabs, |s| apply(s, op)),
-        Request::View(request) => with(tabs, |s| {
-            match View::render(s.project(), &s.image, request) {
-                Ok(view) => Handled::reply(Reply::View(view)),
-                Err(e) => Handled::error(e),
-            }
-        }),
-        Request::DetectAxes { region } => with(tabs, |s| {
+        Request::Apply { op, project } => with(tabs, project.as_deref(), |s, at| apply(s, at, op)),
+        Request::View(request) => {
+            let project = request.project.clone();
+            with(tabs, project.as_deref(), |s, _| {
+                match View::render(s.project(), &s.image, request) {
+                    Ok(view) => Handled::reply(Reply::View(view)),
+                    Err(e) => Handled::error(e),
+                }
+            })
+        }
+        Request::DetectAxes { region, project } => with(tabs, project.as_deref(), |s, _| {
             let region = region.or(s.project().crop);
             Handled::reply(Reply::Axes(detect_axes(&s.image, region)))
         }),
-        Request::ImageColours { region } => with(tabs, |s| {
+        Request::ImageColours { region, project } => with(tabs, project.as_deref(), |s, _| {
             let region = region.or(s.project().crop);
             Handled::reply(Reply::Colours(image_colours(&s.image, region)))
         }),
-        Request::Undo => with(tabs, |s| step(s, true)),
-        Request::Redo => with(tabs, |s| step(s, false)),
-        Request::Save => with(tabs, save),
-        Request::Export => with(tabs, |s| export(s)),
+        Request::Undo { project } => with(tabs, project.as_deref(), |s, at| step(s, at, true)),
+        Request::Redo { project } => with(tabs, project.as_deref(), |s, at| step(s, at, false)),
+        Request::Save { project } => with(tabs, project.as_deref(), |s, _| save(s)),
+        Request::Export { project } => with(tabs, project.as_deref(), |s, _| export(s)),
     }
 }
 
-/// Run `f` on the Project of the active tab.
-fn with(tabs: &mut Tabs, f: impl FnOnce(&mut Session) -> Handled) -> Handled {
-    match tabs.session_mut() {
-        Some(s) => f(s),
+/// The tab a request acts on.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// The tab's id, which stays the same when other tabs close.
+    id: u64,
+    /// It is the tab the user is on: only then does the window need to follow what was done.
+    active: bool,
+}
+
+/// Run `f` on the Project of the tab holding the folder `project`, else of the active tab.
+fn with(
+    tabs: &mut Tabs,
+    project: Option<&Path>,
+    f: impl FnOnce(&mut Session, Place) -> Handled,
+) -> Handled {
+    let index = match project {
+        None => tabs.active_index(),
+        Some(folder) => match tabs.find(folder) {
+            Some(index) => index,
+            None => return Handled::error(unknown_project(&absolute(folder), &list_tabs(tabs))),
+        },
+    };
+    let active = index == tabs.active_index();
+    let Some(tab) = tabs.get_mut(index) else {
+        return Handled::error(NO_PROJECT);
+    };
+    let id = tab.id;
+    match tab.session.as_mut() {
+        Some(s) => f(s, Place { id, active }),
         None => Handled::error(NO_PROJECT),
+    }
+}
+
+/// The tabs that hold a Project, in tab order (the Start page has nothing to act on).
+fn list_tabs(tabs: &Tabs) -> Vec<TabInfo> {
+    let active = tabs.active_index();
+    tabs.iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let s = t.session.as_ref()?;
+            Some(TabInfo {
+                folder: absolute(s.folder()),
+                name: s.project().name.clone(),
+                active: i == active,
+                dirty: s.is_dirty(),
+            })
+        })
+        .collect()
+}
+
+/// How a status line says an agent act on a Project: with the undo hint when the user is on its
+/// tab, with the tab's name when it is in the background (Ctrl+Z acts on the tab shown).
+fn agent_status(s: &Session, at: Place, what: &str) -> String {
+    if at.active {
+        format!("Agent: {what}. Ctrl+Z undoes it.")
+    } else {
+        format!(
+            "Agent: {what}, in the background tab {}. Ctrl+Z undoes it once you show that tab.",
+            s.project().name
+        )
     }
 }
 
@@ -114,15 +181,16 @@ fn info(s: &Session, note: Option<String>) -> ProjectInfo {
     }
 }
 
-fn apply(s: &mut Session, op: Operation) -> Handled {
+fn apply(s: &mut Session, at: Place, op: Operation) -> Handled {
     let (crop, calibration) = (s.project().crop, s.project().calibration.clone());
     match apply_with_image(&mut s.history, op, Some(&s.image)) {
         Ok(outcome) if outcome.changed => Handled {
             change: Change::Edited {
+                tab: at.id,
                 crop: s.project().crop != crop,
                 calibration: s.project().calibration != calibration,
             },
-            status: Some(format!("Agent: {}. Ctrl+Z undoes it.", outcome.message)),
+            status: Some(agent_status(s, at, &outcome.message)),
             reply: Reply::Outcome(outcome),
         },
         Ok(outcome) => Handled::reply(Reply::Outcome(outcome)),
@@ -130,8 +198,8 @@ fn apply(s: &mut Session, op: Operation) -> Handled {
     }
 }
 
-/// Undo (`back`) or redo one step of the window's History, whoever made it.
-fn step(s: &mut Session, back: bool) -> Handled {
+/// Undo (`back`) or redo one step of the tab's History, whoever made it.
+fn step(s: &mut Session, at: Place, back: bool) -> Handled {
     let (crop, calibration) = (s.project().crop, s.project().calibration.clone());
     let done = if back {
         s.history.undo()
@@ -162,17 +230,19 @@ fn step(s: &mut Session, back: bool) -> Handled {
             can_redo: s.history.can_redo(),
         }),
         change: Change::Edited {
+            tab: at.id,
             crop: s.project().crop != crop,
             calibration: s.project().calibration != calibration,
         },
-        status: Some(
-            if back {
-                "Agent: undone. Ctrl+Y redoes it."
-            } else {
-                "Agent: redone. Ctrl+Z undoes it."
-            }
-            .into(),
-        ),
+        status: Some(match (back, at.active) {
+            (true, true) => "Agent: undone. Ctrl+Y redoes it.".into(),
+            (false, true) => "Agent: redone. Ctrl+Z undoes it.".into(),
+            (back, false) => format!(
+                "Agent: {} in the background tab {}.",
+                if back { "undone" } else { "redone" },
+                s.project().name
+            ),
+        }),
     }
 }
 
@@ -387,7 +457,7 @@ pub fn parse_command_line(args: impl IntoIterator<Item = OsString>) -> Result<Co
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use digiplot_core::control::{Remote, ViewRequest, bind, serve};
+    use digiplot_core::control::{Remote, TabInfo, ViewRequest, bind, serve};
     use digiplot_core::{CalibrationPoint, ColourSpec, CropRegion, RgbaImage, TraceKind};
 
     use super::*;
@@ -428,7 +498,20 @@ mod tests {
     }
 
     fn apply_op(op: Operation) -> Request {
-        Request::Apply { op }
+        Request::Apply { op, project: None }
+    }
+
+    /// The change of an edit of the active tab.
+    fn edited(tabs: &Tabs, crop: bool, calibration: bool) -> Change {
+        Change::Edited {
+            tab: tabs.active().id,
+            crop,
+            calibration,
+        }
+    }
+
+    fn state() -> Request {
+        Request::State { project: None }
     }
 
     fn add(name: &str) -> Request {
@@ -466,7 +549,7 @@ mod tests {
     #[test]
     fn without_a_project_requests_say_how_to_open_one_and_hello_answers() {
         let mut none = Tabs::new();
-        let err = error(dispatch(&mut none, Request::State));
+        let err = error(dispatch(&mut none, state()));
         assert!(
             err.contains("open_project") && err.contains("new_project"),
             "{err}"
@@ -485,13 +568,7 @@ mod tests {
         assert!(!s(&mut session).is_dirty());
 
         let handled = dispatch(&mut session, add("OH"));
-        assert_eq!(
-            handled.change,
-            Change::Edited {
-                crop: false,
-                calibration: false
-            }
-        );
+        assert_eq!(handled.change, edited(&session, false, false));
         assert!(handled.status.unwrap().contains("Ctrl+Z"));
         match handled.reply {
             Reply::Outcome(o) => assert!(o.changed && o.dataset == Some(0)),
@@ -501,7 +578,7 @@ mod tests {
             s(&mut session).is_dirty(),
             "the window's title gets its `*`"
         );
-        let state = dispatch(&mut session, Request::State);
+        let state = dispatch(&mut session, state());
         assert!(project_info(&state).unsaved);
         // Nothing written yet: the agent's edit is saved like a user's, by Save.
         assert!(on_disk(s(&mut session).folder()).datasets.is_empty());
@@ -524,13 +601,7 @@ mod tests {
                 height: 60.0,
             }),
         );
-        assert_eq!(
-            handled.change,
-            Change::Edited {
-                crop: true,
-                calibration: false
-            }
-        );
+        assert_eq!(handled.change, edited(&session, true, false));
         let handled = dispatch(
             &mut session,
             apply_op(Operation::SetAxisScales {
@@ -538,13 +609,7 @@ mod tests {
                 y_scale: None,
             }),
         );
-        assert_eq!(
-            handled.change,
-            Change::Edited {
-                crop: false,
-                calibration: true
-            }
-        );
+        assert_eq!(handled.change, edited(&session, false, true));
 
         // A no-op is no step and no change; a refusal leaves the History as it was.
         let before = s(&mut session).history.clone();
@@ -569,11 +634,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut session = window(dir.path());
         assert_eq!(
-            error(dispatch(&mut session, Request::Undo)),
+            error(dispatch(&mut session, Request::Undo { project: None })),
             "nothing to undo"
         );
         dispatch(&mut session, add("OH"));
-        let handled = dispatch(&mut session, Request::Undo);
+        let handled = dispatch(&mut session, Request::Undo { project: None });
         assert!(matches!(handled.change, Change::Edited { .. }));
         match handled.reply {
             Reply::Step(step) => {
@@ -586,14 +651,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match dispatch(&mut session, Request::Redo).reply {
+        match dispatch(&mut session, Request::Redo { project: None }).reply {
             Reply::Step(step) => {
                 assert!(step.message.contains("not saved yet"), "{}", step.message)
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            error(dispatch(&mut session, Request::Redo)),
+            error(dispatch(&mut session, Request::Redo { project: None })),
             "nothing to redo"
         );
         assert_eq!(s(&mut session).project().datasets.len(), 1);
@@ -605,7 +670,7 @@ mod tests {
         let mut session = window(dir.path());
         let folder = s(&mut session).folder().to_path_buf();
         dispatch(&mut session, add("OH"));
-        let handled = dispatch(&mut session, Request::Save);
+        let handled = dispatch(&mut session, Request::Save { project: None });
         assert!(handled.status.is_some());
         match handled.reply {
             Reply::Saved(saved) => assert!(saved.folder.is_absolute()),
@@ -620,7 +685,7 @@ mod tests {
         theirs.save(&folder).unwrap();
         let bytes = std::fs::read(folder.join("project.json")).unwrap();
         dispatch(&mut session, add("H2O2"));
-        let err = error(dispatch(&mut session, Request::Save));
+        let err = error(dispatch(&mut session, Request::Save { project: None }));
         assert!(
             err.contains("changed on disk") && err.contains("overwrite"),
             "{err}"
@@ -629,9 +694,9 @@ mod tests {
         assert!(s(&mut session).is_dirty(), "the window keeps its changes");
 
         // A clean window over a file changed on disk is told to reload, not to overwrite.
-        dispatch(&mut session, Request::Undo);
+        dispatch(&mut session, Request::Undo { project: None });
         assert!(!s(&mut session).is_dirty());
-        let err = error(dispatch(&mut session, Request::Save));
+        let err = error(dispatch(&mut session, Request::Save { project: None }));
         assert!(
             err.contains("open_project") && !err.contains("overwrite"),
             "{err}"
@@ -710,7 +775,7 @@ mod tests {
         assert_eq!(handled.change, Change::None);
 
         // Saved, then changed on disk by another writer: opening it again reloads that tab.
-        dispatch(&mut session, Request::Save);
+        dispatch(&mut session, Request::Save { project: None });
         let mut theirs = on_disk(&folder);
         theirs.add_dataset("theirs").unwrap();
         theirs.save(&folder).unwrap();
@@ -779,7 +844,7 @@ mod tests {
         assert!(tabs.get(1).unwrap().is_dirty() && !tabs.get(0).unwrap().is_dirty());
         // The user shows the first tab: requests follow.
         assert!(tabs.activate(0));
-        match dispatch(&mut tabs, Request::State).reply {
+        match dispatch(&mut tabs, state()).reply {
             Reply::Project(info) => assert!(info.state.datasets.is_empty() && !info.unsaved),
             other => panic!("{other:?}"),
         }
@@ -796,7 +861,7 @@ mod tests {
                 .name,
             "OH"
         );
-        let handled = dispatch(&mut tabs, Request::Undo);
+        let handled = dispatch(&mut tabs, Request::Undo { project: None });
         assert!(matches!(handled.reply, Reply::Step(_)));
         assert!(
             tabs.get(1).unwrap().is_dirty(),
@@ -810,7 +875,9 @@ mod tests {
             err.contains("no Project open") && err.contains("active tab"),
             "{err}"
         );
-        assert!(error(dispatch(&mut tabs, Request::Save)).contains("no Project open"));
+        assert!(
+            error(dispatch(&mut tabs, Request::Save { project: None })).contains("no Project open")
+        );
         // ... and opening a Project fills it, as it does for the user.
         let folder = tabs.get(0).unwrap().folder().unwrap().to_path_buf();
         let handled = dispatch(&mut tabs, Request::OpenProject { folder });
@@ -837,6 +904,282 @@ mod tests {
         );
     }
 
+    /// Two tabs, the second (index 1) active; returns their Project folders.
+    fn two_tabs(first: &Path, second: &Path) -> (Tabs, PathBuf, PathBuf) {
+        let mut tabs = window(first);
+        let a = s(&mut tabs).folder().to_path_buf();
+        let handled = dispatch(
+            &mut tabs,
+            Request::NewProject {
+                image: plot(second),
+                parent: second.to_path_buf(),
+            },
+        );
+        assert_eq!(handled.change, Change::Loaded, "{:?}", handled.reply);
+        let b = s(&mut tabs).folder().to_path_buf();
+        assert_eq!((tabs.len(), tabs.active_index()), (2, 1));
+        (tabs, a, b)
+    }
+
+    fn named(project: &Path, request: fn(Option<PathBuf>) -> Request) -> Request {
+        request(Some(project.to_path_buf()))
+    }
+
+    fn tab_list(tabs: &mut Tabs) -> Vec<TabInfo> {
+        match dispatch(tabs, Request::ListTabs).reply {
+            Reply::Tabs(list) => list,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_tabs_gives_folder_name_active_and_dirty_and_skips_the_start_page() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut tabs, a, b) = two_tabs(d1.path(), d2.path());
+        dispatch(&mut tabs, add("OH"));
+        tabs.new_tab();
+        let list = tab_list(&mut tabs);
+        assert_eq!(list.len(), 2, "the Start page is not listed");
+        assert_eq!(list[0].folder, absolute(&a));
+        assert_eq!(list[1].folder, absolute(&b));
+        assert_eq!(
+            (list[0].name.as_str(), list[1].name.as_str()),
+            ("fig", "fig")
+        );
+        assert!(
+            !list[0].dirty && list[1].dirty,
+            "only the tab the agent edited"
+        );
+        assert!(
+            !list[0].active && !list[1].active,
+            "the user is on the Start page"
+        );
+        assert!(tabs.activate(0));
+        let list = tab_list(&mut tabs);
+        assert!(list[0].active && !list[1].active);
+        // A window with only the Start page has none.
+        assert!(tab_list(&mut Tabs::new()).is_empty());
+    }
+
+    #[test]
+    fn a_request_on_a_background_tab_edits_its_history_without_switching_tabs() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut tabs, a, b) = two_tabs(d1.path(), d2.path());
+        let first_id = tabs.get(0).unwrap().id;
+
+        // The user is on tab 1; the agent edits tab 0.
+        let handled = dispatch(
+            &mut tabs,
+            Request::Apply {
+                op: Operation::AddDataset {
+                    name: "OH".into(),
+                    colour: Some(ColourSpec::Rgb(RED)),
+                },
+                project: Some(a.clone()),
+            },
+        );
+        assert_eq!(
+            handled.change,
+            Change::Edited {
+                tab: first_id,
+                crop: false,
+                calibration: false
+            },
+            "{:?}",
+            handled.reply
+        );
+        let status = handled.status.unwrap();
+        assert!(
+            status.contains("background tab fig") && status.contains("show that tab"),
+            "{status}"
+        );
+        match handled.reply {
+            Reply::Outcome(o) => assert!(o.changed && o.dataset == Some(0)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(tabs.active_index(), 1, "no tab switch");
+        assert!(tabs.get(0).unwrap().is_dirty() && !tabs.get(1).unwrap().is_dirty());
+        assert!(s(&mut tabs).project().datasets.is_empty());
+
+        // The other requests follow the same Project, and the active tab's are left alone.
+        match dispatch(&mut tabs, named(&a, |project| Request::State { project })).reply {
+            Reply::Project(info) => {
+                assert_eq!(info.folder, absolute(&a));
+                assert!(info.unsaved && info.state.datasets.len() == 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        match dispatch(&mut tabs, state()).reply {
+            Reply::Project(info) => assert!(!info.unsaved && info.state.datasets.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        let view = Request::View(ViewRequest {
+            project: Some(a.clone()),
+            ..ViewRequest::default()
+        });
+        assert!(matches!(dispatch(&mut tabs, view).reply, Reply::View(_)));
+        assert!(matches!(
+            dispatch(
+                &mut tabs,
+                named(&a, |project| Request::ImageColours {
+                    region: None,
+                    project
+                })
+            )
+            .reply,
+            Reply::Colours(_)
+        ));
+        assert!(matches!(
+            dispatch(
+                &mut tabs,
+                named(&a, |project| Request::DetectAxes {
+                    region: None,
+                    project
+                })
+            )
+            .reply,
+            Reply::Axes(_)
+        ));
+
+        // Undo and redo take the background tab's own History, and the other's stays as it was.
+        let handled = dispatch(&mut tabs, named(&a, |project| Request::Undo { project }));
+        assert_eq!(
+            handled.change,
+            Change::Edited {
+                tab: first_id,
+                crop: false,
+                calibration: false
+            }
+        );
+        assert!(!tabs.get(0).unwrap().is_dirty());
+        assert!(handled.status.unwrap().contains("background tab"));
+        let handled = dispatch(&mut tabs, named(&a, |project| Request::Redo { project }));
+        assert!(matches!(handled.reply, Reply::Step(_)));
+        assert_eq!(
+            error(dispatch(&mut tabs, Request::Redo { project: None })),
+            "nothing to redo",
+            "the active tab has nothing to redo"
+        );
+
+        // Save and Export act on the named tab's folder too.
+        let handled = dispatch(&mut tabs, named(&a, |project| Request::Save { project }));
+        match handled.reply {
+            Reply::Saved(saved) => assert_eq!(saved.folder, absolute(&a)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(on_disk(&a).datasets.len(), 1);
+        assert!(on_disk(&b).datasets.is_empty());
+        let err = error(dispatch(
+            &mut tabs,
+            named(&a, |project| Request::Export { project }),
+        ));
+        assert!(err.contains("cannot export"), "{err}");
+
+        // The same folder spelled another way is the same tab.
+        let spelled = a.join("..").join(a.file_name().unwrap());
+        match dispatch(
+            &mut tabs,
+            Request::State {
+                project: Some(spelled),
+            },
+        )
+        .reply
+        {
+            Reply::Project(info) => assert_eq!(info.folder, absolute(&a)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(tabs.active_index(), 1, "still no switch");
+    }
+
+    #[test]
+    fn a_calibration_edit_of_a_background_tab_waits_for_the_tab_to_be_shown() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut tabs, a, _) = two_tabs(d1.path(), d2.path());
+        let id = tabs.get(0).unwrap().id;
+        let handled = dispatch(
+            &mut tabs,
+            Request::Apply {
+                op: Operation::SetCrop {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 80.0,
+                    height: 60.0,
+                },
+                project: Some(a),
+            },
+        );
+        // The window learns which tab (by id) and that the crop changed: it frames the tab only
+        // if it is the shown one.
+        assert_eq!(
+            handled.change,
+            Change::Edited {
+                tab: id,
+                crop: true,
+                calibration: false
+            }
+        );
+        assert!(!tabs.is_active_id(id));
+    }
+
+    #[test]
+    fn an_unknown_project_is_an_error_that_lists_the_open_tabs_and_changes_nothing() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut tabs, a, b) = two_tabs(d1.path(), d2.path());
+        dispatch(&mut tabs, add("OH"));
+        let nowhere = d1.path().join("nowhere.digiplot");
+        let requests = [
+            Request::State {
+                project: Some(nowhere.clone()),
+            },
+            Request::Apply {
+                op: Operation::ClearCrop,
+                project: Some(nowhere.clone()),
+            },
+            Request::View(ViewRequest {
+                project: Some(nowhere.clone()),
+                ..ViewRequest::default()
+            }),
+            Request::Undo {
+                project: Some(nowhere.clone()),
+            },
+            Request::Save {
+                project: Some(nowhere.clone()),
+            },
+        ];
+        for request in requests {
+            let err = error(dispatch(&mut tabs, request));
+            assert!(
+                err.contains("nowhere.digiplot")
+                    && err.contains(&a.display().to_string())
+                    && err.contains(&b.display().to_string())
+                    && err.contains("active")
+                    && err.contains("unsaved")
+                    && err.contains("open_project"),
+                "{err}"
+            );
+        }
+        assert_eq!(tabs.active_index(), 1);
+        assert!(tabs.get(1).unwrap().is_dirty() && !tabs.get(0).unwrap().is_dirty());
+
+        // Naming a Project does not help an empty window: the list is empty.
+        let err = error(dispatch(
+            &mut Tabs::new(),
+            Request::State {
+                project: Some(nowhere),
+            },
+        ));
+        assert!(err.contains("no Project is open"), "{err}");
+
+        // A named Project is found even while the active tab is the Start page, which has no
+        // Project of its own to fall back on.
+        tabs.new_tab();
+        assert!(error(dispatch(&mut tabs, state())).contains("no Project open"));
+        match dispatch(&mut tabs, named(&a, |project| Request::State { project })).reply {
+            Reply::Project(info) => assert_eq!(info.folder, absolute(&a)),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn queries_and_auto_trace_read_the_windows_image_and_export_writes_both_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -857,11 +1200,27 @@ mod tests {
             }),
         ));
         assert!(err.contains("outside"), "{err}");
-        match dispatch(&mut session, Request::ImageColours { region: None }).reply {
+        match dispatch(
+            &mut session,
+            Request::ImageColours {
+                region: None,
+                project: None,
+            },
+        )
+        .reply
+        {
             Reply::Colours(colours) => assert_eq!(colours.first(), Some(&RED)),
             other => panic!("{other:?}"),
         }
-        match dispatch(&mut session, Request::DetectAxes { region: None }).reply {
+        match dispatch(
+            &mut session,
+            Request::DetectAxes {
+                region: None,
+                project: None,
+            },
+        )
+        .reply
+        {
             Reply::Axes(axes) => assert!(axes.x_axis.is_none()),
             other => panic!("{other:?}"),
         }
@@ -883,7 +1242,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        assert!(error(dispatch(&mut session, Request::Export)).contains("cannot export"));
+        assert!(
+            error(dispatch(&mut session, Request::Export { project: None }))
+                .contains("cannot export")
+        );
         let p = |px, py, value| CalibrationPoint { px, py, value };
         dispatch(
             &mut session,
@@ -897,7 +1259,7 @@ mod tests {
                 rotation_correction: None,
             }),
         );
-        let handled = dispatch(&mut session, Request::Export);
+        let handled = dispatch(&mut session, Request::Export { project: None });
         assert!(handled.status.unwrap().contains("exported"));
         match handled.reply {
             Reply::Exported(e) => {
@@ -923,29 +1285,35 @@ mod tests {
         });
 
         let mut remote = Remote::new(port);
-        assert!(remote.state().unwrap_err().contains("no Project open"));
+        assert!(remote.state(None).unwrap_err().contains("no Project open"));
         let info = remote.new_project(&image, dir.path()).unwrap();
         assert!(info.folder.is_absolute() && info.folder.ends_with("fig.digiplot"));
         let folder = info.folder;
         let o = remote
-            .apply(Operation::AddDataset {
-                name: "OH".into(),
-                colour: Some(ColourSpec::Hex("#e6194b".into())),
-            })
+            .apply(
+                None,
+                Operation::AddDataset {
+                    name: "OH".into(),
+                    colour: Some(ColourSpec::Hex("#e6194b".into())),
+                },
+            )
             .unwrap();
         assert_eq!(o.dataset, Some(0));
         let o = remote
-            .apply(Operation::AutoTrace {
-                dataset: 0.into(),
-                kind: TraceKind::Markers,
-                n: None,
-                metric: None,
-                tolerance: None,
-                replace: false,
-            })
+            .apply(
+                None,
+                Operation::AutoTrace {
+                    dataset: 0.into(),
+                    kind: TraceKind::Markers,
+                    n: None,
+                    metric: None,
+                    tolerance: None,
+                    replace: false,
+                },
+            )
             .unwrap();
         assert_eq!(o.new_points, [0]);
-        assert!(remote.state().unwrap().unsaved);
+        assert!(remote.state(None).unwrap().unsaved);
         let view = remote
             .view(ViewRequest {
                 zoom: Some(2.0),
@@ -954,22 +1322,25 @@ mod tests {
             .unwrap();
         assert_eq!(&view.png[1..4], b"PNG");
         assert_eq!(view.info.output_width, 240);
-        assert!(remote.detect_axes(None).unwrap().x_axis.is_none());
-        assert_eq!(remote.image_colours(None).unwrap().first(), Some(&RED));
+        assert!(remote.detect_axes(None, None).unwrap().x_axis.is_none());
+        assert_eq!(
+            remote.image_colours(None, None).unwrap().first(),
+            Some(&RED)
+        );
 
         // The user presses Ctrl+Z in the window: the agent's last step is gone.
         assert!(shared.lock().unwrap().session_mut().unwrap().history.undo());
-        let state = remote.state().unwrap().state;
+        let state = remote.state(None).unwrap().state;
         assert!(state.datasets[0].points.is_empty() && state.can_redo);
-        remote.redo().unwrap();
+        remote.redo(None).unwrap();
 
-        let saved = remote.save().unwrap();
+        let saved = remote.save(None).unwrap();
         assert_eq!(saved.folder, folder);
-        assert!(!remote.state().unwrap().unsaved);
+        assert!(!remote.state(None).unwrap().unsaved);
         assert_eq!(on_disk(&folder).datasets[0].points.len(), 1);
-        let step = remote.undo().unwrap();
+        let step = remote.undo(None).unwrap();
         assert!(step.message.contains("not saved yet"), "{}", step.message);
-        assert!(remote.export().unwrap_err().contains("cannot export"));
+        assert!(remote.export(None).unwrap_err().contains("cannot export"));
         let err = remote
             .open_project(&dir.path().join("nowhere.digiplot"))
             .unwrap_err();
@@ -982,6 +1353,33 @@ mod tests {
             .unwrap();
         assert!(!info.unsaved);
         assert_eq!(shared.lock().unwrap().len(), 2);
+
+        // list_tabs and `project`: the agent edits the first tab while the second is shown.
+        let tabs = remote.list_tabs().unwrap();
+        assert_eq!(tabs.len(), 2);
+        assert!(!tabs[0].active && tabs[1].active && tabs[0].dirty && !tabs[1].dirty);
+        assert_eq!(tabs[0].folder, folder);
+        let o = remote
+            .apply(
+                Some(&folder),
+                Operation::AddDataset {
+                    name: "H2O2".into(),
+                    colour: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(o.dataset, Some(1));
+        assert_eq!(shared.lock().unwrap().active_index(), 1, "not switched");
+        assert_eq!(remote.state(Some(&folder)).unwrap().state.datasets.len(), 2);
+        assert!(remote.state(None).unwrap().state.datasets.is_empty());
+        let err = remote.undo(Some(&dir.path().join("nowhere.digiplot")));
+        assert!(err.unwrap_err().contains("no open tab holds"));
+        assert_eq!(
+            remote.save(Some(&folder)).unwrap().folder,
+            folder,
+            "a background tab is saved by its folder"
+        );
+        assert_eq!(on_disk(&folder).datasets.len(), 2);
     }
 
     fn parse(args: &[&str]) -> Result<CommandLine, String> {
