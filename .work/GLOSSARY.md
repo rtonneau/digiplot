@@ -63,6 +63,22 @@ _Avoid_: palette (that is digiplot's own fixed colours)
 A floating magnifier that follows the cursor over the canvas and shows the image, Points and Calibration points around it at 2×, 4× or 8× the view.
 _Avoid_: zoom view, magnifier window
 
+**Tab**:
+One open Project in the window, with its own Save, undo/redo and dirty mark; an empty tab shows the Start page.
+_Avoid_: document, page
+
+**Start page**:
+What an empty tab shows: a drop zone, Open image, Paste, Open Project and Recent Projects; opening from it fills that tab.
+_Avoid_: welcome screen, home
+
+**Trace zone**:
+A region painted on the image for one Dataset, either include (green: Auto-trace searches only there) or exclude (red: never searched, even over include); saved in the Project as ordered stamps (brush strokes, rectangles, circles; include, exclude or erase).
+_Avoid_: mask, area, region of interest
+
+**Colour metric**:
+How Auto-trace measures the distance from a pixel to the Dataset colour: CIELAB ΔE (the default) or RGB distance; each Dataset stores its metric with its tolerance.
+_Avoid_: colour mode, matching mode
+
 **Point**:
 A pixel position picked on a curve; its (x, y) value is always computed from the Calibration, never stored.
 _Avoid_: marker, sample
