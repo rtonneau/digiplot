@@ -18,7 +18,8 @@
 //! {"op": "add_dataset", "name": "OH", "colour": "#e6194b"}
 //! {"op": "add_points", "dataset": "OH", "points": [{"px": 120, "py": 380}, {"px": 140, "py": 350}]}
 //! {"op": "set_metadata", "fields": {"paper": "Doe2020", "page": 7, "snap_x": [1, 10, 100]}}
-//! {"op": "auto_trace", "dataset": "OH", "kind": "line", "n": 40, "tolerance": 60, "replace": true}
+//! {"op": "auto_trace", "dataset": "OH", "kind": "line", "n": 40, "metric": "rgb", "tolerance": 60, "replace": true}
+//! {"op": "set_trace_settings", "dataset": "OH", "metric": "delta_e", "tolerance": 12}
 //! ```
 
 use std::collections::BTreeMap;
@@ -34,7 +35,7 @@ use crate::colours::{format_hex, parse_hex};
 use crate::history::History;
 use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
 use crate::project::{CropRegion, Point, Project, ProjectError};
-use crate::trace::{TraceError, TraceKind, auto_trace};
+use crate::trace::{ColourMetric, TraceError, TraceKind, auto_trace};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,17 +184,30 @@ pub enum Operation {
     /// Fill a Dataset with Points found from its colour in the image (needs
     /// [`apply_with_image`]): `kind` `line` follows a curve and samples it at the snap-x values
     /// when set, else at `n` points even in data x (default 20; log-even on a log x axis), and
-    /// needs a complete Calibration; `markers` takes the centroid of each marker symbol. Colour
-    /// distance is Euclidean in RGB, within `tolerance` (default 60). The search stays inside the
-    /// Crop region and the detected frame, clear of the axis lines. A Dataset that already has
-    /// Points is refused unless `replace` is true; the Points are then replaced in one undo step.
+    /// needs a complete Calibration; `markers` takes the centroid of each marker symbol. Colours
+    /// are compared by `metric`: `delta_e` (CIELAB ΔE; the default) or `rgb` (Euclidean RGB
+    /// distance), within `tolerance` in that metric's unit (default 10 for `delta_e`, 60 for
+    /// `rgb`). A metric or tolerance left out is the Dataset's own (see `set_trace_settings`),
+    /// else the default; a `metric` that differs from the Dataset's takes its own default
+    /// tolerance. The search stays inside the Crop region and the detected frame, clear of the
+    /// axis lines. A Dataset that already has Points is refused unless `replace` is true; the
+    /// Points are then replaced in one undo step.
     AutoTrace {
         dataset: DatasetRef,
         kind: TraceKind,
         n: Option<usize>,
+        metric: Option<ColourMetric>,
         tolerance: Option<f64>,
         #[serde(default)]
         replace: bool,
+    },
+    /// Store a Dataset's Auto-trace `metric` and `tolerance` (the Dataset keeps them with the
+    /// Project). Changing the metric resets the tolerance to the new metric's default unless
+    /// `tolerance` is given; with the metric unchanged, a `tolerance` left out is kept.
+    SetTraceSettings {
+        dataset: DatasetRef,
+        metric: Option<ColourMetric>,
+        tolerance: Option<f64>,
     },
 }
 
@@ -236,6 +250,8 @@ pub enum OpError {
     NoPoints,
     /// `set_metadata` with no fields.
     NoFields,
+    /// `set_trace_settings` with neither metric nor tolerance.
+    NoTraceSettings,
     BadColour(String),
     Metadata {
         field: MetaField,
@@ -290,6 +306,9 @@ impl fmt::Display for OpError {
             },
             Self::NoPoints => f.write_str("add_points needs at least one point"),
             Self::NoFields => f.write_str("set_metadata needs at least one field"),
+            Self::NoTraceSettings => f.write_str(
+                "set_trace_settings needs a metric (`delta_e` or `rgb`), a tolerance, or both",
+            ),
             Self::BadColour(e) => f.write_str(e),
             Self::Metadata { field, message } => {
                 write!(f, "metadata field `{}`: {message}", field_name(*field))
@@ -561,6 +580,7 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
             dataset,
             kind,
             n,
+            metric,
             tolerance,
             replace,
         } => {
@@ -573,11 +593,13 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
                     points: existing,
                 });
             }
-            let traced = auto_trace(image, p, p.colour_of(index), kind, n, tolerance)?;
+            let (metric, tolerance) = p.datasets[index].trace_settings(metric, tolerance);
+            let traced = auto_trace(image, p, p.colour_of(index), kind, n, metric, tolerance)?;
             let mut message = format!(
-                "dataset {index} `{}`: {}",
+                "dataset {index} `{}`: {} (colour metric {}, tolerance {tolerance})",
                 p.datasets[index].name,
-                traced.describe()
+                traced.describe(),
+                metric.name()
             );
             if existing > 0 {
                 message.push_str(&format!("; replaced its {existing} earlier points"));
@@ -586,6 +608,33 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
             outcome.new_points = (0..traced.points.len()).collect();
             p.datasets[index].points = traced.points;
             Ok(outcome)
+        }
+        Operation::SetTraceSettings {
+            dataset,
+            metric,
+            tolerance,
+        } => {
+            let index = resolve(p, &dataset)?;
+            if metric.is_none() && tolerance.is_none() {
+                return Err(OpError::NoTraceSettings);
+            }
+            let (metric, tol) = p.datasets[index].trace_settings(metric, tolerance);
+            if !tol.is_finite() || tol < 0.0 {
+                return Err(TraceError::BadTolerance {
+                    metric,
+                    tolerance: tol,
+                }
+                .into());
+            }
+            p.set_trace_settings(index, Some(metric), Some(tol))?;
+            Ok(on_dataset(
+                index,
+                format!(
+                    "dataset {index} `{}` traces by {} with tolerance {tol}",
+                    p.datasets[index].name,
+                    metric.describe()
+                ),
+            ))
         }
     }
 }
@@ -1506,8 +1555,11 @@ mod tests {
             json!({"op": "move_point", "dataset": 0, "point": 1, "px": 1.0, "py": 2.0}),
             json!({"op": "remove_point", "dataset": "OH", "point": 4}),
             json!({"op": "set_metadata", "fields": {"page": 3.0, "paper": "P", "snap_x": [1.0, 2.0], "note": null, "source": "main"}}),
-            json!({"op": "auto_trace", "dataset": "OH", "kind": "markers", "n": null, "tolerance": null, "replace": false}),
-            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": 40, "tolerance": 55.5, "replace": true}),
+            json!({"op": "auto_trace", "dataset": "OH", "kind": "markers", "n": null, "metric": null, "tolerance": null, "replace": false}),
+            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": 40, "metric": "rgb", "tolerance": 55.5, "replace": true}),
+            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": null, "metric": "delta_e", "tolerance": null, "replace": false}),
+            json!({"op": "set_trace_settings", "dataset": "OH", "metric": "delta_e", "tolerance": 12.0}),
+            json!({"op": "set_trace_settings", "dataset": 0, "metric": null, "tolerance": 30.0}),
         ];
         for case in cases {
             let parsed: Operation =
@@ -1575,6 +1627,7 @@ mod tests {
             dataset: DatasetRef::Index(dataset),
             kind,
             n: None,
+            metric: None,
             tolerance: None,
             replace,
         }
@@ -1634,6 +1687,153 @@ mod tests {
             (points[0].px, points[0].py, points[2].px, points[2].py),
             (150.5, 350.5, 250.5, 250.5)
         );
+    }
+
+    #[test]
+    fn set_trace_settings_is_one_step_and_a_metric_switch_resets_the_tolerance() {
+        let mut h = with_dataset();
+        let settings = |h: &History| {
+            let d = &h.project().datasets[0];
+            (d.effective_metric(), d.effective_tolerance())
+        };
+        assert_eq!(settings(&h), (ColourMetric::DeltaE, 10.0));
+
+        let o = one_step(
+            &mut h,
+            op(json!({"op": "set_trace_settings", "dataset": "OH", "tolerance": 14})),
+        );
+        assert!(
+            o.message.contains("delta_e") && o.message.contains("14"),
+            "{o:?}"
+        );
+        assert_eq!(settings(&h), (ColourMetric::DeltaE, 14.0));
+
+        one_step(
+            &mut h,
+            op(json!({"op": "set_trace_settings", "dataset": 0, "metric": "rgb"})),
+        );
+        assert_eq!(settings(&h), (ColourMetric::Rgb, 60.0));
+        run_json(
+            &mut h,
+            json!({"op": "set_trace_settings", "dataset": 0, "metric": "rgb", "tolerance": 75}),
+        );
+        // The same metric again, without a tolerance, keeps it.
+        let o = apply(
+            &mut h,
+            op(json!({"op": "set_trace_settings", "dataset": 0, "metric": "rgb"})),
+        )
+        .unwrap();
+        assert!(!o.changed, "{o:?}");
+        assert_eq!(settings(&h), (ColourMetric::Rgb, 75.0));
+        one_step(
+            &mut h,
+            op(json!({"op": "set_trace_settings", "dataset": 0, "metric": "delta_e"})),
+        );
+        assert_eq!(settings(&h), (ColourMetric::DeltaE, 10.0));
+
+        // Refusals: nothing to set, a bad tolerance (named in its metric), no such dataset.
+        let e = refused(
+            &mut h,
+            op(json!({"op": "set_trace_settings", "dataset": 0})),
+        );
+        assert_eq!(e, OpError::NoTraceSettings);
+        let e = refused(
+            &mut h,
+            op(json!({"op": "set_trace_settings", "dataset": 0, "metric": "rgb", "tolerance": -1})),
+        );
+        assert!(
+            matches!(
+                e,
+                OpError::Trace(TraceError::BadTolerance {
+                    metric: ColourMetric::Rgb,
+                    ..
+                })
+            ),
+            "{e}"
+        );
+        assert!(e.to_string().contains("default tolerance 60"), "{e}");
+        let e = refused(
+            &mut h,
+            op(json!({"op": "set_trace_settings", "dataset": 9, "tolerance": 3})),
+        );
+        assert!(matches!(e, OpError::NoSuchDataset { .. }));
+        let e = serde_json::from_str::<Operation>(
+            r#"{"op":"set_trace_settings","dataset":0,"metric":"lab"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("unknown variant `lab`") && e.contains("delta_e"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn auto_trace_reads_the_metric_and_tolerance_from_the_operation_else_the_dataset() {
+        // Markers of a lighter cyan: delta E 8.6 from the dataset colour, RGB distance 92.
+        let mut img = RgbaImage::from_pixel(400, 500, image::Rgba([255, 255, 255, 255]));
+        for (cx, cy) in [(150, 350), (200, 300), (250, 250)] {
+            for dy in -3i32..=3 {
+                for dx in -3i32..=3 {
+                    img.put_pixel(
+                        (cx + dx) as u32,
+                        (cy + dy) as u32,
+                        image::Rgba([90, 215, 215, 255]),
+                    );
+                }
+            }
+        }
+        let mut h = with_dataset();
+        run_json(
+            &mut h,
+            json!({"op": "recolour_dataset", "dataset": 0, "colour": [0, 200, 200]}),
+        );
+        let trace = |h: &mut History, fields: serde_json::Value| {
+            let mut value =
+                json!({"op": "auto_trace", "dataset": 0, "kind": "markers", "replace": true});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            apply_with_image(h, op(value), Some(&img))
+        };
+
+        // No settings anywhere: delta E 10 finds them.
+        let o = trace(&mut h, json!({})).unwrap();
+        assert_eq!(o.new_points.len(), 3);
+        assert!(
+            o.message.contains("delta_e") && o.message.contains("tolerance 10"),
+            "{}",
+            o.message
+        );
+        // An explicit RGB metric brings its own default (60), which misses.
+        let e = trace(&mut h, json!({"metric": "rgb"})).unwrap_err();
+        assert!(
+            e.to_string().contains("RGB distance") && e.to_string().contains("tolerance 60"),
+            "{e}"
+        );
+        // A tolerance alone is read in the effective metric (delta E here).
+        assert!(trace(&mut h, json!({"tolerance": 5})).is_err());
+        assert!(trace(&mut h, json!({"tolerance": 9})).is_ok());
+        // Stored on the dataset: RGB 60 misses, RGB 100 hits, and an explicit delta_e overrides.
+        run_json(
+            &mut h,
+            json!({"op": "set_trace_settings", "dataset": 0, "metric": "rgb"}),
+        );
+        assert!(trace(&mut h, json!({})).is_err());
+        assert!(trace(&mut h, json!({"metric": "delta_e"})).is_ok());
+        run_json(
+            &mut h,
+            json!({"op": "set_trace_settings", "dataset": 0, "tolerance": 100}),
+        );
+        let o = trace(&mut h, json!({})).unwrap();
+        assert!(
+            o.message.contains("rgb") && o.message.contains("tolerance 100"),
+            "{}",
+            o.message
+        );
+        // An explicit tolerance wins over the stored one.
+        assert!(trace(&mut h, json!({"tolerance": 80})).is_err());
     }
 
     #[test]
@@ -1711,11 +1911,12 @@ mod tests {
             dataset: 0.into(),
             kind: TraceKind::Line,
             n: None,
+            metric: None,
             tolerance: Some(-3.0),
             replace: false,
         };
         let e = apply_with_image(&mut h, bad, Some(&img)).unwrap_err();
-        assert!(matches!(e, OpError::Trace(TraceError::BadTolerance(_))));
+        assert!(matches!(e, OpError::Trace(TraceError::BadTolerance { .. })));
         let mut uncalibrated = history();
         run_json(
             &mut uncalibrated,

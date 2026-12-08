@@ -73,7 +73,8 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `add_points` | Append pixel points to a dataset. |
 | `move_point` | Move one point. |
 | `remove_point` | Remove one point. |
-| `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`. |
+| `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`; optional `metric` and `tolerance` (see Colour metric). |
+| `set_trace_settings` | Store a dataset's colour `metric` and `tolerance` with the Project (one undo step). |
 | `set_metadata` | Set paper, page, source, figure, record_type, x_condition, x_unit, y_unit, note, snap_x. |
 | `undo` | Undo the last change. |
 | `redo` | Redo the last undone change. |
@@ -82,6 +83,36 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 
 Positions are pixels of the full source image (x right, y down). A dataset is named by its index
 (from 0, as in `project_state`) or its exact name.
+
+## Colour metric
+
+`auto_trace` compares each pixel's colour with the dataset's colour by a colour metric, and counts
+it as the curve when the distance is within `tolerance`. Two metrics:
+
+| `metric` | Distance | Scale | Default `tolerance` |
+|---|---|---|---|
+| `delta_e` (the default) | CIELAB delta E (CIE76: Euclidean distance in L\*a\*b\*, sRGB read under D65) | 0 for the same colour; 2 to 3 barely visible; about 10 a clearly lighter or darker shade of the same hue; above 50 another colour | 10 |
+| `rgb` | Euclidean distance in RGB | 0 to about 441 | 60 |
+
+The effective metric and tolerance of a call are, in this order:
+
+1. `metric` and `tolerance` passed to `auto_trace`.
+2. Else the ones stored on the dataset (`set_trace_settings`; the window's auto-trace uses them too).
+3. Else `delta_e` with tolerance 10.
+
+A `tolerance` is read in the metric that ends up in use. A `metric` that differs from the
+dataset's, passed without a `tolerance`, brings its own default tolerance: the stored one was
+counted in another unit. Likewise `set_trace_settings` resets the tolerance to the new metric's
+default when it changes the metric (unless a `tolerance` is given); with the same metric and no
+`tolerance`, the stored one is kept. At least one of the two must be given. Settings are saved in
+`project.json` per dataset (fields `metric` and `tolerance`, left out when unset); the Export is
+unchanged.
+
+**Break from earlier versions.** The default metric is now `delta_e`, in headless mode too, and a
+dataset saved without a metric reads as `delta_e`. A `tolerance` that an agent wrote for the old
+RGB distance (the default was 60) is now a delta E: pass `"metric": "rgb"` with it to keep the old
+meaning. No Project stored a tolerance before, so no Project needs migrating. Error messages name
+the metric and its default.
 
 ## Agent workflow
 
@@ -92,6 +123,8 @@ Positions are pixels of the full source image (x right, y down). A dataset is na
 5. `set_calibration` on tick pixels from `detect_axes`, with the values read (log10 for a log axis).
 6. `image_colours`, then `add_dataset` per curve with a colour from that list.
 7. `auto_trace` (line or markers) or `add_points`; fix with `move_point` and `remove_point`.
+   If other curves are picked up or a faint one is missed, lower or raise `tolerance` (delta E),
+   or set the dataset's `metric` and `tolerance` with `set_trace_settings`.
 8. `view` again and `project_state` to check the points against the figure.
 9. `set_metadata`.
 10. `export`.

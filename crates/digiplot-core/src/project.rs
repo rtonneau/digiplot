@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::{Calibration, CalibrationError};
 use crate::metadata::Metadata;
 use crate::overlay::PALETTE;
+use crate::trace::ColourMetric;
 
 /// A rectangle in full-image pixels, limiting the view and the Overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -57,9 +58,47 @@ pub struct Dataset {
     /// fills it in.
     #[serde(default)]
     pub colour: Option<[u8; 3]>,
+    /// How Auto-trace compares colours for this Dataset (ADR 0007). `None`, as in a Project saved
+    /// before it existed, means CIELAB ΔE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<ColourMetric>,
+    /// Auto-trace tolerance, in the unit of the effective metric. `None` means that metric's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<f64>,
 }
 
 impl Dataset {
+    /// The colour metric Auto-trace uses for this Dataset.
+    pub fn effective_metric(&self) -> ColourMetric {
+        self.metric.unwrap_or_default()
+    }
+
+    /// The Auto-trace tolerance for this Dataset, in its effective metric.
+    pub fn effective_tolerance(&self) -> f64 {
+        self.tolerance
+            .unwrap_or_else(|| self.effective_metric().default_tolerance())
+    }
+
+    /// The metric and tolerance an Auto-trace uses: an explicit `metric` or `tolerance` first,
+    /// else the Dataset's own, else the defaults. A `tolerance` is read in the metric it ends up
+    /// with, so when `metric` differs from the Dataset's own and no `tolerance` is given, the
+    /// tolerance is that metric's default (the Dataset's was counted in another unit).
+    pub fn trace_settings(
+        &self,
+        metric: Option<ColourMetric>,
+        tolerance: Option<f64>,
+    ) -> (ColourMetric, f64) {
+        let metric = metric.unwrap_or_else(|| self.effective_metric());
+        let tolerance = tolerance.unwrap_or_else(|| {
+            if metric == self.effective_metric() {
+                self.effective_tolerance()
+            } else {
+                metric.default_tolerance()
+            }
+        });
+        (metric, tolerance)
+    }
+
     /// Data values (x, y) of every Point, in pick order.
     pub fn values(&self, calibration: &Calibration) -> Result<Vec<(f64, f64)>, CalibrationError> {
         self.points
@@ -70,14 +109,19 @@ impl Dataset {
 }
 
 /// Why a Project edit was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProjectError {
     BlankName,
     DuplicateName(String),
     NoSuchDataset(usize),
-    NoSuchPoint { dataset: usize, point: usize },
+    NoSuchPoint {
+        dataset: usize,
+        point: usize,
+    },
     InvalidCrop,
     NotFinite,
+    /// A trace tolerance that is not a finite number of at least 0.
+    BadTolerance(f64),
     Calibration(CalibrationError),
 }
 
@@ -94,6 +138,9 @@ impl fmt::Display for ProjectError {
                 f.write_str("the crop region needs finite numbers and a positive width and height")
             }
             Self::NotFinite => f.write_str("pixel positions must be finite numbers"),
+            Self::BadTolerance(t) => {
+                write!(f, "the tolerance {t} must be a finite number of at least 0")
+            }
             Self::Calibration(e) => e.fmt(f),
         }
     }
@@ -165,6 +212,8 @@ impl Project {
             name,
             points: Vec::new(),
             colour: Some(colour),
+            metric: None,
+            tolerance: None,
         });
         Ok(self.datasets.len() - 1)
     }
@@ -202,6 +251,28 @@ impl Project {
     ) -> Result<(), ProjectError> {
         self.dataset_mut(index)?.colour = Some(colour);
         Ok(())
+    }
+
+    /// Store a Dataset's Auto-trace metric and tolerance. Changing the metric resets the
+    /// tolerance to the new metric's default unless `tolerance` is given; with the metric
+    /// unchanged, a missing `tolerance` keeps the current one. Both are then stored explicitly.
+    /// A tolerance must be a finite number of at least 0.
+    pub fn set_trace_settings(
+        &mut self,
+        index: usize,
+        metric: Option<ColourMetric>,
+        tolerance: Option<f64>,
+    ) -> Result<(ColourMetric, f64), ProjectError> {
+        if let Some(t) = tolerance
+            && (!t.is_finite() || t < 0.0)
+        {
+            return Err(ProjectError::BadTolerance(t));
+        }
+        let d = self.dataset_mut(index)?;
+        let (metric, tolerance) = d.trace_settings(metric, tolerance);
+        d.metric = Some(metric);
+        d.tolerance = Some(tolerance);
+        Ok((metric, tolerance))
     }
 
     pub fn rename_dataset(&mut self, index: usize, name: &str) -> Result<(), ProjectError> {
@@ -316,6 +387,94 @@ mod tests {
         c.set_point(X2, cp(300.0, 400.0, 10.0)).unwrap();
         c.set_point(Y1, cp(100.0, 400.0, 0.0)).unwrap();
         c.set_point(Y2, cp(100.0, 200.0, 100.0)).unwrap();
+    }
+
+    #[test]
+    fn trace_settings_default_to_delta_e_10_and_resolve_per_metric() {
+        let mut p = Project::new("fig");
+        let a = p.add_dataset("OH").unwrap();
+        let d = p.dataset(a).unwrap();
+        assert_eq!(d.metric, None);
+        assert_eq!(d.trace_settings(None, None), (ColourMetric::DeltaE, 10.0));
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::Rgb), None),
+            (ColourMetric::Rgb, 60.0)
+        );
+        assert_eq!(
+            d.trace_settings(None, Some(7.0)),
+            (ColourMetric::DeltaE, 7.0)
+        );
+
+        p.set_trace_settings(a, None, Some(14.0)).unwrap();
+        let d = p.dataset(a).unwrap();
+        assert_eq!(
+            (d.metric, d.tolerance),
+            (Some(ColourMetric::DeltaE), Some(14.0))
+        );
+        // An explicit metric of the Dataset's own keeps its tolerance; another one does not.
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::DeltaE), None),
+            (ColourMetric::DeltaE, 14.0)
+        );
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::Rgb), None),
+            (ColourMetric::Rgb, 60.0)
+        );
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::Rgb), Some(80.0)),
+            (ColourMetric::Rgb, 80.0)
+        );
+
+        // Switching the stored metric resets the tolerance to the new default.
+        assert_eq!(
+            p.set_trace_settings(a, Some(ColourMetric::Rgb), None)
+                .unwrap(),
+            (ColourMetric::Rgb, 60.0)
+        );
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 60.0);
+        p.set_trace_settings(a, Some(ColourMetric::Rgb), Some(75.0))
+            .unwrap();
+        // The same metric again keeps the tolerance.
+        p.set_trace_settings(a, Some(ColourMetric::Rgb), None)
+            .unwrap();
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 75.0);
+        p.set_trace_settings(a, Some(ColourMetric::DeltaE), None)
+            .unwrap();
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 10.0);
+
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                p.set_trace_settings(a, None, Some(bad)),
+                Err(ProjectError::BadTolerance(_))
+            ));
+        }
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 10.0);
+        assert_eq!(
+            p.set_trace_settings(5, None, Some(1.0)),
+            Err(ProjectError::NoSuchDataset(5))
+        );
+    }
+
+    #[test]
+    fn a_dataset_saved_without_a_metric_reads_as_delta_e_and_stores_nothing_new() {
+        let old = r#"{"name": "OH", "points": [{"px": 1.0, "py": 2.0}], "colour": [1, 2, 3]}"#;
+        let d: Dataset = serde_json::from_str(old).unwrap();
+        assert_eq!((d.metric, d.tolerance), (None, None));
+        assert_eq!(d.effective_metric(), ColourMetric::DeltaE);
+        assert_eq!(d.effective_tolerance(), 10.0);
+        // Nothing is written for the unset fields, so an old Project reads back byte for byte.
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(
+            !text.contains("metric") && !text.contains("tolerance"),
+            "{text}"
+        );
+
+        let mut set = d.clone();
+        set.metric = Some(ColourMetric::Rgb);
+        set.tolerance = Some(55.0);
+        let text = serde_json::to_string(&set).unwrap();
+        assert!(text.contains(r#""metric":"rgb""#) && text.contains(r#""tolerance":55.0"#));
+        assert_eq!(serde_json::from_str::<Dataset>(&text).unwrap(), set);
     }
 
     #[test]

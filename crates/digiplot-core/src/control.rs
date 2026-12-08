@@ -723,6 +723,7 @@ mod tests {
                     dataset: 0.into(),
                     kind: TraceKind::Line,
                     n: Some(12),
+                    metric: None,
                     tolerance: None,
                     replace: true,
                 },

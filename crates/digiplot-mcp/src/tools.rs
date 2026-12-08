@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use base64::Engine as _;
 pub use digiplot_core::control::{Exported, ProjectInfo, Saved, Step, View, ViewRequest};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, ColourSpec, CropRegion, DatasetRef, DetectedAxes, MetaField,
-    MetaValue, OpOutcome, Operation, Point, TraceKind, format_hex,
+    AxisScale, CalibrationPoint, ColourMetric, ColourSpec, CropRegion, DatasetRef, DetectedAxes,
+    MetaField, MetaValue, OpOutcome, Operation, Point, TraceKind, format_hex,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -382,6 +382,26 @@ impl From<TraceKindArg> for TraceKind {
     }
 }
 
+/// How colours are compared by auto_trace.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ColourMetricArg {
+    /// CIELAB delta E (sRGB, D65, CIE76), the default: 2 to 3 is barely visible, 10 a clearly
+    /// lighter or darker shade of the same hue, over 50 another colour. Default tolerance 10.
+    DeltaE,
+    /// Euclidean distance in RGB, 0 to about 441. Default tolerance 60.
+    Rgb,
+}
+
+impl From<ColourMetricArg> for ColourMetric {
+    fn from(m: ColourMetricArg) -> Self {
+        match m {
+            ColourMetricArg::DeltaE => Self::DeltaE,
+            ColourMetricArg::Rgb => Self::Rgb,
+        }
+    }
+}
+
 /// Arguments of `auto_trace`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct AutoTraceArgs {
@@ -393,11 +413,29 @@ struct AutoTraceArgs {
     /// Line only, without snap_x metadata: how many points, even in data x (log-even on a log x
     /// axis), 2 to 10000. Default 20. With snap_x set, the line is sampled at those x values.
     n: Option<usize>,
-    /// Colour distance (Euclidean in RGB, 0 to about 441) still counted as the curve. Default
-    /// 60; lower it if other curves are picked up, raise it for a faint or anti-aliased curve.
+    /// How colours are compared: `delta_e` (CIELAB, the default) or `rgb`. Default: the metric
+    /// stored with the dataset (set_trace_settings), else `delta_e`.
+    metric: Option<ColourMetricArg>,
+    /// Colour distance still counted as the curve, in the unit of the metric: delta E (default
+    /// 10) or an RGB distance (0 to about 441, default 60). Default: the dataset's stored
+    /// tolerance when the metric is its own, else the metric's default. Lower it if other curves
+    /// are picked up, raise it for a faint or anti-aliased curve.
     tolerance: Option<f64>,
     /// Must be true to replace the points of a dataset that already has some (one undo step).
     replace: Option<bool>,
+}
+
+/// Arguments of `set_trace_settings`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SetTraceSettingsArgs {
+    /// The dataset: its index (from 0) or its exact name.
+    #[schemars(with = "DatasetSchema")]
+    dataset: Value,
+    /// `delta_e` (CIELAB, the default) or `rgb`. Changing the metric resets the tolerance to the
+    /// new metric's default unless a tolerance is given.
+    metric: Option<ColourMetricArg>,
+    /// In the unit of the metric: delta E (default 10) or an RGB distance (default 60).
+    tolerance: Option<f64>,
 }
 
 /// Arguments of `set_metadata`.
@@ -805,7 +843,7 @@ impl DigiplotMcp {
                        region and the detected axis frame, clear of the axis lines. A dataset \
                        that has points is refused unless replace is true. One undo step. Check \
                        the result with view; a black curve, or one touching others, may need a \
-                       Crop region, a lower tolerance or points by hand.",
+ Crop region, a lower tolerance or points by hand. Colours are compared by `metric`: `delta_e` (CIELAB, the default; tolerance default 10) or `rgb` (tolerance default 60); tolerance is read in the metric used, which is the explicit one, else the dataset's (set_trace_settings), else delta_e. Note: a tolerance written for the old RGB distance (60) is now a delta E unless metric is `rgb`.",
         annotations(read_only_hint = false)
     )]
     fn auto_trace(&self, Parameters(a): Parameters<AutoTraceArgs>) -> Result<String, String> {
@@ -813,8 +851,24 @@ impl DigiplotMcp {
             dataset: dataset_ref(a.dataset)?,
             kind: a.kind.into(),
             n: a.n,
+            metric: a.metric.map(Into::into),
             tolerance: a.tolerance,
             replace: a.replace.unwrap_or(false),
+        })
+    }
+
+    #[tool(
+        description = "Store a dataset's auto_trace colour metric (`delta_e`, the default, or `rgb`) and tolerance with the project, so later auto_trace calls and the window use them. Changing the metric resets the tolerance to the new metric's default (delta E 10, RGB 60) unless a tolerance is given; with the metric unchanged, a missing tolerance is kept. Give at least one of metric and tolerance. One undo step.",
+        annotations(read_only_hint = false)
+    )]
+    fn set_trace_settings(
+        &self,
+        Parameters(a): Parameters<SetTraceSettingsArgs>,
+    ) -> Result<String, String> {
+        self.apply(Operation::SetTraceSettings {
+            dataset: dataset_ref(a.dataset)?,
+            metric: a.metric.map(Into::into),
+            tolerance: a.tolerance,
         })
     }
 
@@ -955,6 +1009,7 @@ mod tests {
                 "set_crop",
                 "set_metadata",
                 "set_rotation_correction",
+                "set_trace_settings",
                 "undo",
                 "view",
             ]

@@ -754,6 +754,7 @@ mod tests {
                 dataset: "blob".into(),
                 kind: TraceKind::Markers,
                 n: None,
+                metric: None,
                 tolerance: None,
                 replace: false,
             }),
@@ -819,6 +820,7 @@ mod tests {
                 dataset: 0.into(),
                 kind: TraceKind::Markers,
                 n: None,
+                metric: None,
                 tolerance: None,
                 replace: false,
             })

@@ -411,6 +411,7 @@ mod tests {
                 dataset: 0.into(),
                 kind: digiplot_core::TraceKind::Markers,
                 n: None,
+                metric: None,
                 tolerance: None,
                 replace: false,
             })

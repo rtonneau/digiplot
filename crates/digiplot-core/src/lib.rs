@@ -54,7 +54,8 @@ pub use ops::{
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
 pub use project::{CropRegion, Dataset, Point, Project, ProjectError};
 pub use trace::{
-    DEFAULT_POINTS, DEFAULT_TOLERANCE, MAX_POINTS, TraceError, TraceKind, TraceResult, auto_trace,
+    ColourMetric, DEFAULT_DELTA_E_TOLERANCE, DEFAULT_POINTS, DEFAULT_RGB_TOLERANCE, MAX_POINTS,
+    TraceError, TraceKind, TraceResult, auto_trace, delta_e, srgb_to_lab,
 };
 
 /// The crate version, as built.

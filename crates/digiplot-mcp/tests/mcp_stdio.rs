@@ -277,6 +277,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "set_crop",
             "set_metadata",
             "set_rotation_correction",
+            "set_trace_settings",
             "undo",
             "view",
         ]
@@ -386,6 +387,62 @@ fn digitises_a_synthetic_plot_over_stdio() {
     assert_eq!(o["new_points"].as_array().map(Vec::len), Some(12), "{o}");
     let err = c.call("auto_trace", json!({"dataset": 0, "kind": "line"}));
     assert!(err.error().contains("replace"), "{}", err.text());
+
+    // The colour metric: ΔE unless said otherwise, stored per dataset by set_trace_settings
+    // (saved at once), and taken by auto_trace as `metric`. The Export does not carry it.
+    assert!(
+        read_json(&folder.join("project.json"))["datasets"][0]
+            .get("metric")
+            .is_none(),
+        "a dataset without settings stores none"
+    );
+    let o = c
+        .call(
+            "set_trace_settings",
+            json!({"dataset": "OH", "metric": "rgb"}),
+        )
+        .json();
+    assert!(
+        o["message"].as_str().unwrap().contains("metric `rgb`"),
+        "{o}"
+    );
+    let on_disk = read_json(&folder.join("project.json"));
+    assert_eq!(on_disk["datasets"][0]["metric"], "rgb");
+    assert_eq!(on_disk["datasets"][0]["tolerance"], 60.0);
+    let err = c.call("set_trace_settings", json!({"dataset": "OH"}));
+    assert!(err.error().contains("metric"), "{}", err.text());
+    let err = c.call(
+        "set_trace_settings",
+        json!({"dataset": "OH", "metric": "lab"}),
+    );
+    assert!(
+        err.error().contains("delta_e") || err.error().contains("lab"),
+        "{}",
+        err.text()
+    );
+    let o = c
+        .call(
+            "auto_trace",
+            json!({"dataset": "OH", "kind": "line", "n": 12, "metric": "delta_e", "tolerance": 12, "replace": true}),
+        )
+        .json();
+    assert_eq!(o["new_points"].as_array().map(Vec::len), Some(12), "{o}");
+    assert!(
+        o["message"]
+            .as_str()
+            .unwrap()
+            .contains("colour metric delta_e, tolerance 12"),
+        "{o}"
+    );
+    c.call(
+        "set_trace_settings",
+        json!({"dataset": "OH", "metric": "delta_e"}),
+    )
+    .json();
+    assert_eq!(
+        read_json(&folder.join("project.json"))["datasets"][0]["tolerance"],
+        10.0
+    );
 
     // Metadata, then the export.
     c.call(

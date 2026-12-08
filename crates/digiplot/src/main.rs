@@ -846,6 +846,7 @@ impl App {
             dataset: DatasetRef::Index(d),
             kind,
             n: Some(n),
+            metric: None,
             tolerance: None,
             replace,
         };
