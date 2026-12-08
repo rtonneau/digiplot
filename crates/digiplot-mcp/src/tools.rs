@@ -446,6 +446,26 @@ impl From<TraceKindArg> for TraceKind {
     }
 }
 
+/// How the n points of a line are spread over the curve (Line sampling).
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum LineSamplingArg {
+    /// Equal arc length along the curve, so a steep stretch gets as many points as a flat one;
+    /// the first and last points are the curve's ends. The default.
+    AlongCurve,
+    /// Equal steps in data x (log x on a log axis).
+    EvenX,
+}
+
+impl From<LineSamplingArg> for digiplot_core::LineSampling {
+    fn from(s: LineSamplingArg) -> Self {
+        match s {
+            LineSamplingArg::AlongCurve => Self::EvenAlongCurve,
+            LineSamplingArg::EvenX => Self::EvenInX,
+        }
+    }
+}
+
 /// How colours are compared by auto_trace.
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -476,9 +496,14 @@ struct AutoTraceArgs {
     dataset: Value,
     /// `line` or `markers`.
     kind: TraceKindArg,
-    /// Line only, without snap_x metadata: how many points, even in data x (log-even on a log x
-    /// axis), 2 to 10000. Default 20. With snap_x set, the line is sampled at those x values.
+    /// Line only, without snap_x metadata: how many points, 2 to 10000, spread by `sampling`.
+    /// Default 20. With snap_x set, the line is sampled at those x values.
     n: Option<usize>,
+    /// Line sampling, line only, without snap_x metadata: `along_curve` (the default) spaces the
+    /// n points evenly along the curve, so a steep stretch gets as many as a flat one and the
+    /// curve's ends are the first and last points; `even_x` spaces them evenly in data x (log x
+    /// on a log axis), as before.
+    sampling: Option<LineSamplingArg>,
     /// How colours are compared: `delta_e` (CIELAB, the default) or `rgb`. Default: the metric
     /// stored with the dataset (set_trace_settings), else `delta_e`.
     metric: Option<ColourMetricArg>,
@@ -1090,7 +1115,9 @@ impl DigiplotMcp {
     #[tool(
         description = "Fill a dataset with points found from its colour: kind `line` follows the \
                        curve and samples it at the snap_x metadata values when set, else at n \
-                       points even in data x (needs a complete Calibration); kind `markers` \
+                       points spread by `sampling` (Line sampling): `along_curve`, the default, \
+                       evenly along the curve, or `even_x`, evenly in data x (needs a complete \
+                       Calibration); kind `markers` \
                        takes the centre of each marker symbol. The search keeps inside the Crop \
                        region and the detected axis frame, clear of the axis lines. A dataset \
                        that has points is refused unless replace is true. One undo step. Check \
@@ -1110,7 +1137,7 @@ impl DigiplotMcp {
                 metric: a.metric.map(Into::into),
                 tolerance: a.tolerance,
                 replace: a.replace.unwrap_or(false),
-                sampling: digiplot_core::LineSampling::default(),
+                sampling: a.sampling.map(Into::into).unwrap_or_default(),
             },
         )
     }
@@ -1367,6 +1394,50 @@ mod tests {
         assert!(
             err.contains("`page`") && err.contains("list of numbers"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_trace_takes_an_optional_sampling_argument() {
+        let args: AutoTraceArgs =
+            serde_json::from_value(json!({"dataset": 0, "kind": "line"})).unwrap();
+        assert!(args.sampling.is_none());
+        for (text, want) in [
+            ("along_curve", digiplot_core::LineSampling::EvenAlongCurve),
+            ("even_x", digiplot_core::LineSampling::EvenInX),
+        ] {
+            let args: AutoTraceArgs =
+                serde_json::from_value(json!({"dataset": 0, "kind": "line", "sampling": text}))
+                    .unwrap();
+            assert_eq!(args.sampling.map(Into::into), Some(want));
+        }
+        assert!(
+            serde_json::from_value::<AutoTraceArgs>(
+                json!({"dataset": 0, "kind": "line", "sampling": "x"})
+            )
+            .is_err()
+        );
+        let server = DigiplotMcp::new(Box::new(crate::headless::Headless::new()));
+        let tool = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "auto_trace")
+            .unwrap();
+        let schema = serde_json::to_string(&tool.input_schema).unwrap();
+        assert!(
+            schema.contains("sampling")
+                && schema.contains("along_curve")
+                && schema.contains("even_x"),
+            "{schema}"
+        );
+        assert!(
+            tool.description
+                .as_deref()
+                .unwrap_or("")
+                .contains("along_curve"),
+            "{:?}",
+            tool.description
         );
     }
 

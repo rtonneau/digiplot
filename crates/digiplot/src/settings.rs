@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use digiplot_core::trace::DEFAULT_POINTS;
-use digiplot_core::{ColourMetric, TraceKind};
+use digiplot_core::{ColourMetric, LineSampling, TraceKind};
 
 use crate::view::DEFAULT_LOUPE_FACTOR;
 
@@ -71,6 +71,8 @@ pub struct Settings {
     pub trace_tolerance: f64,
     pub trace_kind: TraceKind,
     pub trace_n: usize,
+    /// Line sampling of a line trace: how its N Points are spread over the curve.
+    pub trace_sampling: LineSampling,
     /// Recent Project folders, newest first.
     pub recent: Vec<PathBuf>,
     /// The Project folder of every open tab, in tab order, reopened fresh from disk at the next
@@ -92,6 +94,7 @@ impl Default for Settings {
             trace_tolerance: ColourMetric::default().default_tolerance(),
             trace_kind: TraceKind::Line,
             trace_n: DEFAULT_POINTS,
+            trace_sampling: LineSampling::default(),
             recent: Vec::new(),
             open_tabs: Vec::new(),
             active_tab: None,
@@ -219,6 +222,7 @@ mod tests {
             "the Auto-trace defaults are the core defaults"
         );
         assert_eq!((s.trace_kind, s.trace_n), (TraceKind::Line, DEFAULT_POINTS));
+        assert_eq!(s.trace_sampling, LineSampling::EvenAlongCurve);
         assert!(s.recent.is_empty());
         assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
     }
@@ -239,6 +243,7 @@ mod tests {
         s.trace_tolerance = 75.0;
         s.trace_kind = TraceKind::Markers;
         s.trace_n = 35;
+        s.trace_sampling = LineSampling::EvenInX;
         let dir = tempfile::tempdir().unwrap();
         s.save(dir.path()).unwrap();
         let back = Settings::load(dir.path());
@@ -247,6 +252,9 @@ mod tests {
         // A settings file from before these existed reads as the defaults.
         let old: Settings = serde_json::from_str(r#"{"loupe_factor": 4}"#).unwrap();
         assert_eq!(old.new_dataset_trace(), (ColourMetric::DeltaE, 10.0));
+        assert_eq!(old.trace_sampling, LineSampling::EvenAlongCurve);
+        let named: Settings = serde_json::from_str(r#"{"trace_sampling": "even_x"}"#).unwrap();
+        assert_eq!(named.trace_sampling, LineSampling::EvenInX);
         // A hand-edited tolerance that cannot be used falls back to the metric's default.
         let bad = Settings {
             trace_tolerance: -2.0,
@@ -318,6 +326,7 @@ mod tests {
             trace_tolerance: 80.0,
             trace_kind: TraceKind::Markers,
             trace_n: 30,
+            trace_sampling: LineSampling::EvenInX,
             show_metadata: true,
             recent: vec![p("x"), p("y")],
             open_tabs: vec![p("x"), p("z")],

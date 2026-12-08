@@ -373,6 +373,23 @@ pub fn trace_kind(index: i32) -> TraceKind {
     }
 }
 
+/// The Trace control's Line sampling choices, in the order of the window's list.
+pub fn line_sampling(index: i32) -> digiplot_core::LineSampling {
+    if index == 1 {
+        digiplot_core::LineSampling::EvenInX
+    } else {
+        digiplot_core::LineSampling::EvenAlongCurve
+    }
+}
+
+/// Position of a Line sampling in the window's list.
+pub fn line_sampling_index(sampling: digiplot_core::LineSampling) -> i32 {
+    match sampling {
+        digiplot_core::LineSampling::EvenAlongCurve => 0,
+        digiplot_core::LineSampling::EvenInX => 1,
+    }
+}
+
 /// The number of points the Trace control asks for: empty text is the default.
 pub fn parse_trace_n(text: &str) -> Result<usize, String> {
     let text = text.trim();
@@ -1265,6 +1282,13 @@ mod tests {
     fn trace_inputs_read_as_the_agent_tool_does() {
         assert_eq!(trace_kind(0), TraceKind::Line);
         assert_eq!(trace_kind(1), TraceKind::Markers);
+        assert_eq!(
+            line_sampling(0),
+            digiplot_core::LineSampling::EvenAlongCurve
+        );
+        assert_eq!(line_sampling(1), digiplot_core::LineSampling::EvenInX);
+        assert_eq!(line_sampling_index(line_sampling(1)), 1);
+        assert_eq!(line_sampling_index(line_sampling(0)), 0);
         assert_eq!(parse_trace_n(""), Ok(digiplot_core::trace::DEFAULT_POINTS));
         assert_eq!(parse_trace_n(" 35 "), Ok(35));
         assert!(parse_trace_n("0").is_err());
