@@ -4,25 +4,32 @@
 //! digiplot: the standalone figure digitiser, a Slint UI over `digiplot-core`.
 //!
 //! The UI keeps only view state (mode, [`View`], the drag in progress, the active Dataset and
-//! selected Point, the Calibration slot being placed); every Project change goes through core's
+//! selected Point, the Calibration run in progress); every Project change goes through core's
 //! [`History`], so it can be undone, and a Project is saved back into its own folder. The
 //! interaction rules live in `state.rs` (pure, unit-tested); this file wires them to the window.
 //!
-//! `digiplot [<name>.digiplot]` opens the given Project folder at start.
+//! `digiplot [<name>.digiplot]` opens the given Project folder at start. With
+//! `--control [<port>]` (default 7994) the window also listens on 127.0.0.1 for
+//! `digiplot-mcp --connect <port>` (Live mode, ADR 0005): each request runs on the UI thread
+//! through the History, as a user's edit would (`control.rs`).
 
+mod control;
+mod settings;
 mod state;
 mod view;
 
 use std::cell::RefCell;
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
+use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
-    AxisScale, CalibrationError, CalibrationPoint, CalibrationSlot, CropRegion, History, Project,
-    ProjectError, dataset_colour, digitise_command, export_file_name, format_value,
-    overlay_file_name, save_export, save_overlay,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, History,
+    IoError, Operation, Project, ProjectError, ProjectFile, apply_with_image, detect_axes,
+    digitise_command, export_file_name, format_value, overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::{
@@ -30,23 +37,58 @@ use slint::{
     SharedPixelBuffer, SharedString, VecModel,
 };
 
+use digiplot_core::TraceKind;
+use settings::{MarkerSize, Settings};
 use state::{Action, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name};
-use view::{Rect, View, wheel_factor};
+use view::{
+    DEFAULT_LOUPE_FACTOR, LOUPE_FACTORS, LOUPE_SIZE, Rect, View, loupe_visible, wheel_factor,
+};
 
 slint::include_modules!();
 
-/// An open Project: its folder, its History, the state last saved, and the view of its image.
+/// An open Project: its folder (with the stamp of `project.json` as last read or written, for
+/// the two-writer guard), its History, the state last saved, and the view of its image.
 struct Session {
-    folder: PathBuf,
+    file: ProjectFile,
     history: History,
     saved: Project,
     view: View,
     /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
     /// through transient sizes while the window opens, so one fit at load time is not enough.
     auto_fit: bool,
+    /// The full source image, kept to compute the Image colours.
+    image: digiplot_core::RgbaImage,
+    /// Image colours of the Crop region in `colours_for` (see [`App::refresh_colours`]).
+    image_colours: Vec<[u8; 3]>,
+    /// The Crop region `image_colours` was computed for; `None` until first computed.
+    colours_for: Option<Option<CropRegion>>,
+    /// Axis detection of the image within the Crop region it was run for: computed at the first
+    /// Calibration click, and again only when the Crop region changed (see [`App::axes`]).
+    axes: Option<(Option<CropRegion>, DetectedAxes)>,
 }
 
 impl Session {
+    /// A Project as opened or created, with its image decoded.
+    fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
+        let image = project.load_image(file.folder())?.to_rgba8();
+        let (w, h) = image.dimensions();
+        Ok(Self {
+            file,
+            history: History::new(project.clone()),
+            saved: project,
+            view: View::new(f64::from(w), f64::from(h)),
+            auto_fit: true,
+            image,
+            image_colours: Vec::new(),
+            colours_for: None,
+            axes: None,
+        })
+    }
+
+    fn folder(&self) -> &Path {
+        self.file.folder()
+    }
+
     fn project(&self) -> &Project {
         self.history.project()
     }
@@ -63,6 +105,7 @@ struct Models {
     slots: Rc<VecModel<SlotItem>>,
     datasets: Rc<VecModel<DatasetItem>>,
     points: Rc<VecModel<PointItem>>,
+    image_colours: Rc<VecModel<Color>>,
 }
 
 impl Models {
@@ -73,6 +116,7 @@ impl Models {
             slots: Rc::new(VecModel::default()),
             datasets: Rc::new(VecModel::default()),
             points: Rc::new(VecModel::default()),
+            image_colours: Rc::new(VecModel::default()),
         }
     }
 
@@ -82,6 +126,7 @@ impl Models {
         ui.set_cal_slots(ModelRc::from(self.slots.clone()));
         ui.set_datasets(ModelRc::from(self.datasets.clone()));
         ui.set_points(ModelRc::from(self.points.clone()));
+        ui.set_image_colours(ModelRc::from(self.image_colours.clone()));
     }
 }
 
@@ -96,15 +141,29 @@ struct App {
     session: Option<Session>,
     mode: state::Mode,
     drag: Drag,
+    /// Alt was held at the last button release: a Calibration click then does not snap.
+    alt: bool,
     /// Image pixel under the pointer, if it is over the shown region.
     cursor: Option<(f64, f64)>,
+    /// Screen position of the pointer over the canvas, for the Loupe.
+    pointer: Option<(f64, f64)>,
+    /// Loupe magnification of the view (0 is off) and "Always show". Not part of the Project.
+    loupe_factor: u8,
+    loupe_always: bool,
+    /// Per-user settings and the directory they are saved in (none if it cannot be resolved).
+    settings: Settings,
+    config_dir: Option<PathBuf>,
     status: String,
     status_error: bool,
     selection: Selection,
     calibrate: Calibrate,
+    /// Texts last pushed to the four Calibration value fields. A field is set only when its text
+    /// changes (or `force_cal_values`), so a refresh never overwrites what the user is typing.
+    shown_cal_values: Option<[String; 4]>,
+    force_cal_values: bool,
     /// One-shot requests to the window, applied by [`push`].
-    set_cal_value: Option<String>,
     focus_cal_value: bool,
+    focus_canvas: bool,
     clear_dataset_name: bool,
     /// Text last pushed to each metadata text field ([`MetaField::TEXT`] order). A field is set
     /// only when its text changes, so a refresh never overwrites what the user is typing in
@@ -112,26 +171,109 @@ struct App {
     shown_fields: Option<Vec<String>>,
     /// A field to set again even if its text did not change (after the user edited it).
     refresh_field: Option<MetaField>,
+    /// The eyedropper is armed: the next click on the canvas reads a colour from the image. The
+    /// mode is unchanged, so it is the one the click returns to.
+    eyedropper: bool,
+    /// Hex text last pushed to the colour field; set again only when it changes (or after a
+    /// refused entry), so a refresh never overwrites what the user is typing.
+    shown_hex: Option<String>,
+    /// Recent Projects as last pushed to the menu.
+    shown_recent: Option<Vec<PathBuf>>,
+    refresh_hex: bool,
+    /// The Control port the window listens on (`--control`), shown in the title.
+    control_port: Option<u16>,
     models: Models,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(settings: Settings, config_dir: Option<PathBuf>) -> Self {
+        let loupe_factor = Some(settings.loupe_factor)
+            .filter(|f| LOUPE_FACTORS.contains(f))
+            .unwrap_or(DEFAULT_LOUPE_FACTOR);
         Self {
             session: None,
             mode: state::Mode::Navigate,
             drag: Drag::None,
+            alt: false,
             cursor: None,
+            pointer: None,
+            loupe_factor,
+            loupe_always: settings.loupe_always,
+            settings,
+            config_dir,
             status: String::new(),
             status_error: false,
             selection: Selection::default(),
             calibrate: Calibrate::default(),
-            set_cal_value: None,
+            shown_cal_values: None,
+            force_cal_values: false,
             focus_cal_value: false,
+            focus_canvas: false,
             clear_dataset_name: false,
             shown_fields: None,
             refresh_field: None,
+            eyedropper: false,
+            shown_hex: None,
+            shown_recent: None,
+            refresh_hex: false,
+            control_port: None,
             models: Models::new(),
+        }
+    }
+
+    /// Remember a Project folder in the Recent Projects and save the settings. A failed save is
+    /// reported in the status line but never stops the work.
+    fn remember_folder(&mut self, folder: &std::path::Path) {
+        self.settings.push_recent(folder);
+        self.save_settings();
+    }
+
+    /// Drop a Project folder that failed to open from the Recent Projects (saved if it was
+    /// there). Call before reporting the open error, so a failed save cannot hide it.
+    fn forget_folder(&mut self, folder: &std::path::Path) {
+        let before = self.settings.recent.len();
+        self.settings.remove_recent(folder);
+        if self.settings.recent.len() != before {
+            self.save_settings();
+        }
+    }
+
+    /// Empty the Recent Projects list.
+    fn clear_recent(&mut self) {
+        self.settings.recent.clear();
+        self.save_settings();
+    }
+
+    /// Settings dialog: the Loupe magnification default. Saved, and applied now.
+    fn set_default_loupe_factor(&mut self, factor: u8) {
+        self.settings.loupe_factor = factor;
+        self.loupe_factor = factor;
+        self.save_settings();
+    }
+
+    /// Settings dialog: the Loupe "Always show" default. Saved, and applied now.
+    fn set_default_loupe_always(&mut self, on: bool) {
+        self.settings.loupe_always = on;
+        self.loupe_always = on;
+        self.save_settings();
+    }
+
+    fn set_default_folder(&mut self, folder: Option<PathBuf>) {
+        self.settings.default_folder = folder;
+        self.save_settings();
+    }
+
+    fn set_marker_size(&mut self, size: MarkerSize) {
+        self.settings.marker_size = size;
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
+        if let Some(dir) = &self.config_dir
+            && let Err(e) = self.settings.save(dir)
+        {
+            let message = format!("Could not save the settings in {}: {e}", dir.display());
+            self.error(message);
         }
     }
 
@@ -149,9 +291,44 @@ impl App {
         self.session.as_ref().map(Session::project)
     }
 
+    /// The detected axes of the image within the Project's Crop region, cached until either
+    /// the image (a new Session) or the Crop region changes.
+    fn axes(&mut self) -> Option<&DetectedAxes> {
+        let s = self.session.as_mut()?;
+        let crop = s.history.project().crop;
+        if s.axes
+            .as_ref()
+            .is_none_or(|(for_crop, _)| *for_crop != crop)
+        {
+            s.axes = Some((crop, detect_axes(&s.image, crop)));
+        }
+        s.axes.as_ref().map(|(_, a)| a)
+    }
+
+    /// Recompute the cached Image colours if the Crop region changed since they were computed
+    /// (or they never were). Every Crop change and every load goes through [`App::frame`].
+    fn refresh_colours(&mut self) {
+        if let Some(s) = &mut self.session {
+            let crop = s.project().crop;
+            if s.colours_for != Some(crop) {
+                s.image_colours = digiplot_core::image_colours(&s.image, crop);
+                s.colours_for = Some(crop);
+            }
+        }
+    }
+
+    /// The cached Image colours (empty without a Project).
+    fn image_colours(&self) -> Vec<[u8; 3]> {
+        self.session
+            .as_ref()
+            .map(|s| s.image_colours.clone())
+            .unwrap_or_default()
+    }
+
     /// Show the Crop region (or the whole image) and fit it. Crop mode shows the whole image,
     /// with the current Crop region outlined, so a new one can be dragged anywhere.
     fn frame(&mut self, ui: &AppWindow) {
+        self.refresh_colours();
         let mode = self.mode;
         if let Some(s) = &mut self.session {
             let crop = match mode {
@@ -164,6 +341,8 @@ impl App {
     }
 
     fn set_mode(&mut self, ui: &AppWindow, mode: state::Mode) {
+        self.eyedropper = false;
+        self.end_nudge_run();
         if self.session.is_none() || mode == self.mode {
             return;
         }
@@ -171,15 +350,14 @@ impl App {
         let reframe = (mode == state::Mode::Crop) != (self.mode == state::Mode::Crop);
         self.mode = mode;
         self.drag = Drag::None;
-        self.calibrate.pending = None;
+        // Leaving Calibrate mode drops a run; entering it starts one if there is no Calibration.
+        self.calibrate = match self.session.as_ref().map(Session::project) {
+            Some(p) if mode == state::Mode::Calibrate => Calibrate::start(&p.calibration),
+            _ => Calibrate::default(),
+        };
+        self.force_cal_values = true;
         if reframe {
             self.frame(ui);
-        }
-        if mode == state::Mode::Calibrate
-            && let Some(p) = self.session.as_ref().map(Session::project)
-        {
-            self.calibrate = Calibrate::start(&p.calibration);
-            self.set_cal_value = Some(state::slot_value_text(&p.calibration, self.calibrate.slot));
         }
         self.info(mode_hint(mode));
     }
@@ -217,13 +395,11 @@ impl App {
         // Indexes may now name other Points: drop the selected one.
         self.selection.point = None;
         self.selection.normalise(s.project());
-        self.calibrate.after_history(&s.project().calibration);
+        // A run's pending crosses are dropped (the value fields follow the Calibration again).
         if self.mode == state::Mode::Calibrate {
-            self.set_cal_value = Some(state::slot_value_text(
-                &s.project().calibration,
-                self.calibrate.slot,
-            ));
+            self.calibrate.after_history(&s.project().calibration);
         }
+        self.force_cal_values = true;
         if crop_changed {
             self.frame(ui);
         }
@@ -235,17 +411,96 @@ impl App {
         }
     }
 
-    /// Calibrate mode with an unset slot to place (see [`Scene::placing`]).
-    fn placing(&self, p: &Project) -> bool {
-        self.mode == state::Mode::Calibrate
-            && self
-                .calibrate
-                .slot
-                .is_some_and(|slot| p.calibration.point(slot).is_none())
+    /// Calibrate mode with a Calibration run active (see [`Scene::placing`]).
+    fn placing(&self) -> bool {
+        self.mode == state::Mode::Calibrate && self.calibrate.placing()
+    }
+
+    /// End the run of arrow-key nudges: the next one is a new undo step. Called whenever the
+    /// selection may change.
+    fn end_nudge_run(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.history.end_run();
+        }
+    }
+
+    /// Arrow key (`dx`, `dy` signs on the screen): move the selected Point, or the selected
+    /// Calibration cross (in Calibrate mode, or in Navigate mode when one is selected), by 1
+    /// screen pixel (10 with `shift`). A run of nudges of the same target is one undo step.
+    fn nudge(&mut self, dx: i32, dy: i32, shift: bool) {
+        if self.drag != Drag::None || self.eyedropper {
+            return;
+        }
+        let Some(s) = &self.session else {
+            return;
+        };
+        let Some(delta) = state::nudge_delta(dx, dy, shift, s.view.zoom()) else {
+            return;
+        };
+        let slot_selected = self.mode == state::Mode::Navigate && self.calibrate.slot.is_some();
+        if self.mode == state::Mode::Calibrate || slot_selected {
+            if self.calibrate.run {
+                return;
+            }
+            let Some(slot) = self.calibrate.slot else {
+                return;
+            };
+            let Some(old) = s.project().calibration.point(slot) else {
+                return;
+            };
+            let point = CalibrationPoint {
+                px: old.px + delta.0,
+                py: old.py + delta.1,
+                value: old.value,
+            };
+            let key = format!("nudge:cal:{}", slot_name(slot));
+            let Some(s) = &mut self.session else {
+                return;
+            };
+            match s
+                .history
+                .edit_merged(&key, |p| p.calibration.set_point(slot, point))
+            {
+                Ok(()) => self.info(format!(
+                    "{} moved to px {:.1}, py {:.1}.",
+                    slot_name(slot),
+                    point.px,
+                    point.py
+                )),
+                Err(e) => self.error(format!("Refused: {e}")),
+            }
+            return;
+        }
+        let Some((d, i)) = self.selection.point else {
+            return;
+        };
+        let Some(old) = s.project().datasets.get(d).and_then(|ds| ds.points.get(i)) else {
+            return;
+        };
+        let to = (old.px + delta.0, old.py + delta.1);
+        let key = format!("nudge:point:{d}:{i}");
+        let Some(s) = &mut self.session else {
+            return;
+        };
+        match s
+            .history
+            .edit_merged(&key, |p| p.move_point(d, i, to.0, to.1))
+        {
+            Ok(()) => {
+                let text = self.point_text(d, i);
+                self.info(format!("Moved {text}."));
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
     }
 
     fn drag_start(&mut self, ui: &AppWindow, pan: bool, button: i32, at: (f64, f64)) {
         if self.drag != Drag::None {
+            return;
+        }
+        self.end_nudge_run();
+        if self.eyedropper && !pan && button == state::BUTTON_LEFT {
+            self.sample_colour(at);
             return;
         }
         let Some(s) = &self.session else {
@@ -256,7 +511,8 @@ impl App {
             view: &s.view,
             project: s.project(),
             active: self.selection.active,
-            placing: self.placing(s.project()),
+            placing: self.placing(),
+            marker_scale: self.settings.marker_size.scale(),
         };
         let (drag, action) = Drag::press(&scene, pan, button, at);
         self.drag = drag;
@@ -270,13 +526,15 @@ impl App {
         if self.drag.moved(&mut s.view, at) {
             s.auto_fit = false;
         }
+        self.pointer = Some(at);
         self.cursor = s
             .view
             .shows(at.0, at.1)
             .then(|| s.view.screen_to_image(at.0, at.1));
     }
 
-    fn drag_end(&mut self, ui: &AppWindow, button: i32, at: (f64, f64)) {
+    fn drag_end(&mut self, ui: &AppWindow, button: i32, at: (f64, f64), alt: bool) {
+        self.alt = alt;
         let Some(s) = &self.session else {
             return;
         };
@@ -285,7 +543,8 @@ impl App {
             view: &s.view,
             project: s.project(),
             active: self.selection.active,
-            placing: self.placing(s.project()),
+            placing: self.placing(),
+            marker_scale: self.settings.marker_size.scale(),
         };
         let (drag, action) = self.drag.release(&scene, button, at);
         self.drag = drag;
@@ -297,10 +556,15 @@ impl App {
             Action::None => {}
             Action::SelectPoint { dataset, point } => {
                 self.selection.select_point(dataset, point);
+                // A Point and a Calibration cross are never selected together.
+                self.calibrate.slot = None;
                 let text = self.point_text(dataset, point);
-                self.info(format!(
-                    "Selected {text}. Drag it to move it; Delete removes it."
-                ));
+                let how = if self.mode == state::Mode::Pick {
+                    "Drag it to move it; Delete removes it."
+                } else {
+                    "Delete removes it; the arrow keys nudge it."
+                };
+                self.info(format!("Selected {text}. {how}"));
             }
             Action::AddPoint { at } => self.add_point(at),
             Action::MovePoint { dataset, point, to } => {
@@ -315,6 +579,11 @@ impl App {
             Action::DeletePoint { dataset, point } => self.delete_point(dataset, point),
             Action::PlaceCalibration { at } => self.place_calibration(at),
             Action::SelectSlot(slot) => self.select_slot(ui, slot),
+            Action::Deselect => {
+                self.end_nudge_run();
+                self.selection.point = None;
+                self.calibrate.slot = None;
+            }
             Action::MoveCross { slot, to } => self.move_cross(slot, to),
             Action::Crop { start, end } => self.finish_crop(ui, start, end),
             Action::Outside => self.error("Click on the image."),
@@ -342,10 +611,11 @@ impl App {
     /// [`state::FIRST_DATASET`] is created with it, in one undo step.
     fn add_point(&mut self, at: (f64, f64)) {
         let created = self.selection.active.is_none();
+        let colours = self.image_colours();
         let added = match self.selection.active {
             Some(d) => self.edit(|p| p.add_point(d, at.0, at.1)).map(|i| (d, i)),
             None => self.edit(|p| {
-                let d = p.add_dataset(state::FIRST_DATASET)?;
+                let d = p.add_dataset_with_image_colours(state::FIRST_DATASET, &colours)?;
                 let i = p.add_point(d, at.0, at.1)?;
                 Ok::<_, ProjectError>((d, i))
             }),
@@ -383,93 +653,108 @@ impl App {
         }
     }
 
+    /// A click in Calibrate mode: the next pending cross of the run. After the fourth, the X1
+    /// value field takes the keyboard focus. Without a run (the Calibration is set) it does
+    /// nothing but say what to do.
     fn place_calibration(&mut self, at: (f64, f64)) {
+        // Snap to a detected tick (unless Alt): only for a click that will be taken.
+        let at = match self.calibrate.next_slot() {
+            Some(slot) => {
+                let zoom = self.session.as_ref().map_or(1.0, |s| s.view.zoom());
+                let alt = self.alt;
+                state::snap_calibration(slot, at, zoom, alt, self.axes())
+            }
+            None => at,
+        };
         match self.calibrate.place(at) {
             Ok(slot) => {
-                if let Some(p) = self.session.as_ref().map(Session::project) {
-                    self.set_cal_value = Some(state::slot_value_text(&p.calibration, Some(slot)));
-                }
-                self.focus_cal_value = true;
-                self.info(format!(
-                    "{} placed at px {:.1}, py {:.1}: type its value and press Enter.",
-                    slot_name(slot),
-                    at.0,
-                    at.1
-                ));
+                let message = match self.calibrate.next_slot() {
+                    Some(next) => format!(
+                        "{} placed at px {:.1}, py {:.1}. Next: click {}. Esc takes the last one back.",
+                        slot_name(slot),
+                        at.0,
+                        at.1,
+                        slot_name(next)
+                    ),
+                    None => {
+                        self.focus_cal_value = true;
+                        format!(
+                            "{} placed at px {:.1}, py {:.1}. Type the four values (Enter moves on), then Apply.",
+                            slot_name(slot),
+                            at.0,
+                            at.1
+                        )
+                    }
+                };
+                self.info(message);
             }
-            Err(message) => self.error(message),
+            Err(message) => self.info(message),
         }
     }
 
+    /// A press on a Calibration cross outside a run: select it for the arrow keys.
     fn select_slot(&mut self, ui: &AppWindow, slot: CalibrationSlot) {
-        self.set_mode(ui, state::Mode::Calibrate);
-        self.calibrate.select(slot);
-        let Some(p) = self.session.as_ref().map(Session::project) else {
-            return;
-        };
-        self.set_cal_value = Some(state::slot_value_text(&p.calibration, Some(slot)));
-        let message = match p.calibration.point(slot) {
-            Some(_) => format!(
-                "{0} selected: click the image to move it, drag its cross, or type a new value.",
-                slot_name(slot)
-            ),
-            None => format!("{} selected: click the image to place it.", slot_name(slot)),
-        };
-        self.info(message);
-    }
-
-    /// The typed value of the current slot: sets the Calibration point (at the pending click,
-    /// or where it already is), then moves on to the next unset slot.
-    fn commit_calibration(&mut self, text: &str) {
-        let Some(p) = self.project() else {
-            return;
-        };
-        let result = state::parse_value(text)
-            .and_then(|value| self.calibrate.point_for(&p.calibration, value));
-        let (slot, point) = match result {
-            Ok(r) => r,
-            Err(message) => {
-                self.error(message);
-                return;
-            }
-        };
-        if self
-            .edit(|p| p.calibration.set_point(slot, point))
-            .is_none()
-        {
+        self.end_nudge_run();
+        // Navigate only selects: it stays in Navigate. Elsewhere a cross press means Calibrate.
+        if self.mode != state::Mode::Navigate {
+            self.set_mode(ui, state::Mode::Calibrate);
+        }
+        if self.calibrate.run {
             return;
         }
+        self.calibrate.slot = Some(slot);
+        self.selection.point = None;
+        let how = if self.mode == state::Mode::Navigate {
+            "use the arrow keys (Shift for 10 pixels)"
+        } else {
+            "drag its cross, or use the arrow keys (Shift for 10 pixels)"
+        };
+        self.info(format!("{} selected: {how}.", slot_name(slot)));
+    }
+
+    /// The Recalibrate button: a Calibration run over the existing Calibration, whose crosses
+    /// stay until Apply and whose values fill the fields.
+    fn recalibrate(&mut self, ui: &AppWindow) {
+        self.set_mode(ui, state::Mode::Calibrate);
         let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
             return;
         };
-        self.calibrate.committed(&cal);
-        self.set_cal_value = Some(state::slot_value_text(&cal, self.calibrate.slot));
-        let set = format!("{} = {} set.", slot_name(slot), format_value(point.value));
-        match self.calibrate.slot {
-            Some(next) => self.info(format!(
-                "{set} Next: click the image to place {}.",
-                slot_name(next)
-            )),
-            None if cal.is_complete() => self.info(format!("{set} The Calibration is complete.")),
-            None => self.error(format!("{set} {}", state::calibration_status(&cal))),
-        }
+        self.calibrate.recalibrate(&cal);
+        self.force_cal_values = true;
+        self.info("Recalibrate: click X1, X2, Y1 and Y2 in turn. Esc takes the last one back.");
     }
 
-    fn clear_slot(&mut self) {
-        let Some(slot) = self.calibrate.slot else {
+    /// Apply the four typed values: with a run, all four points (the pending positions) in one
+    /// edit; without, the values at the current positions. A refusal shows the error and keeps
+    /// the run and the Project.
+    fn apply_calibration(&mut self, texts: [String; 4]) {
+        let Some(p) = self.project() else {
             return;
         };
-        self.calibrate.pending = None;
-        if self
-            .edit(|p| {
-                p.calibration.clear_point(slot);
-                Ok::<_, CalibrationError>(())
-            })
-            .is_some()
-        {
-            self.set_cal_value = Some(String::new());
-            self.info(format!("{} cleared.", slot_name(slot)));
+        let was_run = self.calibrate.run;
+        let built = self.calibrate.apply(&p.calibration, &texts);
+        let cal = match built {
+            Ok(cal) => cal,
+            Err(message) => {
+                self.error(format!("Refused: {message}"));
+                return;
+            }
+        };
+        let edited = self.edit(|p| {
+            p.calibration = cal.clone();
+            Ok::<_, std::convert::Infallible>(())
+        });
+        if edited.is_none() {
+            return;
         }
+        self.calibrate.applied(&cal);
+        self.force_cal_values = true;
+        self.focus_canvas = true;
+        self.info(if was_run {
+            "Calibration applied."
+        } else {
+            "Calibration values applied."
+        });
     }
 
     fn move_cross(&mut self, slot: CalibrationSlot, to: (f64, f64)) {
@@ -485,7 +770,6 @@ impl App {
             .edit(|p| p.calibration.set_point(slot, point))
             .is_some()
         {
-            self.calibrate.pending = None;
             self.info(format!(
                 "{} moved to px {:.1}, py {:.1}.",
                 slot_name(slot),
@@ -515,7 +799,21 @@ impl App {
         }
     }
 
+    fn set_rotation_correction(&mut self, on: bool) {
+        if self
+            .edit(|p| p.calibration.set_rotation_correction(on))
+            .is_some()
+        {
+            self.info(if on {
+                "Rotation correction is on."
+            } else {
+                "Rotation correction is off."
+            });
+        }
+    }
+
     fn select_dataset(&mut self, index: usize) {
+        self.end_nudge_run();
         let Some(name) = self
             .project()
             .and_then(|p| p.datasets.get(index))
@@ -527,8 +825,37 @@ impl App {
         self.info(format!("Active Dataset: {name}."));
     }
 
+    /// The Trace control: Auto-trace the active Dataset in its colour, through the same
+    /// Operation as the agent tool, so the result is one undo step. A refusal goes to the status
+    /// line. A non-empty Dataset is replaced only with `replace` (the user confirmed).
+    fn auto_trace(&mut self, kind: TraceKind, n: usize, replace: bool) {
+        let Some(d) = self.selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let op = Operation::AutoTrace {
+            dataset: DatasetRef::Index(d),
+            kind,
+            n: Some(n),
+            tolerance: None,
+            replace,
+        };
+        match apply_with_image(&mut s.history, op, Some(&s.image)) {
+            Ok(outcome) => {
+                self.selection.point = None;
+                self.selection.normalise(s.project());
+                self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+    }
+
     fn add_dataset(&mut self, name: &str) {
-        if let Some(i) = self.edit(|p| p.add_dataset(name)) {
+        let colours = self.image_colours();
+        if let Some(i) = self.edit(|p| p.add_dataset_with_image_colours(name, &colours)) {
             self.selection.select_dataset(i);
             self.clear_dataset_name = true;
             let name = self.project().map(|p| p.datasets[i].name.clone());
@@ -536,6 +863,82 @@ impl App {
                 "Added Dataset `{}`; it is the active one.",
                 name.unwrap_or_default()
             ));
+        }
+    }
+
+    /// Set the colour of the active Dataset through the History (one undo step).
+    fn set_colour(&mut self, colour: [u8; 3]) {
+        let Some(d) = self.selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let name = self
+            .project()
+            .and_then(|p| p.datasets.get(d))
+            .map(|d| d.name.clone());
+        if self.edit(|p| p.set_dataset_colour(d, colour)).is_some() {
+            self.info(format!(
+                "Colour of `{}` set to {}.",
+                name.unwrap_or_default(),
+                state::format_hex(colour)
+            ));
+        }
+    }
+
+    fn colour_preset(&mut self, index: usize) {
+        if let Some(c) = state::PRESET_COLOURS.get(index) {
+            self.set_colour(*c);
+        }
+    }
+
+    fn colour_image(&mut self, index: usize) {
+        if let Some(c) = self.image_colours().get(index) {
+            self.set_colour(*c);
+        }
+    }
+
+    /// The typed `#rrggbb`: refused text leaves the colour as it is and the field shows it again.
+    fn commit_colour_hex(&mut self, text: &str) {
+        let Some(d) = self.selection.active else {
+            return;
+        };
+        self.refresh_hex = true;
+        match state::parse_hex(text) {
+            Ok(c) if self.project().is_some_and(|p| p.colour_of(d) == c) => {}
+            Ok(c) => self.set_colour(c),
+            Err(message) => self.error(message),
+        }
+    }
+
+    /// Arm the one-shot eyedropper (a second press disarms it).
+    fn arm_eyedropper(&mut self) {
+        if self.eyedropper {
+            self.eyedropper = false;
+            self.info("Eyedropper cancelled.");
+        } else if self.session.is_some() && self.selection.active.is_none() {
+            self.error("No active Dataset: add or select one first.");
+        } else if self.session.is_some() {
+            self.eyedropper = true;
+            self.info(EYEDROPPER_HINT);
+        }
+    }
+
+    /// The armed eyedropper's click, at screen position `at`: read that pixel of the source image.
+    fn sample_colour(&mut self, at: (f64, f64)) {
+        let Some(s) = &self.session else {
+            return;
+        };
+        let pixel = s
+            .view
+            .shows(at.0, at.1)
+            .then(|| state::pixel_at(&s.image, s.view.screen_to_image(at.0, at.1)))
+            .flatten();
+        match pixel {
+            Some(colour) => {
+                self.eyedropper = false;
+                self.set_colour(colour);
+            }
+            None => self.error("Click on the image to read a colour. Esc cancels the eyedropper."),
         }
     }
 
@@ -570,6 +973,7 @@ impl App {
     }
 
     fn select_point(&mut self, point: usize) {
+        self.end_nudge_run();
         if let Some(d) = self.selection.active
             && self
                 .project()
@@ -608,7 +1012,7 @@ impl App {
         let Some(s) = &self.session else {
             return;
         };
-        match save_export(s.project(), &s.folder) {
+        match save_export(s.project(), s.folder()) {
             Ok(path) => self.info(format!("Exported {}.", path.display())),
             Err(e) => self.error(e.to_string()),
         }
@@ -618,25 +1022,50 @@ impl App {
         let Some(s) = &self.session else {
             return;
         };
-        match save_overlay(s.project(), &s.folder) {
+        match save_overlay(s.project(), s.folder()) {
             Ok(path) => self.info(format!("Overlay written to {}.", path.display())),
             Err(e) => self.error(format!("Could not write the Overlay: {e}")),
         }
     }
 
     fn escape(&mut self, ui: &AppWindow) {
+        if self.eyedropper {
+            self.eyedropper = false;
+            self.drag = Drag::None;
+            self.info("Eyedropper cancelled.");
+            return;
+        }
         if self.drag != Drag::None {
             self.drag = Drag::None;
             return;
         }
+        self.end_nudge_run();
         match self.mode {
             state::Mode::Crop => self.set_mode(ui, state::Mode::Navigate),
-            state::Mode::Calibrate if self.calibrate.pending.is_some() => {
-                self.calibrate.pending = None;
-                self.info("Placement cancelled.");
-            }
+            state::Mode::Calibrate if self.calibrate.run => self.escape_run(),
             _ if self.selection.point.is_some() => self.selection.point = None,
+            state::Mode::Navigate if self.calibrate.slot.is_some() => self.calibrate.slot = None,
             _ => {}
+        }
+    }
+
+    /// Esc during a Calibration run: take back the last pending cross; with none left, end a
+    /// run over an existing Calibration (the first one has nothing to go back to).
+    fn escape_run(&mut self) {
+        if let Some(slot) = self.calibrate.step_back() {
+            self.info(format!(
+                "{} taken back: click the image to place it again.",
+                slot_name(slot)
+            ));
+            return;
+        }
+        let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
+            return;
+        };
+        if state::point_count(&cal) > 0 {
+            self.calibrate.cancel_run(&cal);
+            self.force_cal_values = true;
+            self.info("Recalibrate cancelled: the Calibration is as it was.");
         }
     }
 
@@ -672,29 +1101,119 @@ impl App {
         }
     }
 
-    fn save(&mut self) {
+    /// Save `project.json` through the two-writer guard; `overwrite` writes over a file changed
+    /// on disk, which only the user may agree to ([`Ctx::save`] asks).
+    fn save(&mut self, overwrite: bool) {
         let Some(s) = &mut self.session else {
             return;
         };
-        let folder = s.folder.display().to_string();
-        match s.project().save(&s.folder) {
+        let folder = s.folder().display().to_string();
+        let project = s.project().clone();
+        let result = if overwrite {
+            s.file.save_overwriting(&project)
+        } else {
+            s.file.save_checked(&project)
+        };
+        match result {
             Ok(()) => {
-                s.saved = s.project().clone();
+                s.saved = project;
                 self.info(format!("Saved {folder}."));
             }
+            Err(IoError::ChangedOnDisk(_)) => self.error(format!(
+                "Not saved: project.json in {folder} changed on disk just now. Save again to choose whether to overwrite it."
+            )),
             Err(e) => self.error(format!("Could not save {folder}: {e}")),
         }
+    }
+
+    /// Show the Session just made current (opened or created, by the user or the agent): its
+    /// image, a fitted view, Navigate mode and a fresh selection.
+    fn show_session(&mut self, ui: &AppWindow, message: String) {
+        let Some(s) = &self.session else {
+            return;
+        };
+        let (w, h) = s.image.dimensions();
+        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(s.image.as_raw(), w, h);
+        ui.set_source(Image::from_rgba8(pixels));
+        let mut selection = Selection::default();
+        selection.normalise(s.project());
+        let remembered = s.folder().to_path_buf();
+        self.mode = state::Mode::Navigate;
+        self.eyedropper = false;
+        self.drag = Drag::None;
+        self.cursor = None;
+        self.pointer = None;
+        self.selection = selection;
+        self.calibrate = Calibrate::default();
+        self.force_cal_values = true;
+        self.clear_dataset_name = true;
+        self.shown_fields = None;
+        self.frame(ui);
+        self.info(message);
+        self.remember_folder(&remembered);
+    }
+
+    /// Follow what an agent's request did (see [`control::dispatch`]), as after the user's own
+    /// edit, undo or Open.
+    fn after_agent(&mut self, ui: &AppWindow, change: control::Change, status: Option<String>) {
+        match change {
+            control::Change::None => {}
+            control::Change::Loaded => {
+                self.show_session(ui, status.unwrap_or_default());
+                return;
+            }
+            control::Change::Edited { crop, calibration } => {
+                // A drag in progress holds indexes the agent may just have changed: drop it.
+                self.drag = Drag::None;
+                // Indexes may now name other Points: drop the selected one.
+                self.selection.point = None;
+                if let Some(s) = &self.session {
+                    self.selection.normalise(s.project());
+                    if calibration {
+                        let cal = &s.project().calibration;
+                        if self.mode == state::Mode::Calibrate {
+                            self.calibrate.after_history(cal);
+                        } else if self
+                            .calibrate
+                            .slot
+                            .is_some_and(|slot| cal.point(slot).is_none())
+                        {
+                            self.calibrate.slot = None;
+                        }
+                        self.force_cal_values = true;
+                    }
+                }
+                if crop {
+                    self.frame(ui);
+                }
+            }
+        }
+        if let Some(status) = status {
+            self.info(status);
+        }
+    }
+}
+
+const EYEDROPPER_HINT: &str =
+    "Eyedropper: click a pixel of the image to use its colour for the active Dataset. Esc cancels.";
+
+/// The hint under the canvas: the eyedropper's while it is armed, else the mode's.
+fn hint(app: &App) -> &'static str {
+    if app.eyedropper {
+        EYEDROPPER_HINT
+    } else {
+        mode_hint(app.mode)
     }
 }
 
 fn mode_hint(mode: state::Mode) -> &'static str {
     match mode {
         state::Mode::Navigate => {
-            "Navigate: left drag pans. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans."
+            "Navigate: left drag pans; a click selects a Point or a Calibration cross (and never adds one), a click on empty canvas deselects. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans."
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => {
-            "Calibrate: click the image to place X1, X2, Y1 and Y2 in turn, typing each value then Enter. Drag a cross to move it."
+            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
         }
         state::Mode::Pick => {
             "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
@@ -749,9 +1268,12 @@ fn image_rect(r: Rect) -> ImageRect {
     }
 }
 
-fn colour(index: usize) -> Color {
-    let [r, g, b, _] = dataset_colour(index).0;
+fn rgb_color([r, g, b]: [u8; 3]) -> Color {
     Color::from_rgb_u8(r, g, b)
+}
+
+fn colour(p: &Project, index: usize) -> Color {
+    rgb_color(p.colour_of(index))
 }
 
 /// The Points to draw: every Dataset in its colour, the active one last (on top), the Point
@@ -764,7 +1286,7 @@ fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
         .chain(sel.active.filter(|a| *a < n));
     let mut out = Vec::new();
     for d in order {
-        let color = colour(d);
+        let color = colour(p, d);
         for (i, pt) in p.datasets[d].points.iter().enumerate() {
             let (x, y) = match moving {
                 Some((hit, at)) if hit == (d, i) => at,
@@ -782,8 +1304,9 @@ fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
     out
 }
 
-/// The Calibration crosses to draw: each set point tagged with its value, the one being dragged
-/// where it is dragged, and a placed point still waiting for its value.
+/// The Calibration crosses to draw: each set point tagged with its value (the old ones stay
+/// during a run, until Apply), the one being dragged where it is dragged, and the run's pending
+/// crosses, still waiting for their values.
 fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -> Vec<CalCross> {
     let cal = &p.calibration;
     let moving = drag.moving_cross();
@@ -803,37 +1326,40 @@ fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -
             });
         }
     }
-    if let (state::Mode::Calibrate, Some(slot), Some((x, y))) =
-        (mode, calibrate.slot, calibrate.pending)
-    {
-        out.push(CalCross {
-            x: x as f32,
-            y: y as f32,
-            tag: format!("{} ?", slot_name(slot)).into(),
-            pending: true,
-            x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
-        });
+    if mode == state::Mode::Calibrate && calibrate.run {
+        for (slot, (x, y)) in SLOTS.into_iter().zip(calibrate.pending.iter().copied()) {
+            out.push(CalCross {
+                x: x as f32,
+                y: y as f32,
+                tag: format!("{} ?", slot_name(slot)).into(),
+                pending: true,
+                x_axis: matches!(slot, CalibrationSlot::X1 | CalibrationSlot::X2),
+            });
+        }
     }
     out
 }
 
 fn calibration_prompt(app: &App, p: &Project) -> String {
-    if app.mode != state::Mode::Calibrate {
-        return "Choose Calibrate, or a slot above, to place X1, X2, Y1 and Y2.".into();
+    let cal = &app.calibrate;
+    if app.mode == state::Mode::Calibrate && cal.run {
+        return match cal.next_slot() {
+            Some(slot) => format!(
+                "Click the image to place {} ({} of 4 placed). Esc takes the last one back.",
+                slot_name(slot),
+                cal.pending.len()
+            ),
+            None => "All four placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
+                .into(),
+        };
     }
-    match (app.calibrate.slot, app.calibrate.pending) {
-        (None, _) => {
-            "Calibration complete. Choose a slot to place it again, or drag a cross.".into()
+    match state::point_count(&p.calibration) {
+        0 => "Choose Calibrate, then click X1, X2, Y1 and Y2 on the image.".into(),
+        4 => {
+            "Drag a cross to move it, or edit a value and Apply. Recalibrate places all four again."
+                .into()
         }
-        (Some(slot), Some((x, y))) => format!(
-            "Value of {} at px {x:.1}, py {y:.1}: type it, then Enter.",
-            slot_name(slot)
-        ),
-        (Some(slot), None) if p.calibration.point(slot).is_some() => format!(
-            "{}: click the image to move it, or type a new value.",
-            slot_name(slot)
-        ),
-        (Some(slot), None) => format!("Click the image to place {}.", slot_name(slot)),
+        _ => "Calibration incomplete: click Recalibrate to place all four points.".into(),
     }
 }
 
@@ -871,22 +1397,50 @@ fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Project>) {
     ui.set_meta_x(state::choice_index(&meta, MetaField::XCondition));
 }
 
+/// The window title's note that an agent can drive the window.
+fn port_tag(port: Option<u16>) -> String {
+    port.map(|p| format!(" (control port {p})"))
+        .unwrap_or_default()
+}
+
 /// Copy the App's state into the window (everything but the image itself).
 fn push(ui: &AppWindow, app: &mut App) {
     ui.set_status(app.status.as_str().into());
     ui.set_status_error(app.status_error);
     ui.set_mode(ui_mode(app.mode));
-    ui.set_mode_hint(mode_hint(app.mode).into());
+    ui.set_mode_hint(hint(app).into());
+    ui.set_eyedropper_armed(app.eyedropper);
+    ui.set_loupe_factor(i32::from(app.loupe_factor));
+    ui.set_loupe_always(app.loupe_always);
+    ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
+    ui.set_settings_loupe_always(app.settings.loupe_always);
+    ui.set_default_folder(
+        app.settings
+            .default_folder
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_marker_size(app.settings.marker_size.index());
+    ui.set_marker_scale(app.settings.marker_size.scale() as f32);
     ui.set_panning(app.drag.is_panning());
-    if let Some(text) = app.set_cal_value.take() {
-        ui.set_cal_value(text.into());
+    if app.shown_recent.as_ref() != Some(&app.settings.recent) {
+        let titles: Vec<SharedString> = app
+            .settings
+            .recent
+            .iter()
+            .map(|p| recent_title(p))
+            .collect();
+        ui.set_recent_titles(ModelRc::new(VecModel::from(titles)));
+        app.shown_recent = Some(app.settings.recent.clone());
     }
     if std::mem::take(&mut app.clear_dataset_name) {
         ui.set_dataset_name("".into());
     }
 
     let Some(s) = &app.session else {
-        ui.set_window_title("digiplot".into());
+        ui.set_window_title(format!("digiplot{}", port_tag(app.control_port)).into());
         ui.set_has_project(false);
         ui.set_has_crop(false);
         ui.set_show_crop(false);
@@ -894,9 +1448,12 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_can_undo(false);
         ui.set_can_redo(false);
         ui.set_cursor_info("".into());
+        ui.set_loupe_visible(false);
         ui.set_has_dataset(false);
         ui.set_has_selection(false);
-        ui.set_cal_can_set(false);
+        ui.set_cal_can_apply(false);
+        ui.set_cal_can_recalibrate(false);
+        ui.set_cal_run(false);
         ui.set_points_title("Points".into());
         ui.set_digitise_command("".into());
         ui.set_export_names("".into());
@@ -907,16 +1464,22 @@ fn push(ui: &AppWindow, app: &mut App) {
         sync(&app.models.slots, Vec::new());
         sync(&app.models.datasets, Vec::new());
         sync(&app.models.points, Vec::new());
+        sync(&app.models.image_colours, Vec::new());
+        ui.set_dataset_colour(Color::from_rgb_u8(0, 0, 0));
+        ui.set_colour_hex("".into());
+        app.shown_hex = None;
         push_metadata(ui, app, None);
         return;
     };
     let p = s.project();
     let dirty = if s.is_dirty() { "*" } else { "" };
-    ui.set_window_title(format!("{}{dirty} - digiplot", p.name).into());
+    ui.set_window_title(
+        format!("{}{dirty} - digiplot{}", p.name, port_tag(app.control_port)).into(),
+    );
     ui.set_has_project(true);
     ui.set_can_undo(s.history.can_undo());
     ui.set_can_redo(s.history.can_redo());
-    ui.set_project_folder(s.folder.display().to_string().into());
+    ui.set_project_folder(s.folder().display().to_string().into());
     ui.set_image_info(format!("{} × {} px", p.image_width, p.image_height).into());
     ui.set_crop_info(crop_text(p.crop).into());
     ui.set_has_crop(p.crop.is_some());
@@ -957,27 +1520,67 @@ fn push(ui: &AppWindow, app: &mut App) {
     if let Some(r) = rubber {
         ui.set_rubber(image_rect(r));
     }
+    let aiming = matches!(app.mode, state::Mode::Calibrate | state::Mode::Pick);
+    let loupe_pointer = app
+        .pointer
+        .filter(|_| loupe_visible(app.loupe_factor, app.loupe_always, aiming, true));
+    ui.set_loupe_visible(loupe_pointer.is_some());
+    if let Some(at) = loupe_pointer {
+        let l = v.loupe(at, app.loupe_factor);
+        ui.set_loupe_x(l.x as f32);
+        ui.set_loupe_y(l.y as f32);
+        ui.set_loupe_zoom(l.zoom as f32);
+        ui.set_loupe_ix(l.image_x as f32);
+        ui.set_loupe_iy(l.image_y as f32);
+    }
     sync(&app.models.markers, markers(p, &app.selection, &app.drag));
     sync(
         &app.models.crosses,
         crosses(p, &app.calibrate, app.mode, &app.drag),
     );
 
-    // Calibration panel.
+    // Calibration panel: during a run the pending positions, else the Calibration's.
     let calibrating = app.mode == state::Mode::Calibrate;
+    let run = calibrating && app.calibrate.run;
     let slots = SLOTS
         .iter()
-        .map(|slot| SlotItem {
+        .enumerate()
+        .map(|(i, slot)| SlotItem {
             name: slot_name(*slot).into(),
-            text: state::slot_text(&p.calibration, *slot).into(),
-            current: calibrating && app.calibrate.slot == Some(*slot),
+            text: match (run, app.calibrate.pending.get(i)) {
+                (true, Some((x, y))) => format!("px {x:.1}, py {y:.1} (pending)"),
+                (true, None) => "click to place".into(),
+                (false, _) => state::slot_text(&p.calibration, *slot),
+            }
+            .into(),
+            current: if run {
+                app.calibrate.next_slot() == Some(*slot)
+            } else {
+                (calibrating || app.mode == state::Mode::Navigate)
+                    && app.calibrate.slot == Some(*slot)
+            },
         })
         .collect();
     sync(&app.models.slots, slots);
+    let values = if run {
+        app.calibrate.values.clone()
+    } else {
+        state::value_texts(&p.calibration)
+    };
+    if app.shown_cal_values.as_ref() != Some(&values) || std::mem::take(&mut app.force_cal_values) {
+        ui.set_cal_value_0(values[0].as_str().into());
+        ui.set_cal_value_1(values[1].as_str().into());
+        ui.set_cal_value_2(values[2].as_str().into());
+        ui.set_cal_value_3(values[3].as_str().into());
+        app.shown_cal_values = Some(values);
+    }
     ui.set_cal_prompt(calibration_prompt(app, p).into());
-    ui.set_cal_can_set(calibrating && app.calibrate.slot.is_some());
+    ui.set_cal_run(run);
+    ui.set_cal_can_apply(app.calibrate.can_apply(&p.calibration));
+    ui.set_cal_can_recalibrate(!run);
     ui.set_x_log(p.calibration.x_scale == AxisScale::Log10);
     ui.set_y_log(p.calibration.y_scale == AxisScale::Log10);
+    ui.set_rotation_correction(p.calibration.rotation_correction);
     ui.set_cal_status(state::calibration_status(&p.calibration).into());
 
     // Datasets and point list.
@@ -988,11 +1591,22 @@ fn push(ui: &AppWindow, app: &mut App) {
         .map(|(i, d)| DatasetItem {
             name: d.name.as_str().into(),
             count: d.points.len() as i32,
-            color: colour(i),
+            color: colour(p, i),
             active: app.selection.active == Some(i),
         })
         .collect();
     sync(&app.models.datasets, datasets);
+    sync(
+        &app.models.image_colours,
+        s.image_colours.iter().copied().map(rgb_color).collect(),
+    );
+    let active_colour = app.selection.active.map(|d| p.colour_of(d));
+    ui.set_dataset_colour(active_colour.map_or(Color::from_rgb_u8(0, 0, 0), rgb_color));
+    let hex = active_colour.map(state::format_hex).unwrap_or_default();
+    if app.shown_hex.as_ref() != Some(&hex) || std::mem::take(&mut app.refresh_hex) {
+        ui.set_colour_hex(hex.as_str().into());
+    }
+    app.shown_hex = Some(hex);
     ui.set_has_dataset(app.selection.active.is_some());
     ui.set_has_selection(app.selection.point.is_some());
     let (title, rows) = match app.selection.active {
@@ -1018,7 +1632,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     sync(&app.models.points, rows);
 
     // Export.
-    let export_path = s.folder.join(export_file_name(p));
+    let export_path = s.folder().join(export_file_name(p));
     ui.set_digitise_command(digitise_command(p, &export_path).into());
     ui.set_export_names(
         format!(
@@ -1034,6 +1648,9 @@ fn push(ui: &AppWindow, app: &mut App) {
 
     if std::mem::take(&mut app.focus_cal_value) {
         ui.invoke_focus_cal_value();
+    }
+    if std::mem::take(&mut app.focus_canvas) {
+        ui.invoke_focus_canvas();
     }
 }
 
@@ -1101,15 +1718,30 @@ impl Ctx {
         else {
             return;
         };
-        let mut folder_dialog = self.file_dialog("Choose where to create the Project folder");
-        if let Some(dir) = image.parent() {
-            folder_dialog = folder_dialog.set_directory(dir);
-        }
-        let Some(parent) = folder_dialog.pick_folder() else {
-            return;
+        let default_folder = self.app.borrow().settings.default_folder.clone();
+        let parent = match default_folder {
+            Some(dir) if dir.is_dir() => dir,
+            missing => {
+                if let Some(dir) = missing {
+                    let message = format!(
+                        "The default Project folder {} no longer exists; choose where to create the Project.",
+                        dir.display()
+                    );
+                    self.update(move |_, app| app.info(message));
+                }
+                let mut folder_dialog =
+                    self.file_dialog("Choose where to create the Project folder");
+                if let Some(dir) = image.parent() {
+                    folder_dialog = folder_dialog.set_directory(dir);
+                }
+                let Some(parent) = folder_dialog.pick_folder() else {
+                    return;
+                };
+                parent
+            }
         };
-        match Project::create(&image, &parent) {
-            Ok((project, folder)) => self.load(project, folder, "Created"),
+        match ProjectFile::create(&image, &parent) {
+            Ok((file, project)) => self.load(file, project, "Created"),
             Err(e) => self.update(move |_, app| {
                 app.error(format!(
                     "Could not create a Project from {} in {}: {e}",
@@ -1117,6 +1749,18 @@ impl Ctx {
                     parent.display()
                 ))
             }),
+        }
+    }
+
+    /// Settings ▸ default Project folder ▸ Choose…
+    fn choose_default_folder(&self) {
+        let current = self.app.borrow().settings.default_folder.clone();
+        let mut dialog = self.file_dialog("Choose the default Project folder");
+        if let Some(dir) = current.filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            self.update(move |_, app| app.set_default_folder(Some(folder)));
         }
     }
 
@@ -1134,55 +1778,211 @@ impl Ctx {
     }
 
     fn open_folder(&self, folder: PathBuf) {
-        match Project::open(&folder) {
-            Ok(project) => self.load(project, folder, "Opened"),
+        match ProjectFile::open(&folder) {
+            Ok((file, project)) => self.load(file, project, "Opened"),
             Err(e) => self.update(move |_, app| {
+                app.forget_folder(&folder);
                 app.error(format!("Could not open {}: {e}", folder.display()))
             }),
         }
     }
 
+    /// Open Recent ▸ entry `index`: ask before discarding unsaved changes, then open it.
+    fn open_recent(&self, index: usize) {
+        let Some(folder) = self.app.borrow().settings.recent.get(index).cloned() else {
+            return;
+        };
+        if self.confirm_discard() {
+            self.open_folder(folder);
+        }
+    }
+
+    /// Quit: ask before discarding unsaved changes, then end the event loop.
+    fn quit(&self) {
+        if self.confirm_discard() {
+            let _ = slint::quit_event_loop();
+        }
+    }
+
     /// Show a Project: decode its image, reset the History, the view and the selection.
-    fn load(&self, project: Project, folder: PathBuf, verb: &'static str) {
-        let decoded = match project.load_image(&folder) {
-            Ok(image) => image.to_rgba8(),
-            Err(e) => {
-                self.update(move |_, app| {
-                    app.error(format!(
-                        "Could not read the image of {}: {e}",
-                        folder.display()
-                    ))
-                });
+    fn load(&self, file: ProjectFile, project: Project, verb: &'static str) {
+        let folder = file.folder().to_path_buf();
+        match Session::new(file, project) {
+            Ok(session) => self.update(move |ui, app| {
+                app.session = Some(session);
+                app.show_session(ui, format!("{verb} {}.", folder.display()));
+            }),
+            Err(e) => self.update(move |_, app| {
+                app.forget_folder(&folder);
+                app.error(format!(
+                    "Could not read the image of {}: {e}",
+                    folder.display()
+                ))
+            }),
+        }
+    }
+
+    /// Save; when `project.json` changed on disk since it was opened or saved (an agent working
+    /// on the folder, another digiplot window), ask before overwriting it.
+    fn save(&self) {
+        let check = {
+            // As in `update`: if the App is borrowed (a callback in progress), save right after.
+            let Ok(app) = self.app.try_borrow() else {
+                let c = self.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || c.save());
+                return;
+            };
+            app.session
+                .as_ref()
+                .map(|s| (s.file.changed_on_disk(), s.folder().display().to_string()))
+        };
+        let Some((changed, folder)) = check else {
+            return;
+        };
+        match changed {
+            Ok(false) => self.update(|_, app| app.save(false)),
+            Ok(true) if self.confirm_overwrite(&folder) => self.update(|_, app| app.save(true)),
+            Ok(true) => self.update(move |_, app| {
+                app.info(format!(
+                    "Not saved: project.json in {folder} was changed by another program, and stays as it is. Reopen the Project to see that version (this window's changes would be lost), or save again to overwrite it."
+                ))
+            }),
+            Err(e) => self.update(move |_, app| {
+                app.error(format!("Could not check project.json in {folder}: {e}"))
+            }),
+        }
+    }
+
+    /// The Trace button: confirm before replacing the Points of a non-empty Dataset, then trace.
+    fn trace(&self, kind: TraceKind, n_text: &str) {
+        let n = match state::parse_trace_n(n_text) {
+            Ok(n) => n,
+            Err(message) => {
+                self.update(move |_, app| app.error(message));
                 return;
             }
         };
-        let (w, h) = decoded.dimensions();
-        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(decoded.as_raw(), w, h);
-        drop(decoded);
-        self.update(move |ui, app| {
-            ui.set_source(Image::from_rgba8(pixels));
-            let message = format!("{verb} {}.", folder.display());
-            let mut selection = Selection::default();
-            selection.normalise(&project);
-            app.session = Some(Session {
-                folder,
-                history: History::new(project.clone()),
-                saved: project,
-                view: View::new(f64::from(w), f64::from(h)),
-                auto_fit: true,
-            });
-            app.mode = state::Mode::Navigate;
-            app.drag = Drag::None;
-            app.cursor = None;
-            app.selection = selection;
-            app.calibrate = Calibrate::default();
-            app.set_cal_value = Some(String::new());
-            app.clear_dataset_name = true;
-            app.shown_fields = None;
-            app.frame(ui);
-            app.info(message);
-        });
+        let existing = {
+            let app = self.app.borrow();
+            app.selection
+                .active
+                .and_then(|d| app.project()?.datasets.get(d))
+                .map(|d| (d.name.clone(), d.points.len()))
+        };
+        let replace = match existing {
+            Some((name, points)) if points > 0 => {
+                let mut dialog = MessageDialog::new()
+                    .set_level(MessageLevel::Warning)
+                    .set_title("Replace the Points?")
+                    .set_description(format!(
+                        "`{name}` has {points} Points. Tracing replaces them (Ctrl+Z brings them back). Replace?"
+                    ))
+                    .set_buttons(MessageButtons::YesNo);
+                if let Some(ui) = self.ui.upgrade() {
+                    dialog = dialog.set_parent(&ui.window().window_handle());
+                }
+                if dialog.show() != MessageDialogResult::Yes {
+                    return;
+                }
+                true
+            }
+            _ => false,
+        };
+        self.update(move |_, app| app.auto_trace(kind, n, replace));
     }
+
+    /// Ask whether to write over a `project.json` another program changed.
+    fn confirm_overwrite(&self, folder: &str) -> bool {
+        let mut dialog = MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title("project.json changed on disk")
+            .set_description(format!(
+                "project.json in {folder} was changed by another program since you opened or last saved it (an agent working on the folder, or another digiplot window).\n\nOverwrite it with what this window shows? Their changes in the file would be lost. No leaves the file as it is and keeps this window's changes unsaved."
+            ))
+            .set_buttons(MessageButtons::YesNo);
+        if let Some(ui) = self.ui.upgrade() {
+            dialog = dialog.set_parent(&ui.window().window_handle());
+        }
+        dialog.show() == MessageDialogResult::Yes
+    }
+
+    /// Run one Control port request on the UI thread (see [`control::dispatch`]): change the
+    /// Project through its History, refresh the window, and send the reply back. Never shows a
+    /// dialog: what would need the user's consent is refused with a message for the agent.
+    fn agent(&self, request: Request, reply: mpsc::Sender<Reply>) {
+        let Some(ui) = self.ui.upgrade() else {
+            let _ = reply.send(Reply::Error("the digiplot window is closed".into()));
+            return;
+        };
+        // As in `update`: if the App is borrowed (a callback in progress), run right after.
+        let Ok(mut app) = self.app.try_borrow_mut() else {
+            let c = self.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || c.agent(request, reply));
+            return;
+        };
+        let handled = control::dispatch(&mut app.session, request);
+        app.after_agent(&ui, handled.change, handled.status);
+        push(&ui, &mut app);
+        let _ = reply.send(handled.reply);
+    }
+}
+
+thread_local! {
+    /// The window and its App, for the Control port's requests (run on the UI thread only).
+    static AGENT_CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+}
+
+/// The Control port's handler, called on its listener thread: hand the request to the UI thread
+/// and wait for its reply. `hello` is answered here, so a client can connect while the UI thread
+/// is busy (a dialog is open).
+fn on_ui_thread(request: Request) -> Reply {
+    if request == Request::Hello {
+        return Reply::Hello(Hello::this());
+    }
+    let (tx, rx) = mpsc::channel();
+    let posted =
+        slint::invoke_from_event_loop(move || match AGENT_CTX.with(|c| c.borrow().clone()) {
+            Some(ctx) => ctx.agent(request, tx),
+            None => {
+                let _ = tx.send(Reply::Error("the digiplot window is not ready".into()));
+            }
+        });
+    if let Err(e) = posted {
+        return Reply::Error(format!("the digiplot window is closing ({e})"));
+    }
+    rx.recv().unwrap_or_else(|_| {
+        Reply::Error("the digiplot window is closing: the request was not run".into())
+    })
+}
+
+/// Listen on the Control port (127.0.0.1 only) for `digiplot-mcp --connect`.
+fn start_control(ctx: &Ctx, port: u16) {
+    match digiplot_core::control::bind(port) {
+        Ok(listener) => {
+            AGENT_CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+            digiplot_core::control::serve(listener, on_ui_thread);
+            ctx.update(move |_, app| {
+                app.control_port = Some(port);
+                app.info(format!(
+                    "Control port 127.0.0.1:{port} open: an agent can drive this window with `digiplot-mcp --connect {port}`. Open an image or a Project to start."
+                ));
+            });
+        }
+        Err(e) => ctx.update(move |_, app| {
+            app.error(format!(
+                "Could not open the Control port {port}: {e}. Is another digiplot using it? Start with --control <another port>."
+            ))
+        }),
+    }
+}
+
+/// Menu line of a Recent Project: its folder name, then the full path.
+fn recent_title(folder: &std::path::Path) -> SharedString {
+    let name = folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    format!("{name}  ({})", folder.display()).into()
 }
 
 fn choices(field: MetaField) -> ModelRc<SharedString> {
@@ -1196,7 +1996,36 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_open_project(move || c.open_project());
     let c = ctx.clone();
-    ui.on_save_project(move || c.update(|_, app| app.save()));
+    ui.on_open_recent(move |index| c.open_recent(usize::try_from(index).unwrap_or(usize::MAX)));
+    let c = ctx.clone();
+    ui.on_clear_recent(move || c.update(|_, app| app.clear_recent()));
+    let c = ctx.clone();
+    ui.on_set_default_loupe_factor(move |factor| {
+        if let Some(factor) = u8::try_from(factor)
+            .ok()
+            .filter(|f| LOUPE_FACTORS.contains(f))
+        {
+            c.update(move |_, app| app.set_default_loupe_factor(factor));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_set_default_loupe_always(move |on| {
+        c.update(move |_, app| app.set_default_loupe_always(on))
+    });
+    let c = ctx.clone();
+    ui.on_settings_choose_folder(move || c.choose_default_folder());
+    let c = ctx.clone();
+    ui.on_settings_clear_folder(move || c.update(|_, app| app.set_default_folder(None)));
+    let c = ctx.clone();
+    ui.on_settings_marker_size(move |index| {
+        if let Some(size) = MarkerSize::from_index(index) {
+            c.update(move |_, app| app.set_marker_size(size));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_quit(move || c.quit());
+    let c = ctx.clone();
+    ui.on_save_project(move || c.save());
     let c = ctx.clone();
     ui.on_undo(move || c.update(|ui, app| app.history_step(ui, true)));
     let c = ctx.clone();
@@ -1236,13 +2065,18 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         c.update(move |_, app| app.pointer_moved((f64::from(x), f64::from(y))))
     });
     let c = ctx.clone();
-    ui.on_canvas_drag_end(move |button, x, y| {
-        c.update(move |ui, app| app.drag_end(ui, button, (f64::from(x), f64::from(y))))
+    ui.on_canvas_drag_end(move |button, x, y, alt| {
+        c.update(move |ui, app| app.drag_end(ui, button, (f64::from(x), f64::from(y)), alt))
     });
     let c = ctx.clone();
     ui.on_canvas_drag_cancel(move || c.update(|_, app| app.drag = Drag::None));
     let c = ctx.clone();
-    ui.on_canvas_left(move || c.update(|_, app| app.cursor = None));
+    ui.on_canvas_left(move || {
+        c.update(|_, app| {
+            app.cursor = None;
+            app.pointer = None;
+        })
+    });
     let c = ctx.clone();
     ui.on_canvas_wheel(move |x, y, delta| {
         c.update(move |_, app| {
@@ -1256,31 +2090,45 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_canvas_escape(move || c.update(|ui, app| app.escape(ui)));
     let c = ctx.clone();
+    ui.on_canvas_nudge(move |dx, dy, shift| c.update(move |_, app| app.nudge(dx, dy, shift)));
+    let c = ctx.clone();
     ui.on_canvas_key(move |text, ctrl, shift| {
         let Some(command) = state::shortcut(&text, ctrl, shift) else {
             return false;
         };
-        c.update(move |ui, app| match command {
-            Command::Undo => app.history_step(ui, true),
-            Command::Redo => app.history_step(ui, false),
-            Command::Delete => app.delete_selected(),
-            Command::Save => app.save(),
-        });
+        match command {
+            // Saving may ask the user (project.json changed on disk): not inside `update`.
+            Command::Save => c.save(),
+            Command::Undo => c.update(|ui, app| app.history_step(ui, true)),
+            Command::Redo => c.update(|ui, app| app.history_step(ui, false)),
+            Command::Delete => c.update(|_, app| app.delete_selected()),
+        }
         true
     });
 
     let c = ctx.clone();
-    ui.on_cal_select_slot(move |i| {
-        if let Some(slot) = usize::try_from(i).ok().and_then(|i| SLOTS.get(i)).copied() {
-            c.update(move |ui, app| app.select_slot(ui, slot));
+    ui.on_loupe_set_factor(move |factor| {
+        if let Some(factor) = u8::try_from(factor)
+            .ok()
+            .filter(|f| LOUPE_FACTORS.contains(f))
+        {
+            c.update(move |_, app| app.loupe_factor = factor);
         }
     });
     let c = ctx.clone();
-    ui.on_cal_commit(move |text| c.update(move |_, app| app.commit_calibration(&text)));
+    ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
+
     let c = ctx.clone();
-    ui.on_cal_clear(move || c.update(|_, app| app.clear_slot()));
+    ui.on_cal_apply(move |x1, x2, y1, y2| {
+        let texts = [x1, x2, y1, y2].map(String::from);
+        c.update(move |_, app| app.apply_calibration(texts));
+    });
+    let c = ctx.clone();
+    ui.on_cal_recalibrate(move || c.update(|ui, app| app.recalibrate(ui)));
     let c = ctx.clone();
     ui.on_cal_scale(move |x_axis, log| c.update(move |_, app| app.set_scale(x_axis, log)));
+    let c = ctx.clone();
+    ui.on_cal_rotation(move |on| c.update(move |_, app| app.set_rotation_correction(on)));
     let c = ctx.clone();
     ui.on_dataset_select(move |i| {
         if let Ok(i) = usize::try_from(i) {
@@ -1292,7 +2140,25 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_dataset_rename(move |name| c.update(move |_, app| app.rename_dataset(&name)));
     let c = ctx.clone();
+    ui.on_trace(move |kind, n| c.trace(state::trace_kind(kind), &n));
+    let c = ctx.clone();
     ui.on_dataset_delete(move || c.update(|_, app| app.delete_dataset()));
+    let c = ctx.clone();
+    ui.on_colour_preset(move |i| {
+        if let Ok(i) = usize::try_from(i) {
+            c.update(move |_, app| app.colour_preset(i));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_colour_image(move |i| {
+        if let Ok(i) = usize::try_from(i) {
+            c.update(move |_, app| app.colour_image(i));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_colour_hex_commit(move |text| c.update(move |_, app| app.commit_colour_hex(&text)));
+    let c = ctx.clone();
+    ui.on_eyedropper(move || c.update(|_, app| app.arm_eyedropper()));
     let c = ctx.clone();
     ui.on_point_select(move |i| {
         if let Ok(i) = usize::try_from(i) {
@@ -1325,12 +2191,25 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let command_line = control::parse_command_line(std::env::args_os().skip(1));
     let ui = AppWindow::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_loupe_size(LOUPE_SIZE as f32);
     ui.set_source_choices(choices(MetaField::Source));
     ui.set_type_choices(choices(MetaField::RecordType));
     ui.set_x_choices(choices(MetaField::XCondition));
-    let app = App::new();
+    let presets: Vec<Color> = state::PRESET_COLOURS
+        .iter()
+        .copied()
+        .map(rgb_color)
+        .collect();
+    ui.set_colour_presets(ModelRc::new(VecModel::from(presets)));
+    let config_dir = settings::config_dir();
+    let settings = config_dir
+        .as_deref()
+        .map(Settings::load)
+        .unwrap_or_default();
+    let app = App::new(settings, config_dir);
     app.models.attach(&ui);
     let ctx = Ctx {
         ui: ui.as_weak(),
@@ -1339,10 +2218,19 @@ fn main() -> Result<(), slint::PlatformError> {
     connect(&ui, &ctx);
     ctx.update(|_, app| app.info("Open an image (PNG or JPEG) or a Project to start."));
 
-    if let Some(arg) = std::env::args_os().nth(1) {
+    let command_line = command_line.unwrap_or_else(|e| {
+        // Release builds have no console: the status line says it.
+        eprintln!("digiplot: {e}");
+        ctx.update(move |_, app| app.error(format!("Command line: {e}")));
+        control::CommandLine::default()
+    });
+    if let Some(port) = command_line.control {
+        start_control(&ctx, port);
+    }
+    if let Some(folder) = command_line.folder {
         let c = ctx.clone();
         // After the event loop starts, so the canvas has its size for the first fit.
-        slint::Timer::single_shot(Duration::ZERO, move || c.open_folder(PathBuf::from(arg)));
+        slint::Timer::single_shot(Duration::ZERO, move || c.open_folder(folder));
     }
     ui.run()
 }

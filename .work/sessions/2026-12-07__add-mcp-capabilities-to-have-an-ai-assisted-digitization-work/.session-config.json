@@ -1,0 +1,303 @@
+{
+  "session_id": "2026-12-07__add-mcp-capabilities-to-have-an-ai-assisted-digitization-work",
+  "feature_name": "add mcp capabilities to have an AI assisted digitization work",
+  "scratch_dir": ".scratch/tests/2026-12-07__add-mcp-capabilities-to-have-an-ai-assisted-digitization-work",
+  "created_at": "2026-12-07T18:41:27.433Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-07T18:41:27.433Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T19:11:40.893Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-07T19:12:07.190Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T19:12:07.325Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T19:13:15.252Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/mcp-ai-digitisation",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-07T19:13:15.297Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-operations.md",
+        "02-plan/tickets/02-core-agent-view.md",
+        "02-plan/tickets/03-core-axis-detection.md",
+        "02-plan/tickets/04-core-auto-trace.md",
+        "02-plan/tickets/05-mcp-headless.md",
+        "02-plan/tickets/06-live-control-port.md",
+        "02-plan/tickets/07-gui-trace-and-tick-snap.md",
+        "02-plan/tickets/08-docs.md"
+      ],
+      "detail": {
+        "tickets": 8
+      }
+    },
+    {
+      "at": "2026-12-07T19:13:26.447Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-operations.md",
+        "03-implement/01-core-operations/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-operations"
+      }
+    },
+    {
+      "at": "2026-12-07T19:24:20.116Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-operations/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-operations",
+        "commit": "d081c21"
+      }
+    },
+    {
+      "at": "2026-12-07T19:24:25.875Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-core-agent-view.md",
+        "03-implement/02-core-agent-view/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-core-agent-view"
+      }
+    },
+    {
+      "at": "2026-12-07T19:28:09.430Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-core-agent-view/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-core-agent-view",
+        "commit": "1e683e5"
+      }
+    },
+    {
+      "at": "2026-12-07T19:28:09.978Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-core-axis-detection.md",
+        "03-implement/03-core-axis-detection/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-axis-detection"
+      }
+    },
+    {
+      "at": "2026-12-07T19:33:57.853Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-core-axis-detection/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-axis-detection",
+        "commit": "721088a"
+      }
+    },
+    {
+      "at": "2026-12-07T19:33:58.416Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-core-auto-trace.md",
+        "03-implement/04-core-auto-trace/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-core-auto-trace"
+      }
+    },
+    {
+      "at": "2026-12-07T19:45:41.405Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-core-auto-trace/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-core-auto-trace",
+        "commit": "cd8f653"
+      }
+    },
+    {
+      "at": "2026-12-07T19:45:48.442Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-mcp-headless.md",
+        "03-implement/05-mcp-headless/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-mcp-headless"
+      }
+    },
+    {
+      "at": "2026-12-07T19:59:18.139Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-mcp-headless/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-mcp-headless",
+        "commit": "4213a73"
+      }
+    },
+    {
+      "at": "2026-12-07T19:59:18.710Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-live-control-port.md",
+        "03-implement/06-live-control-port/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-live-control-port"
+      }
+    },
+    {
+      "at": "2026-12-07T20:38:34.306Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-live-control-port/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-live-control-port",
+        "commit": "5250e36"
+      }
+    },
+    {
+      "at": "2026-12-07T20:38:39.277Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-gui-trace-and-tick-snap.md",
+        "03-implement/07-gui-trace-and-tick-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-gui-trace-and-tick-snap"
+      }
+    },
+    {
+      "at": "2026-12-07T20:46:27.512Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-gui-trace-and-tick-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-gui-trace-and-tick-snap",
+        "commit": "2f8d882"
+      }
+    },
+    {
+      "at": "2026-12-07T20:46:34.513Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-docs.md",
+        "03-implement/08-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-docs"
+      }
+    },
+    {
+      "at": "2026-12-07T20:47:33.922Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/08-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-docs",
+        "commit": "658c252"
+      }
+    },
+    {
+      "at": "2026-12-07T20:49:59.738Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-07T21:05:23.536Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/1"
+      }
+    },
+    {
+      "at": "2026-12-07T21:05:17.159Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "current_phase": "finished",
+  "git": {
+    "branch": "feat/mcp-ai-digitisation",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-07T19:13:15.252Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/1"
+  },
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-07__add-mcp-capabilities-to-have-an-ai-assisted-digitization-work.md",
+    "written_at": "2026-12-07T20:49:59.718Z"
+  },
+  "finished_at": "2026-12-07T21:05:17.159Z"
+}

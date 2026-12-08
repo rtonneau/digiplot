@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +37,9 @@ pub enum IoError {
     MissingImage(PathBuf),
     /// `image_file` is not one of the fixed names.
     BadImageName(String),
+    /// `project.json` was changed by someone else since this Project was opened or last saved
+    /// (see [`ProjectFile`]); saving now would overwrite their work.
+    ChangedOnDisk(PathBuf),
 }
 
 impl fmt::Display for IoError {
@@ -64,6 +68,13 @@ impl fmt::Display for IoError {
             }
             Self::MissingImage(p) => write!(f, "the project image `{}` is missing", p.display()),
             Self::BadImageName(n) => write!(f, "{PROJECT_FILE} names an unsupported image `{n}`"),
+            Self::ChangedOnDisk(folder) => write!(
+                f,
+                "{PROJECT_FILE} in `{}` changed on disk since it was opened (another digiplot \
+                 window or program saved it): nothing was saved. Reopen the project to see \
+                 those changes, or drive the open window (Live mode) instead of the folder",
+                folder.display()
+            ),
         }
     }
 }
@@ -148,8 +159,14 @@ impl Project {
         Ok((project, folder))
     }
 
-    /// Write `project.json` into the folder atomically (temp file, then rename).
+    /// Write `project.json` into the folder atomically (temp file, then rename). This does not
+    /// look at what is on disk: [`ProjectFile::save_checked`] does.
     pub fn save(&self, folder: &Path) -> Result<(), IoError> {
+        self.save_stamped(folder).map(|_| ())
+    }
+
+    /// [`Project::save`], returning the stamp of the bytes written.
+    fn save_stamped(&self, folder: &Path) -> Result<ProjectStamp, IoError> {
         let out = FileOut {
             format_version: FORMAT_VERSION,
             project: self,
@@ -157,17 +174,22 @@ impl Project {
         let json = serde_json::to_string_pretty(&out)
             .map_err(|e| IoError::BadProjectFile(e.to_string()))?;
         let tmp = folder.join(format!("{PROJECT_FILE}.tmp"));
-        fs::write(&tmp, json)?;
+        fs::write(&tmp, &json)?;
         if let Err(e) = fs::rename(&tmp, folder.join(PROJECT_FILE)) {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
-        Ok(())
+        Ok(ProjectStamp::of(json.as_bytes()))
     }
 
-    /// Read a Project folder. Fails on a missing or unknown-version `project.json`, or when the
+    /// Read a Project folder; a Dataset without a colour gets its palette colour. Fails on a missing or unknown-version `project.json`, or when the
     /// image copy is missing.
     pub fn open(folder: &Path) -> Result<Project, IoError> {
+        Self::open_stamped(folder).map(|(project, _)| project)
+    }
+
+    /// [`Project::open`], also returning the stamp of the `project.json` bytes that were read.
+    fn open_stamped(folder: &Path) -> Result<(Project, ProjectStamp), IoError> {
         let file = folder.join(PROJECT_FILE);
         let text = match fs::read_to_string(&file) {
             Ok(t) => t,
@@ -176,6 +198,7 @@ impl Project {
             }
             Err(e) => return Err(e.into()),
         };
+        let stamp = ProjectStamp::of(text.as_bytes());
         let mut value: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| IoError::BadProjectFile(e.to_string()))?;
         let version = value.get("format_version").and_then(|v| v.as_u64());
@@ -185,7 +208,7 @@ impl Project {
         if let Some(obj) = value.as_object_mut() {
             obj.remove("format_version");
         }
-        let project: Project =
+        let mut project: Project =
             serde_json::from_value(value).map_err(|e| IoError::BadProjectFile(e.to_string()))?;
         if !matches!(project.image_file.as_str(), "image.png" | "image.jpg") {
             return Err(IoError::BadImageName(project.image_file));
@@ -194,7 +217,8 @@ impl Project {
         if !image.is_file() {
             return Err(IoError::MissingImage(image));
         }
-        Ok(project)
+        project.fill_missing_colours();
+        Ok((project, stamp))
     }
 
     /// Path of the image copy inside the Project's folder.
@@ -206,6 +230,95 @@ impl Project {
     pub fn load_image(&self, folder: &Path) -> Result<image::DynamicImage, IoError> {
         let path = self.image_path(folder);
         image::open(&path).map_err(|e| IoError::BadImage(path, e.to_string()))
+    }
+}
+
+/// What `project.json` held when a Project was opened or last saved: its length and a hash of its
+/// bytes. Only compared within one process, so the hash need not be stable across builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectStamp {
+    len: u64,
+    hash: u64,
+}
+
+impl ProjectStamp {
+    fn of(bytes: &[u8]) -> Self {
+        let mut hasher = std::hash::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Self {
+            len: bytes.len() as u64,
+            hash: hasher.finish(),
+        }
+    }
+
+    /// The stamp of `project.json` as it is on disk now; `None` if the file is not there.
+    pub fn read(folder: &Path) -> Result<Option<Self>, IoError> {
+        match fs::read(folder.join(PROJECT_FILE)) {
+            Ok(bytes) => Ok(Some(Self::of(&bytes))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// A Project folder with the stamp of its `project.json` as this process last read or wrote it:
+/// the two-writer guard (ADR 0005). A checked save refuses with [`IoError::ChangedOnDisk`] when
+/// another writer (a second digiplot, an agent working on the folder) changed the file since, so
+/// nobody's work is silently overwritten. [`Project::save`] stays the unchecked write.
+#[derive(Debug, Clone)]
+pub struct ProjectFile {
+    folder: PathBuf,
+    stamp: ProjectStamp,
+}
+
+impl ProjectFile {
+    /// Open a Project folder like [`Project::open`] and record the stamp of what was read.
+    pub fn open(folder: &Path) -> Result<(Self, Project), IoError> {
+        let (project, stamp) = Project::open_stamped(folder)?;
+        let file = Self {
+            folder: folder.to_path_buf(),
+            stamp,
+        };
+        Ok((file, project))
+    }
+
+    /// Create a Project folder like [`Project::create`] and record the stamp of what was written.
+    pub fn create(image_path: &Path, parent: &Path) -> Result<(Self, Project), IoError> {
+        let (project, folder) = Project::create(image_path, parent)?;
+        let stamp = ProjectStamp::read(&folder)?
+            .ok_or_else(|| IoError::MissingProjectFile(folder.clone()))?;
+        Ok((Self { folder, stamp }, project))
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The stamp recorded at the last open or save.
+    pub fn stamp(&self) -> ProjectStamp {
+        self.stamp
+    }
+
+    /// True if `project.json` is not what this process last read or wrote (changed, or gone).
+    pub fn changed_on_disk(&self) -> Result<bool, IoError> {
+        Ok(ProjectStamp::read(&self.folder)? != Some(self.stamp))
+    }
+
+    /// Save unless the file changed on disk since the last open or save, in which case nothing is
+    /// written and the error is [`IoError::ChangedOnDisk`]. On success the stamp follows the
+    /// write. (The check and the write are not one atomic step: two writers racing within the
+    /// same instant can still collide; the guard catches the ordinary overlap.)
+    pub fn save_checked(&mut self, project: &Project) -> Result<(), IoError> {
+        if self.changed_on_disk()? {
+            return Err(IoError::ChangedOnDisk(self.folder.clone()));
+        }
+        self.save_overwriting(project)
+    }
+
+    /// Save whatever is on disk (the user agreed to overwrite) and take the new stamp.
+    pub fn save_overwriting(&mut self, project: &Project) -> Result<(), IoError> {
+        self.stamp = project.save_stamped(&self.folder)?;
+        Ok(())
     }
 }
 
@@ -322,6 +435,29 @@ mod tests {
     }
 
     #[test]
+    fn opening_an_older_project_fills_the_colours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut p, folder) = sample(tmp.path());
+        p.add_dataset("A").unwrap();
+        p.add_dataset("B").unwrap();
+        p.set_dataset_colour(1, [7, 8, 9]).unwrap();
+        p.save(&folder).unwrap();
+        // Colours persist.
+        assert_eq!(Project::open(&folder).unwrap(), p);
+        // A file from before colours: none stored.
+        let file = folder.join("project.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        for d in v["datasets"].as_array_mut().unwrap() {
+            d.as_object_mut().unwrap().remove("colour");
+        }
+        fs::write(&file, v.to_string()).unwrap();
+        let opened = Project::open(&folder).unwrap();
+        assert_eq!(opened.datasets[0].colour, Some(crate::PALETTE[0]));
+        assert_eq!(opened.datasets[1].colour, Some(crate::PALETTE[1]));
+    }
+
+    #[test]
     fn unknown_or_absent_version_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let (_, folder) = sample(tmp.path());
@@ -364,5 +500,128 @@ mod tests {
             Project::open(&folder),
             Err(IoError::BadImageName(_))
         ));
+    }
+
+    fn project_file(dir: &Path) -> (ProjectFile, Project, PathBuf) {
+        let src = dir.join("fig.png");
+        write_png(&src, 40, 30);
+        let (file, project) = ProjectFile::create(&src, dir).unwrap();
+        let folder = file.folder().to_path_buf();
+        (file, project, folder)
+    }
+
+    #[test]
+    fn checked_save_writes_and_follows_its_own_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut p, folder) = project_file(tmp.path());
+        assert!(!file.changed_on_disk().unwrap());
+        p.add_dataset("OH").unwrap();
+        file.save_checked(&p).unwrap();
+        assert_eq!(Project::open(&folder).unwrap(), p);
+        // Our own write is not "another writer": a second checked save goes through.
+        p.add_dataset("H2O2").unwrap();
+        file.save_checked(&p).unwrap();
+        assert_eq!(Project::open(&folder).unwrap(), p);
+        assert!(!file.changed_on_disk().unwrap());
+    }
+
+    #[test]
+    fn opening_records_the_stamp_of_what_was_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, mut p, folder) = project_file(tmp.path());
+        p.add_dataset("OH").unwrap();
+        p.save(&folder).unwrap();
+        let (file, opened) = ProjectFile::open(&folder).unwrap();
+        assert_eq!(opened, p);
+        assert_eq!(ProjectStamp::read(&folder).unwrap(), Some(file.stamp()));
+        assert!(!file.changed_on_disk().unwrap());
+    }
+
+    #[test]
+    fn checked_save_refuses_when_the_file_changed_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut mine, folder) = project_file(tmp.path());
+        // Another writer saves the folder after we opened it.
+        let mut theirs = mine.clone();
+        theirs.add_dataset("theirs").unwrap();
+        theirs.save(&folder).unwrap();
+        assert!(file.changed_on_disk().unwrap());
+
+        mine.add_dataset("mine").unwrap();
+        let err = file.save_checked(&mine).unwrap_err();
+        assert!(
+            matches!(&err, IoError::ChangedOnDisk(f) if *f == folder),
+            "{err}"
+        );
+        assert!(err.to_string().contains("Live mode"), "{err}");
+        // Their file is untouched, and the refusal repeats until the user decides.
+        assert_eq!(Project::open(&folder).unwrap(), theirs);
+        assert!(matches!(
+            file.save_checked(&mine),
+            Err(IoError::ChangedOnDisk(_))
+        ));
+    }
+
+    #[test]
+    fn a_change_of_the_same_length_is_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, p, folder) = project_file(tmp.path());
+        let path = folder.join("project.json");
+        let text = fs::read_to_string(&path).unwrap();
+        let other = text.replace("\"fig\"", "\"fog\"");
+        assert_eq!(text.len(), other.len());
+        assert_ne!(text, other);
+        fs::write(&path, other).unwrap();
+        assert!(matches!(
+            file.save_checked(&p),
+            Err(IoError::ChangedOnDisk(_))
+        ));
+    }
+
+    #[test]
+    fn a_deleted_project_file_counts_as_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, p, folder) = project_file(tmp.path());
+        fs::remove_file(folder.join("project.json")).unwrap();
+        assert!(file.changed_on_disk().unwrap());
+        assert!(matches!(
+            file.save_checked(&p),
+            Err(IoError::ChangedOnDisk(_))
+        ));
+        assert_eq!(ProjectStamp::read(&folder).unwrap(), None);
+    }
+
+    #[test]
+    fn overwriting_save_takes_over_and_unchecked_save_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut mine, folder) = project_file(tmp.path());
+        let mut theirs = mine.clone();
+        theirs.add_dataset("theirs").unwrap();
+        theirs.save(&folder).unwrap();
+
+        mine.add_dataset("mine").unwrap();
+        file.save_overwriting(&mine).unwrap();
+        assert_eq!(Project::open(&folder).unwrap(), mine);
+        assert!(!file.changed_on_disk().unwrap());
+        file.save_checked(&mine).unwrap();
+
+        // The GUI's plain save never looks at the stamp (until ticket 6), but the guard then
+        // sees that write as foreign.
+        mine.add_dataset("more").unwrap();
+        mine.save(&folder).unwrap();
+        assert!(file.changed_on_disk().unwrap());
+    }
+
+    #[test]
+    fn reopening_a_folder_gives_a_fresh_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut stale, _, folder) = project_file(tmp.path());
+        let (mut fresh, mut p) = ProjectFile::open(&folder).unwrap();
+        p.add_dataset("OH").unwrap();
+        fresh.save_checked(&p).unwrap();
+        assert!(stale.changed_on_disk().unwrap());
+        assert!(stale.save_checked(&p).is_err());
+        let (mut again, p2) = ProjectFile::open(&folder).unwrap();
+        again.save_checked(&p2).unwrap();
     }
 }

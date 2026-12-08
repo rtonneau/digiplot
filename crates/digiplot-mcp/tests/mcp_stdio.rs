@@ -1,0 +1,598 @@
+//! End-to-end test of `digiplot-mcp` over stdio.
+//!
+//! Spawns the binary, speaks newline-delimited JSON-RPC 2.0 to it and digitises a synthetic plot
+//! the way an agent would: new_project, view, detect_axes, set_calibration, image_colours,
+//! add_dataset, auto_trace, set_metadata, export. The Export file is then read back and its
+//! values checked against the line drawn; the two-writer guard and undo/redo are exercised too.
+//! Also: `--project` at start, and Live mode (`--connect`) against a stand-in window on an
+//! in-process Control port, and with no window at all.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
+
+use base64::Engine as _;
+use image::{Rgba, RgbaImage};
+use serde_json::{Value, json};
+
+/// How long to wait for one response before failing the test.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+const RED: [u8; 3] = [230, 25, 75];
+
+/// A running server and the pipes to talk to it.
+struct Client {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    next_id: u64,
+}
+
+/// Outcome of a tool call: the `isError` flag and the content items.
+struct ToolOutput {
+    is_error: bool,
+    content: Vec<Value>,
+}
+
+impl ToolOutput {
+    /// The first text item.
+    fn text(&self) -> &str {
+        self.content
+            .iter()
+            .find_map(|c| c["text"].as_str())
+            .unwrap_or_default()
+    }
+
+    /// Text of a successful call parsed as JSON; panics with the server's message otherwise.
+    fn json(&self) -> Value {
+        assert!(!self.is_error, "tool call failed: {}", self.text());
+        serde_json::from_str(self.text()).expect("tool result is JSON")
+    }
+
+    /// Text of a failed call; panics if it succeeded.
+    fn error(&self) -> &str {
+        assert!(
+            self.is_error,
+            "tool call should have failed: {}",
+            self.text()
+        );
+        self.text()
+    }
+}
+
+impl Client {
+    fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_digiplot-mcp"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn digiplot-mcp");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            next_id: 0,
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{message}").expect("write request");
+        stdin.flush().expect("flush request");
+    }
+
+    /// Sends a request and returns the response with the matching id.
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(TIMEOUT)
+                .unwrap_or_else(|e| panic!("no response to {method}: {e}"));
+            let message: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("server wrote non-JSON to stdout ({e}): {line}"));
+            if message.get("id") == Some(&json!(id)) {
+                return message;
+            }
+        }
+    }
+
+    fn handshake(&mut self) -> Value {
+        let response = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp_stdio test", "version": "0"}
+            }),
+        );
+        self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        response["result"].clone()
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> ToolOutput {
+        let response = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+        let result = response
+            .get("result")
+            .unwrap_or_else(|| panic!("protocol error calling {tool}: {response}"));
+        ToolOutput {
+            is_error: result["isError"].as_bool().unwrap_or(false),
+            content: result["content"].as_array().cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Closes stdin and waits for the server to exit on its own.
+    fn shutdown(mut self) {
+        drop(self.stdin.take());
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            match self.child.try_wait().expect("poll server") {
+                Some(status) => {
+                    assert!(status.success(), "server exited with {status}");
+                    return;
+                }
+                None if std::time::Instant::now() > deadline => {
+                    let _ = self.child.kill();
+                    panic!("server did not exit after stdin was closed");
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // Reaps the process when a test fails before shutdown().
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The red curve: a straight line from pixel (60, 240) to (370, 40).
+fn curve_py(px: f64) -> f64 {
+    240.0 - (px - 60.0) * 200.0 / 310.0
+}
+
+/// Data value of a pixel under the test's Calibration: x 0 at px 50, 30 at px 350; y 0 at
+/// py 250, 100 at py 50.
+fn data(px: f64, py: f64) -> (f64, f64) {
+    ((px - 50.0) / 10.0, (250.0 - py) / 2.0)
+}
+
+/// A 400 x 300 white plot: black axes (x axis rows 250-251 from x 50 to 380, y axis columns
+/// 50-51 from y 20 to 251), outward ticks every 50 px, and the red line 3 px thick.
+fn write_plot(path: &Path) {
+    let black = Rgba([0, 0, 0, 255]);
+    let mut img = RgbaImage::from_pixel(400, 300, Rgba([255, 255, 255, 255]));
+    for x in 50..381 {
+        for y in 250..252 {
+            img.put_pixel(x, y, black);
+        }
+    }
+    for y in 20..252 {
+        for x in 50..52 {
+            img.put_pixel(x, y, black);
+        }
+    }
+    for tick in (50..=350).step_by(50) {
+        for y in 252..258 {
+            img.put_pixel(tick, y, black);
+            img.put_pixel(tick + 1, y, black);
+        }
+    }
+    for tick in (50..=250).step_by(50) {
+        for x in 44..50 {
+            img.put_pixel(x, tick, black);
+            img.put_pixel(x, tick + 1, black);
+        }
+    }
+    // The line, by distance from each pixel centre to the segment.
+    let (a, b) = ((60.0, 240.0), (370.0, 40.0));
+    let (dx, dy): (f64, f64) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    for y in 0..300 {
+        for x in 0..400 {
+            let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let t = (((cx - a.0) * dx + (cy - a.1) * dy) / len2).clamp(0.0, 1.0);
+            let d = (cx - (a.0 + t * dx)).hypot(cy - (a.1 + t * dy));
+            if d <= 1.5 {
+                img.put_pixel(x, y, Rgba([RED[0], RED[1], RED[2], 255]));
+            }
+        }
+    }
+    img.save(path).expect("write the plot PNG");
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read file")).expect("JSON file")
+}
+
+#[test]
+fn digitises_a_synthetic_plot_over_stdio() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fig2.png");
+    write_plot(&image);
+
+    let mut c = Client::start();
+
+    // Handshake and tool catalog.
+    let init = c.handshake();
+    assert_eq!(init["serverInfo"]["name"], "digiplot-mcp");
+    assert!(init["capabilities"]["tools"].is_object());
+    assert!(
+        init["instructions"]
+            .as_str()
+            .is_some_and(|i| i.contains("detect_axes") && i.contains("literarthur digitise")),
+        "instructions teach the workflow: {init}"
+    );
+    let listed = c.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    let mut names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "add_dataset",
+            "add_points",
+            "auto_trace",
+            "detect_axes",
+            "export",
+            "image_colours",
+            "move_point",
+            "new_project",
+            "open_project",
+            "project_state",
+            "recolour_dataset",
+            "redo",
+            "remove_dataset",
+            "remove_point",
+            "rename_dataset",
+            "save",
+            "set_calibration",
+            "set_crop",
+            "set_metadata",
+            "set_rotation_correction",
+            "undo",
+            "view",
+        ]
+    );
+    for t in tools {
+        assert!(
+            t["description"].as_str().is_some_and(|d| d.len() > 30),
+            "{t}"
+        );
+        assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+    }
+
+    // Nothing open yet.
+    let err = c.call("project_state", json!({}));
+    assert!(err.error().contains("new_project"), "{}", err.text());
+
+    // new_project: the folder and project.json exist at once.
+    let info = c
+        .call(
+            "new_project",
+            json!({"image": image.to_str().unwrap(), "parent": dir.path().to_str().unwrap()}),
+        )
+        .json();
+    let folder = PathBuf::from(info["folder"].as_str().expect("folder"));
+    assert!(folder.ends_with("fig2.digiplot"), "{info}");
+    assert!(folder.join("project.json").is_file());
+    assert_eq!(
+        (info["image_width"].clone(), info["image_height"].clone()),
+        (json!(400), json!(300))
+    );
+    assert_eq!(info["calibration"]["complete"], false);
+
+    // view: a PNG and the region/scale text.
+    let view = c.call("view", json!({}));
+    assert!(!view.is_error, "{}", view.text());
+    assert_eq!(view.content[0]["type"], "image");
+    assert_eq!(view.content[0]["mimeType"], "image/png");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(view.content[0]["data"].as_str().expect("image data"))
+        .expect("base64");
+    assert_eq!(&png[1..4], b"PNG");
+    let view_info: Value = serde_json::from_str(view.text()).expect("view info JSON");
+    assert_eq!(
+        (view_info["width"].clone(), view_info["height"].clone()),
+        (json!(400), json!(300))
+    );
+    assert!(view_info["scale"].as_f64().unwrap() > 0.0);
+
+    // detect_axes: both axis lines and ticks.
+    let axes = c.call("detect_axes", json!({})).json();
+    let x_axis = axes["x_axis"]["position"].as_f64().expect("x axis found");
+    let y_axis = axes["y_axis"]["position"].as_f64().expect("y axis found");
+    assert!((x_axis - 251.0).abs() <= 1.0, "{axes}");
+    assert!((y_axis - 51.0).abs() <= 1.0, "{axes}");
+    assert!(!axes["x_ticks"].as_array().unwrap().is_empty(), "{axes}");
+
+    // set_calibration from the ticks (values as if read from the labels).
+    let o = c
+        .call(
+            "set_calibration",
+            json!({
+                "x1": {"px": 50, "py": 250, "value": 0},
+                "x2": {"px": 350, "py": 250, "value": 30},
+                "y1": {"px": 50, "py": 250, "value": 0},
+                "y2": {"px": 50, "py": 50, "value": 100},
+                "x_scale": "linear"
+            }),
+        )
+        .json();
+    assert!(
+        o["message"]
+            .as_str()
+            .unwrap()
+            .contains("calibration complete"),
+        "{o}"
+    );
+
+    // image_colours finds the curve's colour; add_dataset takes it.
+    let colours = c.call("image_colours", json!({})).json();
+    assert_eq!(colours["colours"][0]["hex"], "#e6194b", "{colours}");
+    let o = c
+        .call(
+            "add_dataset",
+            json!({"name": "OH", "colour": colours["colours"][0]["hex"]}),
+        )
+        .json();
+    assert_eq!(o["dataset"], 0);
+    // Saved at once.
+    let on_disk = read_json(&folder.join("project.json"));
+    assert_eq!(on_disk["datasets"][0]["name"], "OH");
+
+    // A badly shaped argument gets a hint, not serde's untagged-enum text.
+    let err = c.call(
+        "add_points",
+        json!({"dataset": {"name": "OH"}, "points": [{"px": 100, "py": 100}]}),
+    );
+    assert!(err.error().contains("dataset index"), "{}", err.text());
+    assert!(!err.text().contains("untagged"), "{}", err.text());
+
+    // auto_trace the line.
+    let o = c
+        .call(
+            "auto_trace",
+            json!({"dataset": "OH", "kind": "line", "n": 12}),
+        )
+        .json();
+    assert_eq!(o["new_points"].as_array().map(Vec::len), Some(12), "{o}");
+    let err = c.call("auto_trace", json!({"dataset": 0, "kind": "line"}));
+    assert!(err.error().contains("replace"), "{}", err.text());
+
+    // Metadata, then the export.
+    c.call(
+        "set_metadata",
+        json!({"fields": {
+            "paper": "Doe_2020", "page": 7, "figure": "Fig. 2", "record_type": "gvalue",
+            "x_condition": "dose", "x_unit": "Gy", "y_unit": "molecules/100 eV"}}),
+    )
+    .json();
+    let exported = c.call("export", json!({})).json();
+    let export = PathBuf::from(exported["export"].as_str().expect("export path"));
+    let overlay = PathBuf::from(exported["overlay"].as_str().expect("overlay path"));
+    assert_eq!(export, folder.join("fig-2.json"));
+    assert_eq!(overlay, folder.join("fig-2.overlay.png"));
+    assert!(overlay.is_file());
+    let line = exported["digitise_command"].as_str().unwrap();
+    assert!(
+        line.starts_with("literarthur digitise Doe_2020 ")
+            && line.contains("--page 7")
+            && line.contains("--type gvalue"),
+        "{line}"
+    );
+    assert_eq!(exported["notes"], json!([]), "{exported}");
+
+    // The Export: one dataset, 12 points on the drawn line, x ascending.
+    let wpd = read_json(&export);
+    assert!(!wpd["axesColl"].as_array().unwrap().is_empty());
+    let datasets = wpd["datasetColl"].as_array().unwrap();
+    assert_eq!(datasets.len(), 1);
+    assert_eq!(datasets[0]["name"], "OH");
+    let values: Vec<(f64, f64)> = datasets[0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["value"][0].as_f64().unwrap(),
+                d["value"][1].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(values.len(), 12);
+    assert!(values.windows(2).all(|w| w[0].0 < w[1].0), "{values:?}");
+    for &(x, y) in &values {
+        let px = x * 10.0 + 50.0;
+        let (_, expected) = data(px, curve_py(px));
+        assert!(
+            (y - expected).abs() < 1.0,
+            "point ({x}, {y}) is off the line (expected y {expected})"
+        );
+        assert!((0.9..=32.1).contains(&x), "x {x} outside the curve");
+    }
+
+    // undo and redo are saved at once.
+    let step = c.call("undo", json!({})).json();
+    assert_eq!(step["can_redo"], true);
+    assert_eq!(
+        read_json(&folder.join("project.json"))["metadata"]["paper"],
+        Value::Null
+    );
+    c.call("redo", json!({})).json();
+    assert_eq!(
+        read_json(&folder.join("project.json"))["metadata"]["paper"],
+        "Doe_2020"
+    );
+
+    // Two-writer guard: the window (here: this test) rewrites project.json.
+    let theirs = std::fs::read_to_string(folder.join("project.json")).unwrap() + "\n";
+    std::fs::write(folder.join("project.json"), &theirs).unwrap();
+    let err = c.call(
+        "add_points",
+        json!({"dataset": 0, "points": [{"px": 100, "py": 100}]}),
+    );
+    assert!(
+        err.error().contains("changed on disk") && err.text().contains("Live mode"),
+        "{}",
+        err.text()
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("project.json")).unwrap(),
+        theirs,
+        "nothing written over the other writer's file"
+    );
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(
+        state["datasets"][0]["points"].as_array().map(Vec::len),
+        Some(12),
+        "the refused change was rolled back"
+    );
+    // Reopening reloads the folder; changes work again.
+    let reopened = c
+        .call("open_project", json!({"folder": folder.to_str().unwrap()}))
+        .json();
+    assert!(
+        reopened["note"].as_str().unwrap().contains("reloaded"),
+        "{reopened}"
+    );
+    c.call(
+        "add_points",
+        json!({"dataset": "OH", "points": [{"px": 100, "py": 100}]}),
+    )
+    .json();
+    assert_eq!(
+        read_json(&folder.join("project.json"))["datasets"][0]["points"]
+            .as_array()
+            .map(Vec::len),
+        Some(13)
+    );
+
+    c.shutdown();
+}
+
+#[test]
+fn opens_the_project_given_at_start() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fig2.png");
+    write_plot(&image);
+    let (_, folder) = digiplot_core::Project::create(&image, dir.path()).expect("create project");
+
+    let mut c = Client::start_with(&["--project", folder.to_str().unwrap()]);
+    let init = c.handshake();
+    assert!(
+        init["instructions"]
+            .as_str()
+            .is_some_and(|i| i.contains("Headless mode")),
+        "{init}"
+    );
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(state["name"], "fig2", "{state}");
+    assert_eq!(PathBuf::from(state["folder"].as_str().unwrap()), folder);
+    assert!(
+        state.get("unsaved").is_none(),
+        "Headless mode saves at once"
+    );
+    c.shutdown();
+}
+
+#[test]
+fn live_mode_forwards_the_tools_to_the_window() {
+    use digiplot_core::control::{Hello, ProjectInfo, Reply, Request, View, bind, serve};
+
+    // A stand-in window on an in-process Control port, with a Project that has unsaved changes.
+    let mut history = digiplot_core::History::new(digiplot_core::Project::new("fig2"));
+    history
+        .edit(|p| {
+            p.image_width = 40;
+            p.add_dataset("OH").map(|_| ())
+        })
+        .unwrap();
+    let image = RgbaImage::from_pixel(40, 30, Rgba([255, 255, 255, 255]));
+    let listener = bind(0).expect("bind a free port");
+    let port = listener.local_addr().unwrap().port();
+    serve(listener, move |request| match request {
+        Request::Hello => Reply::Hello(Hello::this()),
+        Request::State => Reply::Project(Box::new(ProjectInfo {
+            unsaved: true,
+            ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history)
+        })),
+        Request::View(view) => match View::render(history.project(), &image, view) {
+            Ok(view) => Reply::View(view),
+            Err(e) => Reply::Error(e),
+        },
+        Request::Undo => Reply::Error("nothing to undo".into()),
+        other => Reply::Error(format!("not in this stand-in: {other:?}")),
+    });
+
+    let mut c = Client::start_with(&["--connect", &port.to_string()]);
+    let init = c.handshake();
+    let instructions = init["instructions"].as_str().unwrap_or_default();
+    assert!(
+        instructions.contains("Live mode") && instructions.contains(&format!("127.0.0.1:{port}")),
+        "{init}"
+    );
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(
+        (&state["name"], &state["unsaved"]),
+        (&json!("fig2"), &json!(true))
+    );
+    assert_eq!(state["datasets"][0]["name"], "OH");
+    let view = c.call("view", json!({"zoom": 2}));
+    assert!(!view.is_error, "{}", view.text());
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(view.content[0]["data"].as_str().expect("image data"))
+        .expect("base64");
+    assert_eq!(&png[1..4], b"PNG");
+    let info: Value = serde_json::from_str(view.text()).expect("view info JSON");
+    assert_eq!(info["output_width"], 80);
+    let err = c.call("undo", json!({}));
+    assert_eq!(err.error(), "nothing to undo");
+    c.shutdown();
+}
+
+#[test]
+fn live_mode_without_a_window_says_how_to_start_it() {
+    // A port nothing listens on: bound, then released.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut c = Client::start_with(&["--connect", &port.to_string()]);
+    c.handshake();
+    let err = c.call("project_state", json!({}));
+    assert!(
+        err.error().contains(&format!("digiplot --control {port}")),
+        "{}",
+        err.text()
+    );
+    c.shutdown();
+}

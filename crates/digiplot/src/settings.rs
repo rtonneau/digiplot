@@ -1,0 +1,270 @@
+//! Per-user settings, kept in `settings.json` in the config directory (on Windows
+//! `%LOCALAPPDATA%\digiplot`). Not part of any Project and not LiterArthur-facing.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::view::DEFAULT_LOUPE_FACTOR;
+
+/// Most Project folders kept in the Recent Projects list.
+pub const MAX_RECENT: usize = 10;
+
+const FILE_NAME: &str = "settings.json";
+
+/// Size of the point markers on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MarkerSize {
+    S,
+    #[default]
+    M,
+    L,
+}
+
+impl MarkerSize {
+    /// Factor applied to the markers: M is the drawn size as it always was.
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::S => 0.7,
+            Self::M => 1.0,
+            Self::L => 1.5,
+        }
+    }
+
+    /// Position in the S/M/L choice shown in the Settings dialog.
+    pub fn index(self) -> i32 {
+        match self {
+            Self::S => 0,
+            Self::M => 1,
+            Self::L => 2,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::S),
+            1 => Some(Self::M),
+            2 => Some(Self::L),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Loupe magnification (0 is off).
+    pub loupe_factor: u8,
+    /// Loupe "Always show".
+    pub loupe_always: bool,
+    /// Folder where Open image… creates new Projects (none: ask each time).
+    pub default_folder: Option<PathBuf>,
+    pub marker_size: MarkerSize,
+    /// Recent Project folders, newest first.
+    pub recent: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            loupe_factor: DEFAULT_LOUPE_FACTOR,
+            loupe_always: false,
+            default_folder: None,
+            marker_size: MarkerSize::default(),
+            recent: Vec::new(),
+        }
+    }
+}
+
+/// Key under which two folder paths count as the same: separators and a trailing one are
+/// ignored, and case on Windows.
+fn normalised(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(windows) { s.to_lowercase() } else { s }
+        })
+        .collect()
+}
+
+impl Settings {
+    /// Put `folder` first in the Recent Projects (once), keeping at most [`MAX_RECENT`].
+    pub fn push_recent(&mut self, folder: &Path) {
+        let key = normalised(folder);
+        self.recent.retain(|p| normalised(p) != key);
+        self.recent.insert(0, folder.to_path_buf());
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    /// Drop `folder` from the Recent Projects.
+    pub fn remove_recent(&mut self, folder: &Path) {
+        let key = normalised(folder);
+        self.recent.retain(|p| normalised(p) != key);
+    }
+
+    /// Read `settings.json` in `dir`. A missing or unreadable file, or one that is not valid
+    /// Settings JSON, gives the defaults; unknown fields are ignored.
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(FILE_NAME))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Write `settings.json` in `dir`, creating the directory.
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(dir.join(FILE_NAME), text)
+    }
+}
+
+/// The per-user config directory of the app: `%LOCALAPPDATA%\digiplot` on Windows,
+/// otherwise `$XDG_CONFIG_HOME/digiplot` or `~/.config/digiplot`.
+pub fn config_dir() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let base = if cfg!(windows) {
+        PathBuf::from(var("LOCALAPPDATA")?)
+    } else if let Some(xdg) = var("XDG_CONFIG_HOME") {
+        PathBuf::from(xdg)
+    } else {
+        PathBuf::from(var("HOME")?).join(".config")
+    };
+    Some(base.join("digiplot"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn marker_size_maps_to_the_scale_factor() {
+        assert_eq!(MarkerSize::S.scale(), 0.7);
+        assert_eq!(MarkerSize::M.scale(), 1.0);
+        assert_eq!(MarkerSize::L.scale(), 1.5);
+        for size in [MarkerSize::S, MarkerSize::M, MarkerSize::L] {
+            assert_eq!(MarkerSize::from_index(size.index()), Some(size));
+        }
+        assert_eq!(MarkerSize::from_index(3), None);
+        assert_eq!(MarkerSize::from_index(-1), None);
+    }
+
+    #[test]
+    fn defaults_match_todays_behaviour() {
+        let s = Settings::default();
+        assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
+        assert!(!s.loupe_always);
+        assert_eq!(s.default_folder, None);
+        assert_eq!(s.marker_size, MarkerSize::M);
+        assert!(s.recent.is_empty());
+    }
+
+    #[test]
+    fn push_puts_newest_first() {
+        let mut s = Settings::default();
+        s.push_recent(&p("a"));
+        s.push_recent(&p("b"));
+        assert_eq!(s.recent, [p("b"), p("a")]);
+    }
+
+    #[test]
+    fn push_moves_existing_to_front_without_duplicate() {
+        let mut s = Settings::default();
+        s.push_recent(&p("a"));
+        s.push_recent(&p("b"));
+        s.push_recent(&p("a"));
+        assert_eq!(s.recent, [p("a"), p("b")]);
+        // A trailing separator is the same folder.
+        s.push_recent(&p("b/"));
+        assert_eq!(s.recent, [p("b/"), p("a")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn push_dedupes_case_and_separators_on_windows() {
+        let mut s = Settings::default();
+        s.push_recent(&p(r"C:\Data\Fig.digiplot"));
+        s.push_recent(&p("c:/data/fig.digiplot"));
+        assert_eq!(s.recent.len(), 1);
+    }
+
+    #[test]
+    fn push_caps_at_ten() {
+        let mut s = Settings::default();
+        for i in 0..15 {
+            s.push_recent(&p(&format!("f{i}")));
+        }
+        assert_eq!(s.recent.len(), MAX_RECENT);
+        assert_eq!(s.recent[0], p("f14"));
+        assert_eq!(s.recent[9], p("f5"));
+    }
+
+    #[test]
+    fn remove_drops_the_folder() {
+        let mut s = Settings::default();
+        s.push_recent(&p("a"));
+        s.push_recent(&p("b"));
+        s.remove_recent(&p("a/"));
+        assert_eq!(s.recent, [p("b")]);
+        s.remove_recent(&p("missing"));
+        assert_eq!(s.recent, [p("b")]);
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            loupe_factor: 8,
+            loupe_always: true,
+            default_folder: Some(p("data")),
+            marker_size: MarkerSize::L,
+            recent: vec![p("x"), p("y")],
+        };
+        let nested = dir.path().join("new").join("digiplot");
+        s.save(&nested).unwrap();
+        assert_eq!(Settings::load(&nested), s);
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::load(dir.path()), Settings::default());
+        assert_eq!(
+            Settings::load(&dir.path().join("nope")),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn garbage_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in [
+            "",
+            "not json",
+            "{\"loupe_factor\": \"x\"}",
+            "[1,2]",
+            "\u{0}\u{1}",
+        ] {
+            std::fs::write(dir.path().join(FILE_NAME), text).unwrap();
+            assert_eq!(Settings::load(dir.path()), Settings::default(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"loupe_always": true, "future": [1], "marker_size": "S"}"#,
+        )
+        .unwrap();
+        let s = Settings::load(dir.path());
+        assert!(s.loupe_always);
+        assert_eq!(s.marker_size, MarkerSize::S);
+        assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
+    }
+}

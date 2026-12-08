@@ -28,16 +28,40 @@ A rectangle on the source image that limits the view and the Overlay; every pixe
 _Avoid_: cropped image
 
 **Calibration**:
-The mapping from image pixels to data values: two Calibration points on X and two on Y, each axis linear or log10, no rotation or skew.
+The mapping from image pixels to data values: two Calibration points on X and two on Y, each axis linear or log10; without Rotation correction, x reads only the pixel x of X1/X2 and y only the pixel y of Y1/Y2.
 _Avoid_: axes (except in the WPD format's `axesColl`), scale
 
 **Calibration point**:
 One of the four points X1, X2, Y1, Y2: a pixel position and the data value the user typed for it.
 _Avoid_: anchor, reference point
 
+**Calibration run**:
+The four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of their four typed values; until Apply the placed positions are pending and not in the Project.
+_Avoid_: calibration wizard, calibration sequence
+
+**Recent Projects**:
+The ten Project folders opened or created most recently, newest first, kept per user with the Settings, outside every Project.
+_Avoid_: history (that is undo/redo), MRU
+
 **Dataset**:
 The picked Points of one curve, under one name that becomes the record text in LiterArthur (species, reaction or particle).
 _Avoid_: series, curve (for the stored object)
+
+**Rotation correction**:
+A per-Project Calibration setting (off by default) that uses both pixel coordinates of all four Calibration points, so a rotated or skewed scan still maps right.
+_Avoid_: deskew, rotation mode
+
+**Dataset colour**:
+The RGB colour of a Dataset, stored in the Project and used on the canvas, the Overlay and the Export's `colorRGB`.
+_Avoid_: series colour, marker colour
+
+**Image colour**:
+A distinct, non-grey colour found in the Crop region (or the whole image), offered as a Dataset colour suggestion.
+_Avoid_: palette (that is digiplot's own fixed colours)
+
+**Loupe**:
+A floating magnifier that follows the cursor over the canvas and shows the image, Points and Calibration points around it at 2×, 4× or 8× the view.
+_Avoid_: zoom view, magnifier window
 
 **Point**:
 A pixel position picked on a curve; its (x, y) value is always computed from the Calibration, never stored.
@@ -50,3 +74,33 @@ _Avoid_: output, result file
 **Overlay**:
 A PNG of the image (Crop region if set) with the Calibration points and the Points drawn on it: the verification evidence a human compares with the PDF figure.
 _Avoid_: preview, screenshot
+
+### AI assistance
+
+**Operation**:
+One Project change an agent can ask for (crop, set a Calibration point, add a Dataset, add or move a Point, Auto-trace, set metadata…), with the same meaning headless and live.
+_Avoid_: command (that is a keyboard shortcut in the UI), action (that is a canvas release result)
+
+**Headless mode**:
+`digiplot-mcp` working on Project folders with no window; every change is saved to `project.json` at once.
+_Avoid_: offline mode, batch mode
+
+**Live mode**:
+`digiplot-mcp` attached to a running GUI through its Control port; each Operation is one undoable step in the window, saved like a user's edit.
+_Avoid_: remote mode, attached mode
+
+**Control port**:
+The local TCP port (127.0.0.1, default 7994) a GUI started with `digiplot --control <port>` listens on for Operations.
+_Avoid_: socket, API port
+
+**Auto-trace**:
+Filling a Dataset with Points found from its Dataset colour: along a line (sampled at the snap-x values, else N points even in data x) or at the centroids of marker symbols; it replaces the Dataset's Points in one undo step.
+_Avoid_: auto-digitise, extract, detect curve
+
+**Axis detection**:
+Finding the plot frame's axis lines and their tick marks, so a Calibration point is placed on a tick pixel instead of a guess.
+_Avoid_: auto-calibration (the values still come from the labels)
+
+**Agent view**:
+A PNG of a region of the image at a chosen zoom, with a labelled pixel grid and the current Calibration points and Points, returned to an agent so it can see where things are.
+_Avoid_: screenshot, View (that is the canvas's pan and zoom in the UI), Overlay (that is the verification evidence)

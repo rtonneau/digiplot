@@ -1,0 +1,206 @@
+{
+  "session_id": "2026-12-07__menu-recents-calibration-select-mode",
+  "feature_name": "menu-recents-calibration-select-mode",
+  "scratch_dir": ".scratch/tests/2026-12-07__menu-recents-calibration-select-mode",
+  "created_at": "2026-12-07T15:34:12.705Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-07T15:34:12.705Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T15:39:34.743Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T15:39:34.953Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T15:43:36.177Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-07T15:43:36.327Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-settings-recent-store.md",
+        "02-plan/tickets/02-menu-bar.md",
+        "02-plan/tickets/03-settings-dialog.md",
+        "02-plan/tickets/04-calibration-run.md",
+        "02-plan/tickets/05-navigate-select.md"
+      ],
+      "detail": {
+        "tickets": 5
+      }
+    },
+    {
+      "at": "2026-12-07T15:43:39.580Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-settings-recent-store.md",
+        "03-implement/01-settings-recent-store/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-settings-recent-store"
+      }
+    },
+    {
+      "at": "2026-12-07T15:45:52.974Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-settings-recent-store/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-settings-recent-store",
+        "commit": "c34b356"
+      }
+    },
+    {
+      "at": "2026-12-07T15:45:57.119Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-menu-bar.md",
+        "03-implement/02-menu-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-menu-bar"
+      }
+    },
+    {
+      "at": "2026-12-07T15:49:08.562Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-menu-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-menu-bar",
+        "commit": "11fe917"
+      }
+    },
+    {
+      "at": "2026-12-07T15:49:09.129Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-settings-dialog.md",
+        "03-implement/03-settings-dialog/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-settings-dialog"
+      }
+    },
+    {
+      "at": "2026-12-07T15:51:48.403Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-settings-dialog/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-settings-dialog",
+        "commit": "c97a7c8"
+      }
+    },
+    {
+      "at": "2026-12-07T15:51:48.906Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-calibration-run.md",
+        "03-implement/04-calibration-run/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-calibration-run"
+      }
+    },
+    {
+      "at": "2026-12-07T16:09:58.550Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-calibration-run/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-calibration-run",
+        "commit": "a00839b"
+      }
+    },
+    {
+      "at": "2026-12-07T16:09:59.236Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-navigate-select.md",
+        "03-implement/05-navigate-select/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-navigate-select"
+      }
+    },
+    {
+      "at": "2026-12-07T16:13:29.616Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/05-navigate-select/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-navigate-select",
+        "commit": "571298f"
+      }
+    },
+    {
+      "at": "2026-12-07T16:13:55.788Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-07T16:13:58.179Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "current_phase": "finished",
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-07__menu-recents-calibration-select-mode.md",
+    "written_at": "2026-12-07T16:13:55.776Z"
+  },
+  "finished_at": "2026-12-07T16:13:58.179Z"
+}

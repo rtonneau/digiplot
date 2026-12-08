@@ -8,6 +8,8 @@ Standalone first; later the digitisation tool of LiterArthur
 
 - Cargo workspace, edition 2024. `crates/digiplot-core` (library: model and export, no UI
   dependency) and `crates/digiplot` (the application binary).
+- `crates/digiplot-mcp`: the MCP server binary, headless or `--connect` to a window started with
+  `--control`. `docs/mcp.md` describes its modes, tools and workflow.
 - `docs/literarthur-interface.md`: what LiterArthur needs from digiplot. Read it before any
   change to the export format, calibration or point model.
 - `.work/`: grill-plan-ship sessions (`/gps`).

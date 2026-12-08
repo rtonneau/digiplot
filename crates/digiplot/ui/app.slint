@@ -27,7 +27,7 @@ export struct PointMarker {
     active: bool,
 }
 
-// A Calibration cross at image pixel (x, y); `pending`: placed, waiting for its value.
+// A Calibration cross at image pixel (x, y); `pending`: placed in the current run, waiting for Apply.
 // `x-axis`: an X point, tagged below the cross (Y points above), so X1 and Y1 at the same
 // origin both stay readable.
 export struct CalCross {
@@ -38,7 +38,8 @@ export struct CalCross {
     x-axis: bool,
 }
 
-// One Calibration slot in the side panel.
+// One Calibration slot in the side panel: its position text, and `current` for the slot the next
+// click places (during a run) or the selected cross.
 export struct SlotItem {
     name: string,
     text: string,
@@ -59,6 +60,85 @@ export struct PointItem {
     x: string,
     y: string,
     selected: bool,
+}
+
+// One Point as drawn on the canvas and in the Loupe, in its Dataset's colour, the selected one
+// ringed. Place it with x and y; its children are centred.
+component PointMark inherits Rectangle {
+    in property <PointMarker> m;
+    // Marker size factor (Settings); 1 is the base size.
+    in property <float> k: 1;
+    width: 24px * root.k;
+    height: 24px * root.k;
+    if root.m.selected: Rectangle {
+        width: 22px * root.k;
+        height: 22px * root.k;
+        border-radius: 11px * root.k;
+        border-width: 1px;
+        border-color: black;
+    }
+    if root.m.selected: Rectangle {
+        width: 20px * root.k;
+        height: 20px * root.k;
+        border-radius: 10px * root.k;
+        border-width: 3px * root.k;
+        border-color: #ffd400;
+    }
+    Rectangle {
+        width: (root.m.active ? 9px : 7px) * root.k;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.m.color;
+        border-width: 1px;
+        border-color: white;
+    }
+}
+
+// One Calibration cross with its tag, as drawn on the canvas and in the Loupe; a pending one
+// of the current run is orange. Place it with x and y.
+component CrossMark inherits Rectangle {
+    in property <CalCross> c;
+    // Marker size factor (Settings); 1 is the base size.
+    in property <float> k: 1;
+    property <color> ink: root.c.pending ? #ff8c00 : #d0006f;
+    width: 28px * root.k;
+    height: 28px * root.k;
+    Rectangle {
+        width: 4px * root.k;
+        height: 28px * root.k;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: 28px * root.k;
+        height: 4px * root.k;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: 2px * root.k;
+        height: 26px * root.k;
+        background: root.ink;
+    }
+    Rectangle {
+        width: 26px * root.k;
+        height: 2px * root.k;
+        background: root.ink;
+    }
+    Rectangle {
+        x: 16px * root.k;
+        y: root.c.x-axis ? 16px * root.k : -self.height - 2px * root.k;
+        width: tag.preferred-width + 8px * root.k;
+        height: tag.preferred-height + 2px * root.k;
+        border-radius: 3px * root.k;
+        background: #ffffffd8;
+        border-width: 1px;
+        border-color: root.ink;
+        tag := Text {
+            text: root.c.tag;
+            color: root.ink;
+            font-size: 12px * root.k;
+            font-weight: 700;
+        }
+    }
 }
 
 // The image canvas: shows the region of the image (the Crop region, else the whole image), the
@@ -83,11 +163,22 @@ component ImageCanvas inherits Rectangle {
     in property <bool> panning;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // Marker size factor (Settings): scales the Points and Calibration crosses.
+    in property <float> marker-scale: 1;
+    // The Loupe: a square of loupe-size at (loupe-x, loupe-y) on the canvas, showing the image at
+    // loupe-zoom screen pixels per image pixel, centred on image pixel (loupe-ix, loupe-iy).
+    in property <bool> loupe-visible;
+    in property <length> loupe-size;
+    in property <length> loupe-x;
+    in property <length> loupe-y;
+    in property <float> loupe-zoom: 1;
+    in property <float> loupe-ix;
+    in property <float> loupe-iy;
 
     callback resized();
     // `pan`: the drag pans whatever the mode. `button`: 0 left, 1 middle, 2 right.
     callback drag-start(pan: bool, button: int, x: float, y: float);
-    callback drag-end(button: int, x: float, y: float);
+    callback drag-end(button: int, x: float, y: float, alt: bool);
     callback drag-cancel();
     callback moved(x: float, y: float);
     callback left();
@@ -95,6 +186,7 @@ component ImageCanvas inherits Rectangle {
     callback escape();
     // Any other key: true if Rust used it (undo, redo, delete, save).
     callback key(text: string, ctrl: bool, shift: bool) -> bool;
+    callback nudge(dx: int, dy: int, shift: bool);
 
     // Space + left drag pans; Space only counts while the canvas has the keyboard focus.
     property <bool> space-held;
@@ -108,6 +200,16 @@ component ImageCanvas inherits Rectangle {
     }
     pure function len(n: float) -> length {
         return n * root.zoom * 1px;
+    }
+    // The same mapping inside the Loupe.
+    pure function lx(ix: float) -> length {
+        return root.loupe-size / 2 + (ix - root.loupe-ix) * root.loupe-zoom * 1px;
+    }
+    pure function ly(iy: float) -> length {
+        return root.loupe-size / 2 + (iy - root.loupe-iy) * root.loupe-zoom * 1px;
+    }
+    pure function llen(n: float) -> length {
+        return n * root.loupe-zoom * 1px;
     }
 
     public function take-focus() {
@@ -186,79 +288,20 @@ component ImageCanvas inherits Rectangle {
         border-color: #ffc400;
     }
 
-    // Points, each in its Dataset's colour; the selected one ringed. Children are centred.
-    for m in root.markers: Rectangle {
-        x: root.sx(m.x) - 12px;
-        y: root.sy(m.y) - 12px;
-        width: 24px;
-        height: 24px;
-        if m.selected: Rectangle {
-            width: 22px;
-            height: 22px;
-            border-radius: 11px;
-            border-width: 1px;
-            border-color: black;
-        }
-        if m.selected: Rectangle {
-            width: 20px;
-            height: 20px;
-            border-radius: 10px;
-            border-width: 3px;
-            border-color: #ffd400;
-        }
-        Rectangle {
-            width: m.active ? 9px : 7px;
-            height: self.width;
-            border-radius: self.width / 2;
-            background: m.color;
-            border-width: 1px;
-            border-color: white;
-        }
+    // Points, each in its Dataset's colour; the selected one ringed.
+    for m in root.markers: PointMark {
+        m: m;
+        k: root.marker-scale;
+        x: root.sx(m.x) - self.width / 2;
+        y: root.sy(m.y) - self.height / 2;
     }
 
-    // Calibration crosses with their tags; a placed one waiting for its value is orange.
-    for c in root.crosses: Rectangle {
-        property <color> ink: c.pending ? #ff8c00 : #d0006f;
-        x: root.sx(c.x) - 14px;
-        y: root.sy(c.y) - 14px;
-        width: 28px;
-        height: 28px;
-        Rectangle {
-            width: 4px;
-            height: 28px;
-            background: #ffffffb0;
-        }
-        Rectangle {
-            width: 28px;
-            height: 4px;
-            background: #ffffffb0;
-        }
-        Rectangle {
-            width: 2px;
-            height: 26px;
-            background: parent.ink;
-        }
-        Rectangle {
-            width: 26px;
-            height: 2px;
-            background: parent.ink;
-        }
-        Rectangle {
-            x: 16px;
-            y: c.x-axis ? 16px : -self.height - 2px;
-            width: tag.preferred-width + 8px;
-            height: tag.preferred-height + 2px;
-            border-radius: 3px;
-            background: #ffffffd8;
-            border-width: 1px;
-            border-color: parent.ink;
-            tag := Text {
-                text: c.tag;
-                color: c.pending ? #ff8c00 : #d0006f;
-                font-size: 12px;
-                font-weight: 700;
-            }
-        }
+    // Calibration crosses with their tags.
+    for c in root.crosses: CrossMark {
+        c: c;
+        k: root.marker-scale;
+        x: root.sx(c.x) - self.width / 2;
+        y: root.sy(c.y) - self.height / 2;
     }
 
     // The Crop region being dragged.
@@ -281,6 +324,24 @@ component ImageCanvas inherits Rectangle {
             if event.text == Key.Escape {
                 root.escape();
                 return accept;
+            }
+            if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                if event.text == Key.LeftArrow {
+                    root.nudge(-1, 0, event.modifiers.shift);
+                    return accept;
+                }
+                if event.text == Key.RightArrow {
+                    root.nudge(1, 0, event.modifiers.shift);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.nudge(0, -1, event.modifiers.shift);
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.nudge(0, 1, event.modifiers.shift);
+                    return accept;
+                }
             }
             if root.key(event.text, event.modifiers.control, event.modifiers.shift) {
                 return accept;
@@ -311,11 +372,11 @@ component ImageCanvas inherits Rectangle {
                     }
                 } else if e.kind == PointerEventKind.up {
                     if e.button == PointerEventButton.left {
-                        root.drag-end(0, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-end(0, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     } else if e.button == PointerEventButton.middle {
-                        root.drag-end(1, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-end(1, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     } else if e.button == PointerEventButton.right {
-                        root.drag-end(2, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-end(2, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     }
                 } else if e.kind == PointerEventKind.move {
                     root.moved(self.mouse-x / 1px, self.mouse-y / 1px);
@@ -337,6 +398,71 @@ component ImageCanvas inherits Rectangle {
             }
         }
     }
+
+    // The Loupe, above everything; it takes no pointer events, so the canvas below still gets
+    // them.
+    if root.has-image && root.loupe-visible: Rectangle {
+        x: root.loupe-x;
+        y: root.loupe-y;
+        width: root.loupe-size;
+        height: root.loupe-size;
+        clip: true;
+        background: #3a3d41;
+        Rectangle {
+            x: root.lx(root.region.x);
+            y: root.ly(root.region.y);
+            width: root.llen(root.region.width);
+            height: root.llen(root.region.height);
+            clip: true;
+            background: white;
+            Image {
+                x: -root.llen(root.region.x);
+                y: -root.llen(root.region.y);
+                width: root.llen(root.image-width);
+                height: root.llen(root.image-height);
+                source: root.source;
+                image-fit: fill;
+                image-rendering: root.loupe-zoom >= 3 ? pixelated : smooth;
+            }
+        }
+        for m in root.markers: PointMark {
+            m: m;
+            k: root.marker-scale;
+            x: root.lx(m.x) - self.width / 2;
+            y: root.ly(m.y) - self.height / 2;
+        }
+        for c in root.crosses: CrossMark {
+            c: c;
+            k: root.marker-scale;
+            x: root.lx(c.x) - self.width / 2;
+            y: root.ly(c.y) - self.height / 2;
+        }
+        // Centre crosshair, dark on a light halo so it reads on any image.
+        Rectangle {
+            width: 24px;
+            height: 3px;
+            background: #ffffffc0;
+        }
+        Rectangle {
+            width: 3px;
+            height: 24px;
+            background: #ffffffc0;
+        }
+        Rectangle {
+            width: 22px;
+            height: 1px;
+            background: black;
+        }
+        Rectangle {
+            width: 1px;
+            height: 22px;
+            background: black;
+        }
+        Rectangle {
+            border-width: 2px;
+            border-color: #202020;
+        }
+    }
 }
 
 // One line of the side panel: a label and a value.
@@ -354,6 +480,59 @@ component InfoRow inherits HorizontalLayout {
         text: root.value;
         wrap: char-wrap;
         horizontal-stretch: 1;
+    }
+}
+
+// One Calibration point in the side panel: its name, its value field and its position.
+component CalRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> position;
+    in property <bool> current;
+    in property <bool> editable;
+    in-out property <string> value;
+    callback accepted(text: string);
+    callback escape();
+    public function focus-edit() {
+        edit.focus();
+        edit.select-all();
+    }
+    spacing: 4px;
+    Text {
+        text: root.label;
+        width: 24px;
+        vertical-alignment: center;
+        font-weight: root.current ? 700 : 400;
+    }
+    // Esc in the field acts as on the canvas (takes back the last pending cross), so it works
+    // while the values are being typed.
+    FocusScope {
+        width: 84px;
+        min-height: edit.min-height;
+        preferred-height: edit.preferred-height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escape();
+                return accept;
+            }
+            return reject;
+        }
+        edit := LineEdit {
+            text <=> root.value;
+            placeholder-text: "value";
+            enabled: root.editable;
+            width: 84px;
+            accepted(t) => { root.accepted(t); }
+        }
+    }
+    Text {
+        text: root.position;
+        wrap: char-wrap;
+        font-size: 11px;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        color: Palette.foreground.transparentize(35%);
     }
 }
 
@@ -428,6 +607,15 @@ export component AppWindow inherits Window {
     in property <bool> has-crop;
     in property <bool> can-undo;
     in property <bool> can-redo;
+    // Recent Projects, newest first, one display line each.
+    in property <[string]> recent-titles;
+    // Settings dialog values (saved defaults; the Loupe ones differ from loupe-factor and
+    // loupe-always, which are the current values).
+    in property <int> settings-loupe-factor;
+    in-out property <bool> settings-loupe-always;
+    in property <string> default-folder;
+    in property <int> marker-size: 1;
+    in property <float> marker-scale: 1;
 
     // View state (see ImageCanvas).
     in property <image> source;
@@ -447,20 +635,48 @@ export component AppWindow inherits Window {
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
     in property <string> mode-hint;
+    // The Loupe (see ImageCanvas), and its settings in the side panel: magnification (0 is off).
+    in property <bool> loupe-visible;
+    in property <length> loupe-size;
+    in property <length> loupe-x;
+    in property <length> loupe-y;
+    in property <float> loupe-zoom: 1;
+    in property <float> loupe-ix;
+    in property <float> loupe-iy;
+    in property <int> loupe-factor;
+    in-out property <bool> loupe-always;
 
     // Calibration panel.
     in property <[SlotItem]> cal-slots;
     in property <string> cal-prompt;
-    in-out property <string> cal-value;
-    in property <bool> cal-can-set;
+    // The four value fields, X1, X2, Y1, Y2. Typed text is read at Apply.
+    in-out property <string> cal-value-0;
+    in-out property <string> cal-value-1;
+    in-out property <string> cal-value-2;
+    in-out property <string> cal-value-3;
+    // A Calibration run is active; the values can be applied; Recalibrate can start a run.
+    in property <bool> cal-run;
+    in property <bool> cal-can-apply;
+    in property <bool> cal-can-recalibrate;
     in-out property <bool> x-log;
     in-out property <bool> y-log;
+    in-out property <bool> rotation-correction;
     in property <string> cal-status;
 
     // Datasets and point list.
     in property <[DatasetItem]> datasets;
     in-out property <string> dataset-name;
     in property <bool> has-dataset;
+    // Colour editor of the active Dataset.
+    in property <color> dataset-colour;
+    in-out property <string> colour-hex;
+    in property <[color]> colour-presets;
+    in property <[color]> image-colours;
+    in property <bool> eyedropper-armed;
+    // Trace control: kind (0 Line, 1 Markers) and N (empty: the default).
+    in-out property <int> trace-kind;
+    in-out property <string> trace-n: "20";
+    in property <[string]> trace-kinds: ["Line", "Markers"];
     in property <string> points-title;
     in property <[PointItem]> points;
     in property <bool> has-selection;
@@ -492,7 +708,15 @@ export component AppWindow inherits Window {
 
     callback open-image();
     callback open-project();
+    callback open-recent(index: int);
+    callback clear-recent();
     callback save-project();
+    callback set-default-loupe-factor(factor: int);
+    callback set-default-loupe-always(on: bool);
+    callback settings-choose-folder();
+    callback settings-clear-folder();
+    callback settings-marker-size(index: int);
+    callback quit();
     callback undo();
     callback redo();
     callback set-mode(Mode);
@@ -500,22 +724,30 @@ export component AppWindow inherits Window {
     callback fit-view();
     callback canvas-resized();
     callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
-    callback canvas-drag-end(button: int, x: float, y: float);
+    callback canvas-drag-end(button: int, x: float, y: float, alt: bool);
     callback canvas-drag-cancel();
     callback canvas-moved(x: float, y: float);
     callback canvas-left();
     callback canvas-wheel(x: float, y: float, delta-y: float);
     callback canvas-escape();
     callback canvas-key(text: string, ctrl: bool, shift: bool) -> bool;
+    callback canvas-nudge(dx: int, dy: int, shift: bool);
+    callback loupe-set-factor(factor: int);
+    callback loupe-set-always(on: bool);
 
-    callback cal-select-slot(index: int);
-    callback cal-commit(text: string);
-    callback cal-clear();
+    callback cal-apply(x1: string, x2: string, y1: string, y2: string);
+    callback cal-recalibrate();
     callback cal-scale(x-axis: bool, log: bool);
+    callback cal-rotation(on: bool);
     callback dataset-select(index: int);
     callback dataset-add(name: string);
     callback dataset-rename(name: string);
     callback dataset-delete();
+    callback colour-preset(index: int);
+    callback colour-image(index: int);
+    callback colour-hex-commit(text: string);
+    callback eyedropper();
+    callback trace(kind: int, n: string);
     callback point-select(pick: int);
     callback point-delete();
     callback meta-commit(field: string, text: string);
@@ -523,30 +755,85 @@ export component AppWindow inherits Window {
     callback export-overlay();
     callback command-copied();
 
-    // Put the keyboard focus in the Calibration value field, its text selected (after a click
-    // placed a Calibration point).
+    // Put the keyboard focus in the X1 value field, its text selected (after the fourth click of
+    // a Calibration run).
     public function focus-cal-value() {
-        cal-value-edit.focus();
-        cal-value-edit.select-all();
+        cal-row-0.focus-edit();
+    }
+
+    // Give the keyboard back to the canvas (after Apply), so Esc and the arrow keys work.
+    public function focus-canvas() {
+        canvas.take-focus();
+    }
+
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "Open image…";
+                activated => { root.open-image(); canvas.take-focus(); }
+            }
+            MenuItem {
+                title: "Open Project…";
+                activated => { root.open-project(); canvas.take-focus(); }
+            }
+            Menu {
+                title: "Open Recent";
+                if root.recent-titles.length == 0 : MenuItem {
+                    title: "(empty)";
+                    enabled: false;
+                }
+                for recent[index] in root.recent-titles : MenuItem {
+                    title: recent;
+                    activated => { root.open-recent(index); canvas.take-focus(); }
+                }
+                if root.recent-titles.length > 0 : MenuSeparator { }
+                if root.recent-titles.length > 0 : MenuItem {
+                    title: "Clear list";
+                    activated => { root.clear-recent(); canvas.take-focus(); }
+                }
+            }
+            MenuItem {
+                title: "Save";
+                enabled: root.has-project;
+                activated => { root.save-project(); canvas.take-focus(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Settings…";
+                activated => { settings-dialog.show(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Quit";
+                activated => { root.quit(); }
+            }
+        }
+        Menu {
+            title: "Edit";
+            MenuItem {
+                title: "Undo";
+                enabled: root.can-undo;
+                activated => { root.undo(); canvas.take-focus(); }
+            }
+            MenuItem {
+                title: "Redo";
+                enabled: root.can-redo;
+                activated => { root.redo(); canvas.take-focus(); }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "About";
+                activated => { about.show(); }
+            }
+        }
     }
 
     VerticalLayout {
         HorizontalBox {
             alignment: start;
-            Button {
-                text: "Open image…";
-                clicked => { root.open-image(); canvas.take-focus(); }
-            }
-            Button {
-                text: "Open Project…";
-                clicked => { root.open-project(); canvas.take-focus(); }
-            }
-            Button {
-                text: "Save";
-                enabled: root.has-project;
-                clicked => { root.save-project(); canvas.take-focus(); }
-            }
-            Rectangle { width: 8px; }
             Button {
                 text: "Undo";
                 enabled: root.can-undo;
@@ -593,11 +880,6 @@ export component AppWindow inherits Window {
                 enabled: root.has-project;
                 clicked => { root.fit-view(); canvas.take-focus(); }
             }
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                text: "About";
-                clicked => { about.show(); }
-            }
         }
 
         HorizontalLayout {
@@ -620,15 +902,24 @@ export component AppWindow inherits Window {
                 panning: root.panning;
                 markers: root.markers;
                 crosses: root.crosses;
+                marker-scale: root.marker-scale;
+                loupe-visible: root.loupe-visible;
+                loupe-size: root.loupe-size;
+                loupe-x: root.loupe-x;
+                loupe-y: root.loupe-y;
+                loupe-zoom: root.loupe-zoom;
+                loupe-ix: root.loupe-ix;
+                loupe-iy: root.loupe-iy;
                 resized => { root.canvas-resized(); }
                 drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
-                drag-end(button, x, y) => { root.canvas-drag-end(button, x, y); }
+                drag-end(button, x, y, alt) => { root.canvas-drag-end(button, x, y, alt); }
                 drag-cancel => { root.canvas-drag-cancel(); }
                 moved(x, y) => { root.canvas-moved(x, y); }
                 left => { root.canvas-left(); }
                 wheel(x, y, d) => { root.canvas-wheel(x, y, d); }
                 escape => { root.canvas-escape(); }
                 key(text, ctrl, shift) => { return root.canvas-key(text, ctrl, shift); }
+                nudge(dx, dy, shift) => { root.canvas-nudge(dx, dy, shift); }
             }
 
             // Digitise panel: Calibration, Datasets, point list.
@@ -640,40 +931,57 @@ export component AppWindow inherits Window {
                     enabled: root.has-project;
                     VerticalLayout {
                         spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 4px;
-                            for s[i] in root.cal-slots: Button {
-                                text: s.name;
-                                primary: s.current;
-                                enabled: root.has-project;
-                                clicked => { root.cal-select-slot(i); }
-                            }
-                        }
-                        for s in root.cal-slots: InfoRow {
-                            label: s.name;
-                            label-width: 24px;
-                            value: s.text;
-                        }
                         Hint {
                             text: root.cal-prompt;
                         }
+                        cal-row-0 := CalRow {
+                            label: root.cal-slots[0].name;
+                            position: root.cal-slots[0].text;
+                            current: root.cal-slots[0].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-0;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { cal-row-1.focus-edit(); }
+                        }
+                        cal-row-1 := CalRow {
+                            label: root.cal-slots[1].name;
+                            position: root.cal-slots[1].text;
+                            current: root.cal-slots[1].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-1;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { cal-row-2.focus-edit(); }
+                        }
+                        cal-row-2 := CalRow {
+                            label: root.cal-slots[2].name;
+                            position: root.cal-slots[2].text;
+                            current: root.cal-slots[2].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-2;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { cal-row-3.focus-edit(); }
+                        }
+                        cal-row-3 := CalRow {
+                            label: root.cal-slots[3].name;
+                            position: root.cal-slots[3].text;
+                            current: root.cal-slots[3].current;
+                            editable: root.cal-can-apply;
+                            value <=> root.cal-value-3;
+                            escape => { root.canvas-escape(); canvas.take-focus(); }
+                            accepted => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                        }
                         HorizontalLayout {
                             spacing: 4px;
-                            cal-value-edit := LineEdit {
-                                text <=> root.cal-value;
-                                placeholder-text: "value";
-                                enabled: root.cal-can-set;
-                                accepted(t) => { root.cal-commit(t); canvas.take-focus(); }
+                            Button {
+                                text: "Apply";
+                                primary: true;
+                                enabled: root.cal-can-apply;
+                                clicked => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
                             }
                             Button {
-                                text: "Set";
-                                enabled: root.cal-can-set;
-                                clicked => { root.cal-commit(root.cal-value); canvas.take-focus(); }
-                            }
-                            Button {
-                                text: "Clear";
-                                enabled: root.cal-can-set;
-                                clicked => { root.cal-clear(); canvas.take-focus(); }
+                                text: "Recalibrate";
+                                enabled: root.cal-can-recalibrate && root.has-project;
+                                clicked => { root.cal-recalibrate(); canvas.take-focus(); }
                             }
                         }
                         HorizontalLayout {
@@ -690,6 +998,12 @@ export component AppWindow inherits Window {
                                 checked <=> root.y-log;
                                 toggled => { root.cal-scale(false, self.checked); }
                             }
+                        }
+                        CheckBox {
+                            text: "Correct rotation";
+                            enabled: root.has-project;
+                            checked <=> root.rotation-correction;
+                            toggled => { root.cal-rotation(self.checked); }
                         }
                         Text {
                             text: root.cal-status;
@@ -760,6 +1074,89 @@ export component AppWindow inherits Window {
                                 text: "Delete";
                                 enabled: root.has-dataset;
                                 clicked => { root.dataset-delete(); canvas.take-focus(); }
+                            }
+                        }
+                        Hint { text: "Auto-trace the active Dataset in its colour"; }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.trace-kinds;
+                                current-index <=> root.trace-kind;
+                                enabled: root.has-dataset;
+                            }
+                            LineEdit {
+                                width: 56px;
+                                text <=> root.trace-n;
+                                placeholder-text: "N";
+                                enabled: root.has-dataset;
+                                accepted(t) => { root.trace(root.trace-kind, t); canvas.take-focus(); }
+                            }
+                            Button {
+                                text: "Trace";
+                                enabled: root.has-dataset;
+                                clicked => { root.trace(root.trace-kind, root.trace-n); canvas.take-focus(); }
+                            }
+                        }
+                        Hint { text: "Colour of the active Dataset"; }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                background: root.has-dataset ? root.dataset-colour : transparent;
+                                border-width: 1px;
+                                border-color: Palette.foreground.transparentize(50%);
+                            }
+                            LineEdit {
+                                text <=> root.colour-hex;
+                                placeholder-text: "#rrggbb";
+                                enabled: root.has-dataset;
+                                accepted(t) => { root.colour-hex-commit(t); }
+                                changed has-focus => {
+                                    if !self.has-focus {
+                                        root.colour-hex-commit(self.text);
+                                    }
+                                }
+                            }
+                            Button {
+                                text: root.eyedropper-armed ? "Cancel pick" : "Eyedropper";
+                                primary: root.eyedropper-armed;
+                                enabled: root.has-dataset;
+                                clicked => { root.eyedropper(); canvas.take-focus(); }
+                            }
+                        }
+                        // Preset swatches, 8 per row.
+                        Rectangle {
+                            height: 48px;
+                            for c[i] in root.colour-presets: Rectangle {
+                                x: Math.mod(i, 8) * 24px;
+                                y: Math.floor(i / 8) * 24px;
+                                width: 20px;
+                                height: 20px;
+                                background: c;
+                                border-width: 1px;
+                                border-color: Palette.foreground.transparentize(50%);
+                                TouchArea {
+                                    enabled: root.has-dataset;
+                                    clicked => { root.colour-preset(i); canvas.take-focus(); }
+                                }
+                            }
+                        }
+                        Hint { text: root.image-colours.length > 0 ? "Colours of the image" : "Colours of the image (none yet)"; }
+                        Rectangle {
+                            height: 24px;
+                            for c[i] in root.image-colours: Rectangle {
+                                x: i * 24px;
+                                width: 20px;
+                                height: 20px;
+                                background: c;
+                                border-width: 1px;
+                                border-color: Palette.foreground.transparentize(50%);
+                                TouchArea {
+                                    enabled: root.has-dataset;
+                                    clicked => { root.colour-image(i); canvas.take-focus(); }
+                                }
                             }
                         }
                     }
@@ -944,6 +1341,28 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                GroupBox {
+                    title: "Loupe";
+                    VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 4px;
+                            for f in [0, 2, 4, 8]: Button {
+                                text: f == 0 ? "off" : f + "×";
+                                primary: root.loupe-factor == f;
+                                clicked => { root.loupe-set-factor(f); canvas.take-focus(); }
+                            }
+                        }
+                        CheckBox {
+                            text: "Always show";
+                            checked <=> root.loupe-always;
+                            toggled => { root.loupe-set-always(self.checked); canvas.take-focus(); }
+                        }
+                        Hint {
+                            text: "Follows the cursor in Calibrate and Pick modes; every mode with Always show. Magnifies the current zoom.";
+                        }
+                    }
+                }
                 Hint {
                     text: root.mode-hint;
                 }
@@ -1005,6 +1424,86 @@ export component AppWindow inherits Window {
                 Button {
                     text: "Close";
                     clicked => { about.close(); }
+                }
+            }
+        }
+    }
+
+    settings-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 460px) / 2;
+        y: 60px;
+        width: 460px;
+        Rectangle {
+            background: Palette.background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Settings";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Default Loupe magnification";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for f in [0, 2, 4, 8]: Button {
+                        text: f == 0 ? "off" : f + "×";
+                        primary: root.settings-loupe-factor == f;
+                        clicked => { root.set-default-loupe-factor(f); }
+                    }
+                }
+                CheckBox {
+                    text: "Always show by default";
+                    checked <=> root.settings-loupe-always;
+                    toggled => { root.set-default-loupe-always(self.checked); }
+                }
+                Text {
+                    text: "Default Project folder";
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.default-folder == "" ? "(none: ask each time)" : root.default-folder;
+                    wrap: word-wrap;
+                    color: Palette.foreground.transparentize(root.default-folder == "" ? 40% : 0%);
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    Button {
+                        text: "Choose…";
+                        clicked => { root.settings-choose-folder(); }
+                    }
+                    Button {
+                        text: "Clear";
+                        enabled: root.default-folder != "";
+                        clicked => { root.settings-clear-folder(); }
+                    }
+                }
+                Text {
+                    text: "Marker size";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in ["S", "M", "L"]: Button {
+                        text: label;
+                        primary: root.marker-size == index;
+                        clicked => { root.settings-marker-size(index); }
+                    }
+                }
+                Button {
+                    text: "Clear recent list";
+                    enabled: root.recent-titles.length > 0;
+                    clicked => { root.clear-recent(); }
+                }
+                Button {
+                    text: "Close";
+                    clicked => { settings-dialog.close(); canvas.take-focus(); }
                 }
             }
         }

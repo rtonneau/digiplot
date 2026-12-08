@@ -1,12 +1,12 @@
 {
   "version": 1,
   "github": {
-    "enabled": false,
-    "detected_at": "2026-12-07T12:02:05.038Z"
+    "enabled": true,
+    "detected_at": "2026-12-07T16:16:38.721Z"
   },
   "jev": {
-    "enabled": false,
-    "consent": false,
-    "detected_at": "2026-12-07T12:02:05.039Z"
+    "enabled": true,
+    "consent": true,
+    "detected_at": "2026-12-07T16:16:38.727Z"
   }
 }

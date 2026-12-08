@@ -1,21 +1,27 @@
 //! The UI's interaction logic, without Slint, so it is unit-tested: the mode and pointer state
 //! machine of the canvas (what a press, a move and a release do in each mode), hit-testing of
-//! Points and Calibration crosses, the click-versus-drag threshold, the Calibration slot
-//! sequence, the selection, and the text of the side panel's fields (values, snap-x, metadata).
+//! Points and Calibration crosses, the click-versus-drag threshold, the Calibration run,
+//! the selection, and the text of the side panel's fields (values, snap-x, metadata).
 //!
 //! Nothing here changes a Project: a release returns an [`Action`] that `main.rs` applies through
 //! core's `History`. Screen positions are logical pixels from the canvas's top-left corner;
 //! image positions are pixels of the full source image (see [`View`]).
 
 use digiplot_core::{
-    Calibration, CalibrationPoint, CalibrationSlot, Metadata, Project, RecordType, Source,
-    XCondition, export_order, format_value,
+    Calibration, CalibrationPoint, CalibrationSlot, DetectedAxes, Metadata, Project, TraceKind,
+    export_order, format_value,
+};
+// The text rules of the fields live in core (an agent's Operations use them too).
+pub use digiplot_core::{
+    MetaField, UNSET, field_text, format_hex, parse_hex, parse_value, set_field,
 };
 
 use crate::view::View;
 
 /// A press on a Point or a Calibration cross hits it within this distance, in screen pixels.
 pub const HIT_RADIUS: f64 = 8.0;
+/// A Calibration click snaps to a detected tick within this distance, in screen pixels.
+pub const SNAP_RADIUS: f64 = 8.0;
 /// A pointer that moves less than this (screen pixels) between press and release is a click.
 pub const CLICK_SLOP: f64 = 4.0;
 
@@ -33,8 +39,8 @@ pub enum Mode {
     Navigate,
     /// Left drag sets the Crop region.
     Crop,
-    /// Left click places the current Calibration point; a drag on a cross moves it (except
-    /// while an unset point is being placed: see [`Scene::placing`]).
+    /// Left click places the next point of a Calibration run; otherwise a drag on a cross moves
+    /// it (a run ignores the crosses: see [`Scene::placing`]).
     Calibrate,
     /// Left click adds a Point; a drag on a Point moves it; right click on one removes it.
     Pick,
@@ -57,115 +63,244 @@ pub fn slot_name(slot: CalibrationSlot) -> &'static str {
     }
 }
 
-fn slot_index(slot: CalibrationSlot) -> usize {
-    SLOTS.iter().position(|s| *s == slot).unwrap_or(0)
+/// How many of the four Calibration points are set.
+pub fn point_count(cal: &Calibration) -> usize {
+    SLOTS.iter().filter(|s| cal.point(**s).is_some()).count()
 }
 
-/// The first unset slot after `after` (in X1, X2, Y1, Y2 order, wrapping round), or from X1
-/// without `after`; `None` when all four are set.
-pub fn next_unset(cal: &Calibration, after: Option<CalibrationSlot>) -> Option<CalibrationSlot> {
-    let start = after.map_or(0, |s| slot_index(s) + 1);
-    (0..SLOTS.len())
-        .map(|i| SLOTS[(start + i) % SLOTS.len()])
-        .find(|s| cal.point(*s).is_none())
+/// The four value texts of a Calibration in slot order, each written so it reads back exactly;
+/// empty for a slot that is not set.
+pub fn value_texts(cal: &Calibration) -> [String; 4] {
+    SLOTS.map(|slot| {
+        cal.point(slot)
+            .map(|p| p.value.to_string())
+            .unwrap_or_default()
+    })
 }
 
-/// Calibrate mode: the slot the next click places and the position placed but not yet given a
-/// value. The point goes into the Project only with its value.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Calibrate mode: the Calibration run and the Calibration cross selected for the arrow keys.
+///
+/// A run is the four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of their
+/// four typed values. Until Apply the placed positions are `pending` and not in the Project, so
+/// a refused Apply leaves the Project and the run as they were. Without a run, the Calibration
+/// is only edited in place: a cross is dragged or nudged, or the four values are re-typed.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Calibrate {
+    /// The Calibration cross the arrow keys nudge (outside a run).
     pub slot: Option<CalibrationSlot>,
-    /// Image pixel clicked for `slot`, waiting for its value.
-    pub pending: Option<(f64, f64)>,
+    /// A run is active: the clicks place the pending positions.
+    pub run: bool,
+    /// Image pixels clicked so far in this run, in X1, X2, Y1, Y2 order (at most four).
+    pub pending: Vec<(f64, f64)>,
+    /// The texts the four value fields start with: the current values (empty if not set).
+    pub values: [String; 4],
 }
 
 impl Calibrate {
-    /// Entering Calibrate mode: the first unset slot.
+    /// Entering Calibrate mode: a run is active when the Project has no Calibration points.
     pub fn start(cal: &Calibration) -> Self {
         Self {
-            slot: next_unset(cal, None),
-            pending: None,
+            slot: None,
+            run: point_count(cal) == 0,
+            pending: Vec::new(),
+            values: value_texts(cal),
         }
     }
 
-    /// Choose the slot the next click (or value) sets; drops a pending position.
-    pub fn select(&mut self, slot: CalibrationSlot) {
-        self.slot = Some(slot);
-        self.pending = None;
+    /// Start a run over an existing Calibration: its crosses stay in the Project until Apply, and
+    /// the value fields start with the current values.
+    pub fn recalibrate(&mut self, cal: &Calibration) {
+        self.slot = None;
+        self.run = true;
+        self.pending.clear();
+        self.values = value_texts(cal);
     }
 
-    /// A click at image pixel `at`: becomes the pending position of the current slot.
+    /// Abandon the run, keeping the Calibration as it is.
+    pub fn cancel_run(&mut self, cal: &Calibration) {
+        self.run = false;
+        self.pending.clear();
+        self.values = value_texts(cal);
+    }
+
+    /// A run is active: every click on the image is for it, even on a cross (X1 and Y1 often
+    /// share the origin), so crosses are not hit-tested.
+    pub fn placing(&self) -> bool {
+        self.run
+    }
+
+    /// The slot the next click places; `None` outside a run or once all four are placed.
+    pub fn next_slot(&self) -> Option<CalibrationSlot> {
+        if self.run {
+            SLOTS.get(self.pending.len()).copied()
+        } else {
+            None
+        }
+    }
+
+    /// A click at image pixel `at`: the next pending position.
     pub fn place(&mut self, at: (f64, f64)) -> Result<CalibrationSlot, String> {
-        let slot = self.slot.ok_or_else(|| {
-            "The Calibration is complete: choose X1, X2, Y1 or Y2 to place it again.".to_string()
-        })?;
-        self.pending = Some(at);
+        if !self.run {
+            return Err(
+                "The Calibration is set: drag a cross to move it, or click Recalibrate.".into(),
+            );
+        }
+        let Some(slot) = self.next_slot() else {
+            return Err("All four points are placed: type their values, then Apply.".into());
+        };
+        self.pending.push(at);
         Ok(slot)
     }
 
-    /// The Calibration point the typed `value` sets: at the pending position, else where the
-    /// slot already is (changing only its value).
-    pub fn point_for(
-        &self,
-        cal: &Calibration,
-        value: f64,
-    ) -> Result<(CalibrationSlot, CalibrationPoint), String> {
-        let slot = self
-            .slot
-            .ok_or_else(|| "Choose X1, X2, Y1 or Y2 first.".to_string())?;
-        let (px, py) = match (self.pending, cal.point(slot)) {
-            (Some(at), _) => at,
-            (None, Some(p)) => (p.px, p.py),
-            (None, None) => {
+    /// Take back the last pending position; the slot it was for.
+    pub fn step_back(&mut self) -> Option<CalibrationSlot> {
+        self.pending.pop()?;
+        SLOTS.get(self.pending.len()).copied()
+    }
+
+    /// After an undo or redo: the pending positions are dropped, and a run goes on only while the
+    /// Project has no Calibration points (undoing the first Calibration places it again).
+    pub fn after_history(&mut self, cal: &Calibration) {
+        self.pending.clear();
+        self.run = point_count(cal) == 0;
+        self.values = value_texts(cal);
+        if self.slot.is_some_and(|s| cal.point(s).is_none()) {
+            self.slot = None;
+        }
+    }
+
+    /// The value fields can be applied: all four points are placed in a run, or all four are set
+    /// outside one (the values change in place).
+    pub fn can_apply(&self, cal: &Calibration) -> bool {
+        if self.run {
+            self.pending.len() == SLOTS.len()
+        } else {
+            point_count(cal) == SLOTS.len()
+        }
+    }
+
+    /// The Calibration that Apply with the four typed `texts` gives: the pending positions in a
+    /// run, else the current positions (so only the values change), over `base`'s axis settings.
+    /// Built on a copy, so a refusal (bad value, X1 = X2, log of a value <= 0, incomplete) leaves
+    /// `base` and the run untouched.
+    pub fn apply(&self, base: &Calibration, texts: &[String; 4]) -> Result<Calibration, String> {
+        let mut positions = [(0.0, 0.0); 4];
+        if self.run {
+            if self.pending.len() < SLOTS.len() {
                 return Err(format!(
-                    "Click on the image to place {} first.",
-                    slot_name(slot)
+                    "Place all four points first: {} of 4 placed.",
+                    self.pending.len()
                 ));
             }
-        };
-        Ok((slot, CalibrationPoint { px, py, value }))
+            positions.copy_from_slice(&self.pending[..SLOTS.len()]);
+        } else {
+            for (at, slot) in positions.iter_mut().zip(SLOTS) {
+                let p = base.point(slot).ok_or_else(|| {
+                    "Calibration incomplete: Recalibrate to place all four points.".to_string()
+                })?;
+                *at = (p.px, p.py);
+            }
+        }
+        let mut next = base.clone();
+        for slot in SLOTS {
+            next.clear_point(slot);
+        }
+        for ((slot, at), text) in SLOTS.iter().zip(positions).zip(texts) {
+            let value = parse_value(text).map_err(|e| format!("{}: {e}", slot_name(*slot)))?;
+            let point = CalibrationPoint {
+                px: at.0,
+                py: at.1,
+                value,
+            };
+            next.set_point(*slot, point)
+                .map_err(|e| format!("{}: {e}", slot_name(*slot)))?;
+        }
+        next.to_value(0.0, 0.0)
+            .map_err(|e| format!("Not usable: {e}."))?;
+        Ok(next)
     }
 
-    /// After the current slot was set: on to the next unset slot.
-    pub fn committed(&mut self, cal: &Calibration) {
-        self.pending = None;
-        self.slot = next_unset(cal, self.slot);
+    /// After the Calibration `cal` was applied: the run is over.
+    pub fn applied(&mut self, cal: &Calibration) {
+        self.run = false;
+        self.pending.clear();
+        self.slot = None;
+        self.values = value_texts(cal);
     }
+}
 
-    /// After an undo or redo changed the Calibration: drop the pending position and, when no slot
-    /// is chosen, take the first unset one (an undone point is placed again by the next click).
-    pub fn after_history(&mut self, cal: &Calibration) {
-        self.pending = None;
-        if self.slot.is_none() {
-            self.slot = next_unset(cal, None);
+/// Where a Calibration click at image pixel `at` places `slot`: on the nearest detected tick
+/// within [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image pixel), unless `alt` is
+/// held or nothing is detected. Only the coordinate the slot reads moves (X1 and X2 read pixel x,
+/// Y1 and Y2 read pixel y); the other keeps where the user clicked.
+pub fn snap_calibration(
+    slot: CalibrationSlot,
+    at: (f64, f64),
+    zoom: f64,
+    alt: bool,
+    axes: Option<&DetectedAxes>,
+) -> (f64, f64) {
+    let Some(axes) = axes.filter(|_| !alt && zoom > 0.0) else {
+        return at;
+    };
+    let radius = SNAP_RADIUS / zoom;
+    match slot {
+        CalibrationSlot::X1 | CalibrationSlot::X2 => {
+            (axes.nearest_x_tick(at.0, radius).unwrap_or(at.0), at.1)
+        }
+        CalibrationSlot::Y1 | CalibrationSlot::Y2 => {
+            (at.0, axes.nearest_y_tick(at.1, radius).unwrap_or(at.1))
         }
     }
 }
 
-/// The text a value field shows for a slot: its value, written so it reads back exactly.
-pub fn slot_value_text(cal: &Calibration, slot: Option<CalibrationSlot>) -> String {
-    slot.and_then(|s| cal.point(s))
-        .map(|p| p.value.to_string())
-        .unwrap_or_default()
+/// The Trace control's kind choices, in the order of the window's list.
+pub fn trace_kind(index: i32) -> TraceKind {
+    if index == 1 {
+        TraceKind::Markers
+    } else {
+        TraceKind::Line
+    }
 }
 
-/// One line of the Calibration panel: `px 60.0, py 360.0 → 0.0`, or `not set`.
+/// The number of points the Trace control asks for: empty text is the default.
+pub fn parse_trace_n(text: &str) -> Result<usize, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(digiplot_core::trace::DEFAULT_POINTS);
+    }
+    match text.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "N must be a whole number of 1 or more, not `{text}`."
+        )),
+    }
+}
+
+/// One line of the Calibration panel: `px 60.0, py 360.0`, or `not set`.
 pub fn slot_text(cal: &Calibration, slot: CalibrationSlot) -> String {
     match cal.point(slot) {
-        Some(p) => format!("px {:.1}, py {:.1} → {}", p.px, p.py, format_value(p.value)),
+        Some(p) => format!("px {:.1}, py {:.1}", p.px, p.py),
         None => "not set".into(),
     }
 }
 
-/// `complete`, the missing slots, or why the four points do not make a Calibration.
+/// The Calibration in one line: not set, incomplete (older Projects can hold 1 to 3 points),
+/// usable, or why the four points do not make a Calibration.
 pub fn calibration_status(cal: &Calibration) -> String {
     let missing: Vec<&str> = SLOTS
         .iter()
         .filter(|s| cal.point(**s).is_none())
         .map(|s| slot_name(*s))
         .collect();
+    if missing.len() == SLOTS.len() {
+        return "Not calibrated.".into();
+    }
     if !missing.is_empty() {
-        return format!("Missing: {}.", missing.join(", "));
+        return format!(
+            "Calibration incomplete: Recalibrate (missing {}).",
+            missing.join(", ")
+        );
     }
     match cal.to_value(0.0, 0.0) {
         Ok(_) => "Complete.".into(),
@@ -173,164 +308,40 @@ pub fn calibration_status(cal: &Calibration) -> String {
     }
 }
 
-/// A number typed by the user: finite, `.` as decimal separator, exponent allowed (`1e-3`).
-pub fn parse_value(text: &str) -> Result<f64, String> {
-    let t = text.trim().replace('\u{2212}', "-");
-    if t.is_empty() {
-        return Err("Type a number.".into());
+/// The preset swatches of the colour editor: core's palette, then eight more.
+pub const PRESET_COLOURS: [[u8; 3]; 16] = [
+    [230, 25, 75],
+    [0, 114, 255],
+    [60, 180, 75],
+    [245, 130, 48],
+    [145, 30, 180],
+    [0, 170, 190],
+    [160, 110, 20],
+    [240, 50, 230],
+    [0, 0, 0],
+    [128, 128, 128],
+    [128, 0, 0],
+    [0, 0, 128],
+    [128, 128, 0],
+    [150, 220, 50],
+    [255, 200, 0],
+    [250, 190, 212],
+];
+
+/// The colour of the source-image pixel under image position `at`, or `None` outside the image.
+pub fn pixel_at(image: &digiplot_core::RgbaImage, at: (f64, f64)) -> Option<[u8; 3]> {
+    let (x, y) = (at.0.floor(), at.1.floor());
+    if !(x >= 0.0 && y >= 0.0 && x < f64::from(image.width()) && y < f64::from(image.height())) {
+        return None;
     }
-    match t.parse::<f64>() {
-        Ok(v) if v.is_finite() => Ok(v),
-        _ => Err(format!("`{}` is not a finite number.", text.trim())),
-    }
-}
-
-/// Snap-x values typed as a comma-separated list: `1, 10, 1e2`. Empty items are ignored, so
-/// blank text is no values.
-pub fn parse_snap_x(text: &str) -> Result<Vec<f64>, String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| parse_value(s).map_err(|_| format!("snap-x: `{s}` is not a finite number")))
-        .collect()
-}
-
-/// Snap-x values as the field shows them: `1, 10, 0.5`.
-pub fn format_snap_x(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(f64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// A field of the metadata panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetaField {
-    Paper,
-    Page,
-    Source,
-    Figure,
-    RecordType,
-    XCondition,
-    XUnit,
-    YUnit,
-    Note,
-    SnapX,
-}
-
-/// The choice of an enum field that leaves it unset.
-pub const UNSET: &str = "(unset)";
-
-impl MetaField {
-    pub const ALL: [MetaField; 10] = [
-        MetaField::Paper,
-        MetaField::Page,
-        MetaField::Source,
-        MetaField::Figure,
-        MetaField::RecordType,
-        MetaField::XCondition,
-        MetaField::XUnit,
-        MetaField::YUnit,
-        MetaField::Note,
-        MetaField::SnapX,
-    ];
-
-    /// The fields edited as text (the others are combo boxes).
-    pub const TEXT: [MetaField; 7] = [
-        MetaField::Paper,
-        MetaField::Page,
-        MetaField::Figure,
-        MetaField::XUnit,
-        MetaField::YUnit,
-        MetaField::Note,
-        MetaField::SnapX,
-    ];
-
-    /// The key the UI sends with an edit.
-    pub fn key(self) -> &'static str {
-        match self {
-            MetaField::Paper => "paper",
-            MetaField::Page => "page",
-            MetaField::Source => "source",
-            MetaField::Figure => "figure",
-            MetaField::RecordType => "type",
-            MetaField::XCondition => "x",
-            MetaField::XUnit => "x-unit",
-            MetaField::YUnit => "y-unit",
-            MetaField::Note => "note",
-            MetaField::SnapX => "snap-x",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|f| f.key() == key)
-    }
-
-    /// The choices of an enum field, [`UNSET`] first; empty for a text field.
-    pub fn choices(self) -> Vec<&'static str> {
-        let values: Vec<&'static str> = match self {
-            MetaField::Source => Source::ALL.iter().map(|v| v.as_str()).collect(),
-            MetaField::RecordType => RecordType::ALL.iter().map(|v| v.as_str()).collect(),
-            MetaField::XCondition => XCondition::ALL.iter().map(|v| v.as_str()).collect(),
-            _ => return Vec::new(),
-        };
-        std::iter::once(UNSET).chain(values).collect()
-    }
-}
-
-/// The text a field shows for the metadata (an enum field: its value, or [`UNSET`]).
-pub fn field_text(m: &Metadata, field: MetaField) -> String {
-    let text = |v: &Option<String>| v.clone().unwrap_or_default();
-    match field {
-        MetaField::Paper => text(&m.paper),
-        MetaField::Page => m.page.map(|p| p.to_string()).unwrap_or_default(),
-        MetaField::Source => m.source.map_or(UNSET, |v| v.as_str()).into(),
-        MetaField::Figure => text(&m.figure),
-        MetaField::RecordType => m.record_type.map_or(UNSET, |v| v.as_str()).into(),
-        MetaField::XCondition => m.x_condition.map_or(UNSET, |v| v.as_str()).into(),
-        MetaField::XUnit => text(&m.x_unit),
-        MetaField::YUnit => text(&m.y_unit),
-        MetaField::Note => text(&m.note),
-        MetaField::SnapX => format_snap_x(&m.snap_x),
-    }
+    let [r, g, b, _] = image.get_pixel(x as u32, y as u32).0;
+    Some([r, g, b])
 }
 
 /// Index of the field's value in [`MetaField::choices`] (0, unset, for a text field).
 pub fn choice_index(m: &Metadata, field: MetaField) -> i32 {
     let text = field_text(m, field);
     field.choices().iter().position(|c| *c == text).unwrap_or(0) as i32
-}
-
-/// Set a field from the text the user typed or chose. Text is trimmed; blank (or [`UNSET`])
-/// unsets the field. Refused, leaving the metadata unchanged, for a page that is not a whole
-/// number, a snap-x list with a non-number, or a value an enum field does not take.
-pub fn set_field(m: &mut Metadata, field: MetaField, text: &str) -> Result<(), String> {
-    let t = text.trim();
-    let opt = || (!t.is_empty()).then(|| t.to_string());
-    let unset = t.is_empty() || t == UNSET;
-    match field {
-        MetaField::Paper => m.paper = opt(),
-        MetaField::Page => {
-            m.page = if t.is_empty() {
-                None
-            } else {
-                Some(
-                    t.parse::<u32>()
-                        .map_err(|_| format!("page: `{t}` is not a whole number (0 or more)"))?,
-                )
-            }
-        }
-        MetaField::Source => m.source = if unset { None } else { Some(t.parse()?) },
-        MetaField::Figure => m.figure = opt(),
-        MetaField::RecordType => m.record_type = if unset { None } else { Some(t.parse()?) },
-        MetaField::XCondition => m.x_condition = if unset { None } else { Some(t.parse()?) },
-        MetaField::XUnit => m.x_unit = opt(),
-        MetaField::YUnit => m.y_unit = opt(),
-        MetaField::Note => m.note = opt(),
-        MetaField::SnapX => m.snap_x = parse_snap_x(t)?,
-    }
-    Ok(())
 }
 
 /// A keyboard command of the canvas.
@@ -354,6 +365,16 @@ pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
         (false, "\u{7f}" | "\u{8}") => Some(Command::Delete),
         _ => None,
     }
+}
+
+/// Image-pixel displacement of an arrow-key nudge: 1 screen pixel (10 with Shift) at `zoom`, in
+/// the direction (`dx`, `dy`) of signs on the screen. `None` for a zero direction or no usable zoom.
+pub fn nudge_delta(dx: i32, dy: i32, shift: bool, zoom: f64) -> Option<(f64, f64)> {
+    if (dx == 0 && dy == 0) || !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let step = if shift { 10.0 } else { 1.0 } / zoom;
+    Some((f64::from(dx.signum()) * step, f64::from(dy.signum()) * step))
 }
 
 /// The active Dataset and the selected Point (always one of the active Dataset's).
@@ -400,7 +421,8 @@ pub fn is_click(start: (f64, f64), end: (f64, f64)) -> bool {
     distance(start, end) <= CLICK_SLOP
 }
 
-/// The Point under the screen position `at`, within [`HIT_RADIUS`]: the nearest Point of the
+/// The Point under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the marker
+/// size factor): the nearest Point of the
 /// active Dataset if one is in reach, else the nearest of the others. Of Points equally near, the
 /// later one (drawn on top).
 pub fn hit_point(
@@ -408,13 +430,14 @@ pub fn hit_point(
     view: &View,
     at: (f64, f64),
     active: Option<usize>,
+    scale: f64,
 ) -> Option<(usize, usize)> {
     let nearest = |datasets: &mut dyn Iterator<Item = usize>| {
         let mut best: Option<((usize, usize), f64)> = None;
         for d in datasets {
             for (i, p) in project.datasets[d].points.iter().enumerate() {
                 let dist = distance(view.image_to_screen(p.px, p.py), at);
-                if dist <= HIT_RADIUS && best.is_none_or(|(_, b)| dist <= b) {
+                if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
                     best = Some(((d, i), dist));
                 }
             }
@@ -428,14 +451,19 @@ pub fn hit_point(
         .or_else(|| nearest(&mut (0..n).filter(|d| Some(*d) != active)))
 }
 
-/// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] (the nearest; of
-/// crosses equally near, the later slot).
-pub fn hit_cross(cal: &Calibration, view: &View, at: (f64, f64)) -> Option<CalibrationSlot> {
+/// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the
+/// nearest; of crosses equally near, the later slot).
+pub fn hit_cross(
+    cal: &Calibration,
+    view: &View,
+    at: (f64, f64),
+    scale: f64,
+) -> Option<CalibrationSlot> {
     let mut best: Option<(CalibrationSlot, f64)> = None;
     for slot in SLOTS {
         if let Some(p) = cal.point(slot) {
             let dist = distance(view.image_to_screen(p.px, p.py), at);
-            if dist <= HIT_RADIUS && best.is_none_or(|(_, b)| dist <= b) {
+            if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
                 best = Some((slot, dist));
             }
         }
@@ -455,8 +483,8 @@ pub enum Drag {
         last: (f64, f64),
         moved: bool,
     },
-    /// A left press on empty canvas in Pick or Calibrate mode: a click (add a Point, place a
-    /// Calibration point) on release, or a pan once it moves.
+    /// A left press on empty canvas in Navigate, Pick or Calibrate mode: a click (deselect, add a
+    /// Point, place the next point of a Calibration run) on release, or a pan once it moves.
     Click {
         start: (f64, f64),
     },
@@ -509,6 +537,8 @@ pub enum Action {
         at: (f64, f64),
     },
     SelectSlot(CalibrationSlot),
+    /// A click on empty canvas in Navigate mode: clear the selected Point and Calibration cross.
+    Deselect,
     MoveCross {
         slot: CalibrationSlot,
         to: (f64, f64),
@@ -528,9 +558,11 @@ pub struct Scene<'a> {
     pub view: &'a View,
     pub project: &'a Project,
     pub active: Option<usize>,
-    /// Calibrate mode is placing a slot that is not set yet: every click places it, even on a
-    /// cross (X1 and Y1 often share the origin), so crosses are not hit-tested.
+    /// A Calibration run is active: every click is for it, even on a cross (X1 and Y1 often
+    /// share the origin), so crosses are not hit-tested.
     pub placing: bool,
+    /// Marker size factor (Settings): the hit radius grows with the drawn markers.
+    pub marker_scale: f64,
 }
 
 impl Drag {
@@ -550,7 +582,21 @@ impl Drag {
         let image_at = view.screen_to_image(at.0, at.1);
         let grab_from = |px: f64, py: f64| (px - image_at.0, py - image_at.1);
         match scene.mode {
-            Mode::Navigate => (pan_drag, Action::None),
+            // Select only: a Point or a cross is selected and the press still pans; a press on
+            // empty canvas is a click (Deselect) unless it moves, then a pan.
+            Mode::Navigate => {
+                if let Some((dataset, point)) =
+                    hit_point(scene.project, view, at, scene.active, scene.marker_scale)
+                {
+                    (pan_drag, Action::SelectPoint { dataset, point })
+                } else if let Some(slot) =
+                    hit_cross(&scene.project.calibration, view, at, scene.marker_scale)
+                {
+                    (pan_drag, Action::SelectSlot(slot))
+                } else {
+                    (Drag::Click { start: at }, Action::None)
+                }
+            }
             Mode::Crop => (
                 Drag::Crop {
                     start: image_at,
@@ -558,44 +604,48 @@ impl Drag {
                 },
                 Action::None,
             ),
-            Mode::Pick => match hit_point(scene.project, view, at, scene.active) {
-                Some((dataset, point)) => {
-                    let p = scene.project.datasets[dataset].points[point];
-                    (
-                        Drag::MovePoint {
-                            dataset,
-                            point,
-                            start: at,
-                            grab: grab_from(p.px, p.py),
-                            current: (p.px, p.py),
-                            moved: false,
-                        },
-                        Action::SelectPoint { dataset, point },
-                    )
+            Mode::Pick => {
+                match hit_point(scene.project, view, at, scene.active, scene.marker_scale) {
+                    Some((dataset, point)) => {
+                        let p = scene.project.datasets[dataset].points[point];
+                        (
+                            Drag::MovePoint {
+                                dataset,
+                                point,
+                                start: at,
+                                grab: grab_from(p.px, p.py),
+                                current: (p.px, p.py),
+                                moved: false,
+                            },
+                            Action::SelectPoint { dataset, point },
+                        )
+                    }
+                    None => (Drag::Click { start: at }, Action::None),
                 }
-                None => (Drag::Click { start: at }, Action::None),
-            },
+            }
             Mode::Calibrate if scene.placing => (Drag::Click { start: at }, Action::None),
-            Mode::Calibrate => match hit_cross(&scene.project.calibration, view, at) {
-                Some(slot) => {
-                    let p = scene
-                        .project
-                        .calibration
-                        .point(slot)
-                        .expect("a hit cross is set");
-                    (
-                        Drag::MoveCross {
-                            slot,
-                            start: at,
-                            grab: grab_from(p.px, p.py),
-                            current: (p.px, p.py),
-                            moved: false,
-                        },
-                        Action::SelectSlot(slot),
-                    )
+            Mode::Calibrate => {
+                match hit_cross(&scene.project.calibration, view, at, scene.marker_scale) {
+                    Some(slot) => {
+                        let p = scene
+                            .project
+                            .calibration
+                            .point(slot)
+                            .expect("a hit cross is set");
+                        (
+                            Drag::MoveCross {
+                                slot,
+                                start: at,
+                                grab: grab_from(p.px, p.py),
+                                current: (p.px, p.py),
+                                moved: false,
+                            },
+                            Action::SelectSlot(slot),
+                        )
+                    }
+                    None => (Drag::Click { start: at }, Action::None),
                 }
-                None => (Drag::Click { start: at }, Action::None),
-            },
+            }
         }
     }
 
@@ -673,7 +723,13 @@ impl Drag {
                 match (scene.mode, button, moved) {
                     // A right click on a Point (any Dataset) deletes it.
                     (Mode::Pick, BUTTON_RIGHT, false) => {
-                        match hit_point(scene.project, view, start, scene.active) {
+                        match hit_point(
+                            scene.project,
+                            view,
+                            start,
+                            scene.active,
+                            scene.marker_scale,
+                        ) {
                             Some((dataset, point)) => Action::DeletePoint { dataset, point },
                             None => Action::None,
                         }
@@ -681,6 +737,7 @@ impl Drag {
                     _ => Action::None,
                 }
             }
+            Drag::Click { .. } if scene.mode == Mode::Navigate => Action::Deselect,
             Drag::Click { start } => {
                 if !view.shows(start.0, start.1) {
                     Action::Outside
@@ -788,7 +845,120 @@ pub fn point_rows(project: &Project, dataset: usize) -> Vec<PointRow> {
 mod tests {
     use super::*;
     use CalibrationSlot::*;
-    use digiplot_core::AxisScale;
+    use digiplot_core::{AxisScale, History};
+
+    fn ticks() -> DetectedAxes {
+        let region = digiplot_core::CropRegion::new(0.0, 0.0, 400.0, 300.0).unwrap();
+        DetectedAxes {
+            region,
+            x_axis: None,
+            y_axis: None,
+            top_frame: None,
+            right_frame: None,
+            x_ticks: vec![100.5, 200.5],
+            y_ticks: vec![50.5, 250.5],
+        }
+    }
+
+    #[test]
+    fn snap_moves_only_the_coordinate_the_slot_reads() {
+        let axes = ticks();
+        let at = (203.0, 252.0);
+        assert_eq!(
+            snap_calibration(X1, at, 1.0, false, Some(&axes)),
+            (200.5, 252.0)
+        );
+        assert_eq!(
+            snap_calibration(X2, at, 1.0, false, Some(&axes)),
+            (200.5, 252.0)
+        );
+        assert_eq!(
+            snap_calibration(Y1, at, 1.0, false, Some(&axes)),
+            (203.0, 250.5)
+        );
+        assert_eq!(
+            snap_calibration(Y2, at, 1.0, false, Some(&axes)),
+            (203.0, 250.5)
+        );
+    }
+
+    #[test]
+    fn snap_radius_is_in_screen_pixels() {
+        let axes = ticks();
+        // 8 screen px: 8 image px at zoom 1 (inclusive), 4 at zoom 2, 16 at zoom 0.5.
+        assert_eq!(
+            snap_calibration(X1, (208.5, 9.0), 1.0, false, Some(&axes)).0,
+            200.5
+        );
+        assert_eq!(
+            snap_calibration(X1, (209.0, 9.0), 1.0, false, Some(&axes)).0,
+            209.0
+        );
+        assert_eq!(
+            snap_calibration(X1, (204.5, 9.0), 2.0, false, Some(&axes)).0,
+            200.5
+        );
+        assert_eq!(
+            snap_calibration(X1, (205.0, 9.0), 2.0, false, Some(&axes)).0,
+            205.0
+        );
+        assert_eq!(
+            snap_calibration(X1, (216.5, 9.0), 0.5, false, Some(&axes)).0,
+            200.5
+        );
+    }
+
+    #[test]
+    fn alt_or_no_detection_places_the_click_as_it_is() {
+        let axes = ticks();
+        let at = (203.0, 252.0);
+        assert_eq!(snap_calibration(X1, at, 1.0, true, Some(&axes)), at);
+        assert_eq!(snap_calibration(Y1, at, 1.0, true, Some(&axes)), at);
+        assert_eq!(snap_calibration(X1, at, 1.0, false, None), at);
+        assert_eq!(snap_calibration(X1, at, 0.0, false, Some(&axes)), at);
+    }
+
+    #[test]
+    fn trace_inputs_read_as_the_agent_tool_does() {
+        assert_eq!(trace_kind(0), TraceKind::Line);
+        assert_eq!(trace_kind(1), TraceKind::Markers);
+        assert_eq!(parse_trace_n(""), Ok(digiplot_core::trace::DEFAULT_POINTS));
+        assert_eq!(parse_trace_n(" 35 "), Ok(35));
+        assert!(parse_trace_n("0").is_err());
+        assert!(parse_trace_n("-3").is_err());
+        assert!(parse_trace_n("2.5").is_err());
+    }
+
+    #[test]
+    fn hex_formats_lowercase_and_round_trips() {
+        assert_eq!(format_hex([230, 25, 75]), "#e6194b");
+        assert_eq!(format_hex([0, 0, 0]), "#000000");
+        for c in PRESET_COLOURS {
+            assert_eq!(parse_hex(&format_hex(c)), Ok(c));
+        }
+    }
+
+    #[test]
+    fn presets_are_sixteen_distinct_colours() {
+        let mut all = PRESET_COLOURS.to_vec();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 16);
+    }
+
+    #[test]
+    fn pixel_lookup_uses_the_pixel_containing_the_position() {
+        let mut image = digiplot_core::RgbaImage::new(4, 3);
+        image.get_pixel_mut(0, 0).0 = [1, 2, 3, 255];
+        image.get_pixel_mut(3, 2).0 = [9, 8, 7, 255];
+        assert_eq!(pixel_at(&image, (0.0, 0.0)), Some([1, 2, 3]));
+        assert_eq!(pixel_at(&image, (0.99, 0.5)), Some([1, 2, 3]));
+        assert_eq!(pixel_at(&image, (3.5, 2.5)), Some([9, 8, 7]));
+        assert_eq!(pixel_at(&image, (4.0, 1.0)), None);
+        assert_eq!(pixel_at(&image, (1.0, 3.0)), None);
+        assert_eq!(pixel_at(&image, (-0.1, 1.0)), None);
+        assert_eq!(pixel_at(&image, (f64::NAN, 1.0)), None);
+    }
 
     fn cp(px: f64, py: f64, value: f64) -> CalibrationPoint {
         CalibrationPoint { px, py, value }
@@ -829,12 +999,13 @@ mod tests {
             project,
             active: Some(0),
             placing: false,
+            marker_scale: 1.0,
         }
     }
 
     #[test]
-    fn placing_an_unset_point_clicks_through_crosses() {
-        // X1 is set at the origin; Y1 is being placed there too.
+    fn a_run_clicks_through_crosses() {
+        // X1 is set at the origin; a run places Y1 there too.
         let mut p = Project::new("fig");
         p.calibration.set_point(X1, cp(60.0, 360.0, 0.0)).unwrap();
         let v = view();
@@ -851,7 +1022,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Not placing (the current slot is set, or none is current): the cross is hit.
+        // Not placing (no run is active): the cross is hit.
         let (_, action) = Drag::press(&scene(Mode::Calibrate, &v, &p), false, BUTTON_LEFT, origin);
         assert_eq!(action, Action::SelectSlot(X1));
     }
@@ -870,20 +1041,38 @@ mod tests {
         let v = view();
         // A's first Point and B's are 4 screen px apart; both in reach.
         let at = screen(&v, 301.5, 200.0);
-        assert_eq!(hit_point(&p, &v, at, Some(0)), Some((0, 0)));
-        assert_eq!(hit_point(&p, &v, at, Some(1)), Some((1, 0)));
+        assert_eq!(hit_point(&p, &v, at, Some(0), 1.0), Some((0, 0)));
+        assert_eq!(hit_point(&p, &v, at, Some(1), 1.0), Some((1, 0)));
         // Without an active Dataset in reach, the nearest of any.
         let near_a2 = screen(&v, 203.0, 300.0);
-        assert_eq!(hit_point(&p, &v, near_a2, Some(1)), Some((0, 1)));
+        assert_eq!(hit_point(&p, &v, near_a2, Some(1), 1.0), Some((0, 1)));
         // Radius is in screen pixels: 3 image px at zoom 2 is 6 screen px (in), 5 is 10 (out).
         assert_eq!(
-            hit_point(&p, &v, screen(&v, 200.0, 303.0), None),
+            hit_point(&p, &v, screen(&v, 200.0, 303.0), None, 1.0),
             Some((0, 1))
         );
-        assert_eq!(hit_point(&p, &v, screen(&v, 200.0, 305.0), None), None);
+        assert_eq!(hit_point(&p, &v, screen(&v, 200.0, 305.0), None, 1.0), None);
         // An out-of-range active index is ignored.
-        assert_eq!(hit_point(&p, &v, near_a2, Some(9)), Some((0, 1)));
-        assert_eq!(hit_point(&Project::new("e"), &v, at, Some(0)), None);
+        assert_eq!(hit_point(&p, &v, near_a2, Some(9), 1.0), Some((0, 1)));
+        assert_eq!(hit_point(&Project::new("e"), &v, at, Some(0), 1.0), None);
+    }
+
+    #[test]
+    fn hit_radius_follows_the_marker_scale() {
+        let p = project();
+        let v = view();
+        // 5 image px at zoom 2 is 10 screen px: out at 1.0, in at 1.5 (radius 12).
+        let at = screen(&v, 200.0, 305.0);
+        assert_eq!(hit_point(&p, &v, at, None, 1.0), None);
+        assert_eq!(hit_point(&p, &v, at, None, 1.5), Some((0, 1)));
+        assert_eq!(
+            hit_cross(&p.calibration, &v, screen(&v, 100.0, 404.0), 0.7),
+            None
+        );
+        assert_eq!(
+            hit_cross(&p.calibration, &v, screen(&v, 100.0, 404.0), 1.0),
+            Some(Y1)
+        );
     }
 
     #[test]
@@ -893,7 +1082,7 @@ mod tests {
         p.add_point(d, 50.0, 50.0).unwrap();
         p.add_point(d, 50.0, 50.0).unwrap();
         let v = View::new(100.0, 100.0);
-        assert_eq!(hit_point(&p, &v, (50.0, 50.0), Some(0)), Some((0, 1)));
+        assert_eq!(hit_point(&p, &v, (50.0, 50.0), Some(0), 1.0), Some((0, 1)));
     }
 
     #[test]
@@ -902,126 +1091,264 @@ mod tests {
         let v = view();
         // X1 and Y1 coincide at (100, 400): the later slot wins.
         assert_eq!(
-            hit_cross(&p.calibration, &v, screen(&v, 100.0, 400.0)),
+            hit_cross(&p.calibration, &v, screen(&v, 100.0, 400.0), 1.0),
             Some(Y1)
         );
         assert_eq!(
-            hit_cross(&p.calibration, &v, screen(&v, 497.0, 401.0)),
+            hit_cross(&p.calibration, &v, screen(&v, 497.0, 401.0), 1.0),
             Some(X2)
         );
         assert_eq!(
-            hit_cross(&p.calibration, &v, screen(&v, 300.0, 300.0)),
+            hit_cross(&p.calibration, &v, screen(&v, 300.0, 300.0), 1.0),
             None
         );
-        assert_eq!(hit_cross(&Calibration::new(), &v, (0.0, 0.0)), None);
+        assert_eq!(hit_cross(&Calibration::new(), &v, (0.0, 0.0), 1.0), None);
+    }
+
+    fn texts(v: [&str; 4]) -> [String; 4] {
+        v.map(String::from)
+    }
+
+    /// A run with the four positions of `project()` placed.
+    fn placed_run() -> Calibrate {
+        let mut cal = Calibrate::start(&Calibration::new());
+        for at in [
+            (100.0, 400.0),
+            (500.0, 400.0),
+            (100.0, 400.0),
+            (100.0, 100.0),
+        ] {
+            cal.place(at).unwrap();
+        }
+        cal
     }
 
     #[test]
-    fn slot_sequence() {
-        let mut c = Calibration::new();
-        assert_eq!(next_unset(&c, None), Some(X1));
-        c.set_point(X1, cp(0.0, 0.0, 1.0)).unwrap();
-        assert_eq!(next_unset(&c, Some(X1)), Some(X2));
-        c.set_point(Y1, cp(0.0, 10.0, 1.0)).unwrap();
-        // After Y1, wraps round past the set X1 to X2.
-        assert_eq!(next_unset(&c, Some(Y1)), Some(Y2));
-        c.set_point(Y2, cp(0.0, 0.0, 2.0)).unwrap();
-        assert_eq!(next_unset(&c, Some(Y2)), Some(X2));
-        c.set_point(X2, cp(9.0, 0.0, 2.0)).unwrap();
-        assert_eq!(next_unset(&c, Some(X2)), None);
-    }
-
-    #[test]
-    fn calibrate_places_then_commits_with_a_value() {
-        let mut p = Project::new("fig");
-        let mut cal = Calibrate::start(&p.calibration);
-        assert_eq!(cal.slot, Some(X1));
-        // A value before a click is refused, with a hint.
-        assert!(
-            cal.point_for(&p.calibration, 1.0)
-                .unwrap_err()
-                .contains("X1")
-        );
-        assert_eq!(cal.place((60.0, 360.0)), Ok(X1));
-        let (slot, point) = cal.point_for(&p.calibration, 0.0).unwrap();
-        assert_eq!((slot, point), (X1, cp(60.0, 360.0, 0.0)));
-        p.calibration.set_point(slot, point).unwrap();
-        cal.committed(&p.calibration);
-        assert_eq!(
-            cal,
-            Calibrate {
-                slot: Some(X2),
-                pending: None
-            }
-        );
-
-        for (slot, at, v) in [
-            (X2, (560.0, 360.0), 10.0),
-            (Y1, (60.0, 360.0), 0.0),
-            (Y2, (60.0, 24.0), 6.0),
+    fn a_run_is_active_without_calibration_points_and_places_in_order() {
+        let mut cal = Calibrate::start(&Calibration::new());
+        assert!(cal.run && cal.placing());
+        assert_eq!(cal.next_slot(), Some(X1));
+        for (slot, at) in [
+            (X1, (60.0, 360.0)),
+            (X2, (560.0, 360.0)),
+            (Y1, (60.0, 360.0)),
+            (Y2, (60.0, 24.0)),
         ] {
             assert_eq!(cal.place(at), Ok(slot));
-            let (s, pt) = cal.point_for(&p.calibration, v).unwrap();
-            p.calibration.set_point(s, pt).unwrap();
-            cal.committed(&p.calibration);
         }
-        assert!(p.calibration.is_complete());
-        assert_eq!(cal.slot, None);
-        assert!(cal.place((1.0, 1.0)).unwrap_err().contains("complete"));
-
-        // Re-set X2's value only: the point stays where it is.
-        cal.select(X2);
-        let (s, pt) = cal.point_for(&p.calibration, 20.0).unwrap();
-        assert_eq!((s, pt), (X2, cp(560.0, 360.0, 20.0)));
-        // A new click moves it; selecting again drops the pending position.
-        cal.place((500.0, 300.0)).unwrap();
         assert_eq!(
-            cal.point_for(&p.calibration, 20.0).unwrap().1,
-            cp(500.0, 300.0, 20.0)
+            cal.pending,
+            [(60.0, 360.0), (560.0, 360.0), (60.0, 360.0), (60.0, 24.0)]
         );
-        cal.select(Y1);
-        assert_eq!(cal.pending, None);
-        assert_eq!(slot_value_text(&p.calibration, Some(Y2)), "6");
-        assert_eq!(slot_value_text(&p.calibration, None), "");
+        assert_eq!(cal.next_slot(), None);
+        // Points present: no run, and a click is refused with a hint.
+        let mut set = Calibrate::start(&project().calibration);
+        assert!(!set.run && !set.placing());
+        assert!(set.place((1.0, 1.0)).unwrap_err().contains("Recalibrate"));
+        assert!(set.pending.is_empty());
+        // A partial Calibration (an older Project) is no run either.
+        let mut partial = Calibration::new();
+        partial.set_point(X1, cp(60.0, 360.0, 0.0)).unwrap();
+        assert!(!Calibrate::start(&partial).run);
     }
 
     #[test]
-    fn calibrate_after_undo_takes_the_unset_slot() {
-        let mut p = Project::new("fig");
-        for (slot, pt) in [
-            (X1, cp(60.0, 360.0, 0.0)),
-            (X2, cp(560.0, 360.0, 10.0)),
-            (Y1, cp(60.0, 360.0, 0.0)),
-        ] {
-            p.calibration.set_point(slot, pt).unwrap();
-        }
-        let before_y2 = p.calibration.clone();
-        p.calibration.set_point(Y2, cp(60.0, 24.0, 6.0)).unwrap();
-        let mut cal = Calibrate::start(&p.calibration);
-        assert_eq!(cal.slot, None, "complete: no slot to place");
-        // Undo of Y2: the next click places Y2 again.
-        cal.pending = Some((1.0, 1.0));
-        cal.after_history(&before_y2);
-        assert_eq!(
-            cal,
-            Calibrate {
-                slot: Some(Y2),
-                pending: None
-            }
+    fn a_fifth_click_places_nothing() {
+        let mut cal = placed_run();
+        let before = cal.clone();
+        assert!(cal.place((9.0, 9.0)).unwrap_err().contains("Apply"));
+        assert_eq!(cal, before);
+        assert_eq!(cal.pending.len(), 4);
+    }
+
+    #[test]
+    fn stepping_back_takes_the_last_pending_position() {
+        let mut cal = placed_run();
+        assert_eq!(cal.step_back(), Some(Y2));
+        assert_eq!(cal.pending.len(), 3);
+        assert_eq!(cal.next_slot(), Some(Y2));
+        assert_eq!(cal.step_back(), Some(Y1));
+        assert_eq!(cal.step_back(), Some(X2));
+        assert_eq!(cal.step_back(), Some(X1));
+        assert_eq!(cal.step_back(), None, "nothing left to take back");
+        assert!(cal.run, "the run goes on");
+        assert_eq!(cal.place((5.0, 5.0)), Ok(X1));
+    }
+
+    #[test]
+    fn apply_builds_the_four_points_in_one_edit() {
+        let mut history = History::new(Project::new("fig"));
+        let mut cal = Calibrate::start(&history.project().calibration);
+        let early = texts(["0", "100", "0", "30"]);
+        assert!(!cal.can_apply(&history.project().calibration));
+        assert!(
+            cal.apply(&history.project().calibration, &early)
+                .unwrap_err()
+                .contains("0 of 4")
         );
-        // A slot the user chose is kept.
-        cal.select(X1);
-        cal.after_history(&before_y2);
-        assert_eq!(cal.slot, Some(X1));
+        cal = placed_run();
+        assert!(cal.can_apply(&history.project().calibration));
+        let built = cal
+            .apply(&history.project().calibration, &early)
+            .expect("a usable Calibration");
+        history
+            .edit(|p| {
+                p.calibration = built;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(history.project().calibration, project().calibration);
+        assert!(history.project().calibration.is_complete());
+        cal.applied(&history.project().calibration);
+        assert!(!cal.run && cal.pending.is_empty());
+        assert_eq!(cal.values, texts(["0", "100", "0", "30"]));
+        // One undo step brings back the empty Calibration.
+        assert!(history.undo());
+        assert_eq!(history.project().calibration, Calibration::new());
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn recalibrate_prefills_the_values_and_keeps_the_old_points() {
+        let p = project();
+        let mut cal = Calibrate::start(&p.calibration);
+        cal.slot = Some(X2);
+        assert_eq!(cal.values, texts(["0", "100", "0", "30"]));
+        cal.recalibrate(&p.calibration);
+        assert!(cal.run && cal.pending.is_empty() && cal.slot.is_none());
+        assert_eq!(cal.values, texts(["0", "100", "0", "30"]));
+        // New clicks go to pending; the Project's Calibration is not touched until Apply.
+        for at in [
+            (110.0, 410.0),
+            (510.0, 410.0),
+            (110.0, 410.0),
+            (110.0, 110.0),
+        ] {
+            cal.place(at).unwrap();
+        }
+        assert_eq!(p.calibration.point(X1), Some(cp(100.0, 400.0, 0.0)));
+        let built = cal.apply(&p.calibration, &cal.values).unwrap();
+        assert_eq!(built.point(X1), Some(cp(110.0, 410.0, 0.0)));
+        assert_eq!(built.point(Y2), Some(cp(110.0, 110.0, 30.0)));
+        assert_eq!(built.x_scale, p.calibration.x_scale);
+        // Cancelling the run drops the pending positions.
+        cal.cancel_run(&p.calibration);
+        assert!(!cal.run && cal.pending.is_empty());
+    }
+
+    #[test]
+    fn apply_without_a_run_changes_only_the_values() {
+        let p = project();
+        let cal = Calibrate::start(&p.calibration);
+        assert!(cal.can_apply(&p.calibration));
+        let built = cal
+            .apply(&p.calibration, &texts(["10", "110", "5", "35"]))
+            .unwrap();
+        assert_eq!(built.point(X1), Some(cp(100.0, 400.0, 10.0)));
+        assert_eq!(built.point(X2), Some(cp(500.0, 400.0, 110.0)));
+        assert_eq!(built.point(Y1), Some(cp(100.0, 400.0, 5.0)));
+        assert_eq!(built.point(Y2), Some(cp(100.0, 100.0, 35.0)));
+        // A swap of values the old state would have refused midway still works.
+        assert!(
+            cal.apply(&p.calibration, &texts(["100", "0", "30", "0"]))
+                .is_ok()
+        );
+        // Unchanged texts give the unchanged Calibration (no undo step).
+        assert_eq!(
+            cal.apply(&p.calibration, &cal.values).unwrap(),
+            p.calibration
+        );
+        // A partial Calibration refuses cleanly.
+        let mut partial = Calibration::new();
+        partial.set_point(X1, cp(60.0, 360.0, 0.0)).unwrap();
+        let cal = Calibrate::start(&partial);
+        assert!(!cal.can_apply(&partial));
+        assert!(
+            cal.apply(&partial, &texts(["0", "1", "0", "1"]))
+                .unwrap_err()
+                .contains("incomplete: Recalibrate")
+        );
+    }
+
+    #[test]
+    fn an_invalid_apply_keeps_the_run_and_the_calibration() {
+        let base = Calibration::new();
+        let cal = placed_run();
+        let before = cal.clone();
+        for bad in [
+            texts(["0", "x", "0", "30"]),     // not a number
+            texts(["0", "", "0", "30"]),      // empty
+            texts(["5", "5", "0", "30"]),     // X1 = X2
+            texts(["0", "100", "30", "30"]),  // Y1 = Y2
+            texts(["0", "100", "inf", "30"]), // not finite
+        ] {
+            assert!(cal.apply(&base, &bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(cal, before, "the run is kept");
+        assert_eq!(base, Calibration::new(), "the Calibration is untouched");
+        // A log axis refuses a value of 0 or less.
+        let mut log = Calibration::new();
+        log.set_x_scale(AxisScale::Log10).unwrap();
+        let err = cal
+            .apply(&log, &texts(["0", "100", "0", "30"]))
+            .unwrap_err();
+        assert!(
+            err.starts_with("X1: ") && err.contains("greater than 0"),
+            "{err}"
+        );
+        assert!(
+            cal.apply(&log, &texts(["1", "100", "0", "30"])).is_ok(),
+            "positive x values work on a log x axis"
+        );
+        // Same pixel along an axis (X1 and X2 at one px) is refused too.
+        let mut same = Calibrate::start(&Calibration::new());
+        for at in [
+            (100.0, 400.0),
+            (100.0, 300.0),
+            (100.0, 400.0),
+            (100.0, 100.0),
+        ] {
+            same.place(at).unwrap();
+        }
+        assert!(same.apply(&base, &texts(["0", "100", "0", "30"])).is_err());
+    }
+
+    #[test]
+    fn undo_or_redo_drops_the_pending_positions() {
+        let p = project();
+        let mut cal = Calibrate::start(&Calibration::new());
+        cal.place((1.0, 1.0)).unwrap();
+        // The undone Calibration is empty: a fresh run.
+        cal.after_history(&Calibration::new());
+        assert!(cal.run && cal.pending.is_empty());
+        // The redone one has points: no run.
+        cal.after_history(&p.calibration);
+        assert!(!cal.run);
+        assert_eq!(cal.values, texts(["0", "100", "0", "30"]));
+        // A Recalibrate run is dropped, and a selected cross that is gone is unselected.
+        cal.recalibrate(&p.calibration);
+        cal.place((1.0, 1.0)).unwrap();
+        cal.slot = Some(Y2);
+        let mut partial = p.calibration.clone();
+        partial.clear_point(Y2);
+        cal.after_history(&partial);
+        assert!(!cal.run && cal.pending.is_empty() && cal.slot.is_none());
     }
 
     #[test]
     fn calibration_texts() {
         let mut c = Calibration::new();
-        assert_eq!(calibration_status(&c), "Missing: X1, X2, Y1, Y2.");
+        assert_eq!(calibration_status(&c), "Not calibrated.");
         assert_eq!(slot_text(&c, X1), "not set");
+        assert_eq!(value_texts(&c), texts(["", "", "", ""]));
         c.set_point(X1, cp(60.0, 360.0, 0.5)).unwrap();
-        assert_eq!(slot_text(&c, X1), "px 60.0, py 360.0 → 0.5");
+        assert_eq!(slot_text(&c, X1), "px 60.0, py 360.0");
+        assert_eq!(value_texts(&c)[0], "0.5");
+        assert_eq!(point_count(&c), 1);
+        assert_eq!(
+            calibration_status(&c),
+            "Calibration incomplete: Recalibrate (missing X2, Y1, Y2)."
+        );
         assert_eq!(calibration_status(&project().calibration), "Complete.");
         let mut bad = project().calibration;
         bad.x2 = bad.x1;
@@ -1033,85 +1360,16 @@ mod tests {
     }
 
     #[test]
-    fn numbers_and_snap_x() {
-        assert_eq!(parse_value(" 1.5e-3 "), Ok(0.0015));
-        assert_eq!(parse_value("\u{2212}2"), Ok(-2.0));
-        assert!(parse_value("").is_err());
-        assert!(parse_value("1,5").is_err());
-        assert!(parse_value("inf").is_err());
-        assert!(parse_value("NaN").is_err());
-        assert_eq!(parse_snap_x("1, 10,100 ,"), Ok(vec![1.0, 10.0, 100.0]));
-        assert_eq!(parse_snap_x("  "), Ok(vec![]));
-        let err = parse_snap_x("1, ten").unwrap_err();
-        assert!(err.contains("`ten`"), "{err}");
-        assert_eq!(format_snap_x(&[1.0, 0.5, 1e-7]), "1, 0.5, 0.0000001");
-        assert_eq!(
-            parse_snap_x(&format_snap_x(&[1.0, 0.5, 1e-7])),
-            Ok(vec![1.0, 0.5, 1e-7])
-        );
-    }
-
-    #[test]
-    fn metadata_fields_round_trip_and_validate() {
+    fn choice_index_is_the_position_in_the_choices() {
         let mut m = Metadata::default();
-        for f in MetaField::ALL {
-            assert_eq!(MetaField::from_key(f.key()), Some(f));
-        }
-        assert_eq!(MetaField::from_key("pages"), None);
-        set_field(&mut m, MetaField::Paper, " Doe_2020 ").unwrap();
-        set_field(&mut m, MetaField::Page, "3").unwrap();
         set_field(&mut m, MetaField::Source, "si").unwrap();
-        set_field(&mut m, MetaField::Figure, "Fig. 1").unwrap();
-        set_field(&mut m, MetaField::RecordType, "gvalue").unwrap();
         set_field(&mut m, MetaField::XCondition, "dose_rate").unwrap();
-        set_field(&mut m, MetaField::XUnit, "Gy/s").unwrap();
-        set_field(&mut m, MetaField::YUnit, "molecules/100 eV").unwrap();
-        set_field(&mut m, MetaField::Note, "±5 %").unwrap();
-        set_field(&mut m, MetaField::SnapX, "1, 10").unwrap();
-        assert_eq!(m.paper.as_deref(), Some("Doe_2020"));
-        assert_eq!(m.page, Some(3));
-        assert_eq!(m.source, Some(Source::Si));
-        assert_eq!(m.record_type, Some(RecordType::Gvalue));
-        assert_eq!(m.x_condition, Some(XCondition::DoseRate));
-        assert_eq!(m.snap_x, [1.0, 10.0]);
-        for f in MetaField::ALL {
-            // The shown text sets the same value back.
-            let mut again = m.clone();
-            set_field(&mut again, f, &field_text(&m, f)).unwrap();
-            assert_eq!(again, m, "{f:?}");
-        }
         assert_eq!(choice_index(&m, MetaField::Source), 2);
         assert_eq!(choice_index(&m, MetaField::XCondition), 2);
         assert_eq!(choice_index(&m, MetaField::Paper), 0);
-
-        // Refusals leave the metadata unchanged.
-        let before = m.clone();
-        assert!(set_field(&mut m, MetaField::Page, "3.5").is_err());
-        assert!(set_field(&mut m, MetaField::Page, "-1").is_err());
-        assert!(set_field(&mut m, MetaField::SnapX, "1, x").is_err());
-        assert!(set_field(&mut m, MetaField::Source, "supplementary").is_err());
-        assert_eq!(m, before);
-
-        // Blank text and the unset choice clear a field.
-        set_field(&mut m, MetaField::Paper, "  ").unwrap();
-        set_field(&mut m, MetaField::Page, "").unwrap();
         set_field(&mut m, MetaField::Source, UNSET).unwrap();
-        set_field(&mut m, MetaField::SnapX, "").unwrap();
-        assert_eq!((m.paper.clone(), m.page, m.source), (None, None, None));
-        assert!(m.snap_x.is_empty());
         assert_eq!(field_text(&m, MetaField::Source), UNSET);
         assert_eq!(choice_index(&m, MetaField::Source), 0);
-    }
-
-    #[test]
-    fn enum_choices_start_with_unset() {
-        assert_eq!(MetaField::Source.choices(), [UNSET, "main", "si"]);
-        assert_eq!(MetaField::RecordType.choices().len(), 5);
-        assert_eq!(MetaField::XCondition.choices().len(), 10);
-        assert!(MetaField::Note.choices().is_empty());
-        for f in MetaField::TEXT {
-            assert!(f.choices().is_empty(), "{f:?}");
-        }
     }
 
     #[test]
@@ -1125,6 +1383,17 @@ mod tests {
         assert_eq!(shortcut("z", false, false), None);
         assert_eq!(shortcut("\u{7f}", true, false), None);
         assert_eq!(shortcut("a", true, false), None);
+    }
+
+    #[test]
+    fn nudge_steps_are_screen_pixels() {
+        assert_eq!(nudge_delta(1, 0, false, 1.0), Some((1.0, 0.0)));
+        assert_eq!(nudge_delta(-1, 0, false, 4.0), Some((-0.25, 0.0)));
+        assert_eq!(nudge_delta(0, 1, true, 2.0), Some((0.0, 5.0)));
+        assert_eq!(nudge_delta(0, -1, true, 0.5), Some((0.0, -20.0)));
+        assert_eq!(nudge_delta(0, 0, false, 1.0), None);
+        assert_eq!(nudge_delta(1, 0, false, 0.0), None);
+        assert_eq!(nudge_delta(1, 0, false, f64::NAN), None);
     }
 
     #[test]
@@ -1349,18 +1618,76 @@ mod tests {
     }
 
     #[test]
+    fn navigate_selects_and_never_adds() {
+        let p = project();
+        let mut v = view();
+        let s = scene(Mode::Navigate, &v, &p);
+
+        // A press on a Point selects it and still pans; a click there changes nothing more.
+        let on = screen(&v, 300.0, 200.0);
+        let (d, action) = Drag::press(&s, false, BUTTON_LEFT, on);
+        assert_eq!(
+            action,
+            Action::SelectPoint {
+                dataset: 0,
+                point: 0
+            }
+        );
+        assert!(matches!(d, Drag::Pan { .. }));
+        assert_eq!(d.release(&s, BUTTON_LEFT, on).1, Action::None);
+        // Dragging from it pans the view and moves nothing.
+        let (mut d, _) = Drag::press(&s, false, BUTTON_LEFT, on);
+        assert!(d.moved(&mut v, (on.0 + 30.0, on.1)));
+        assert!(d.moving_point().is_none());
+        assert_eq!(
+            d.release(
+                &scene(Mode::Navigate, &v, &p),
+                BUTTON_LEFT,
+                (on.0 + 30.0, on.1)
+            )
+            .1,
+            Action::None
+        );
+
+        // A press on a Calibration cross selects its slot, and also pans.
+        let v = view();
+        let s = scene(Mode::Navigate, &v, &p);
+        let on_x2 = screen(&v, 500.0, 400.0);
+        let (d, action) = Drag::press(&s, false, BUTTON_LEFT, on_x2);
+        assert_eq!(action, Action::SelectSlot(X2));
+        assert!(matches!(d, Drag::Pan { .. }));
+        assert_eq!(d.release(&s, BUTTON_LEFT, on_x2).1, Action::None);
+
+        // A click on empty canvas deselects; off the image too. Nothing is added.
+        let empty = screen(&v, 250.0, 250.0);
+        let (d, action) = Drag::press(&s, false, BUTTON_LEFT, empty);
+        assert_eq!(action, Action::None);
+        assert_eq!(d.release(&s, BUTTON_LEFT, empty).1, Action::Deselect);
+
+        // A drag on empty canvas pans and does nothing else.
+        let mut v = view();
+        let (mut d, action) =
+            Drag::press(&scene(Mode::Navigate, &v, &p), false, BUTTON_LEFT, empty);
+        assert_eq!(action, Action::None);
+        assert!(d.moved(&mut v, (empty.0 + 30.0, empty.1)));
+        assert_eq!(
+            d.release(
+                &scene(Mode::Navigate, &v, &p),
+                BUTTON_LEFT,
+                (empty.0 + 30.0, empty.1)
+            )
+            .1,
+            Action::None
+        );
+    }
+
+    #[test]
     fn navigate_and_crop_presses() {
         let p = project();
         let v = view();
         let at = screen(&v, 10.0, 20.0);
         let (d, _) = Drag::press(&scene(Mode::Navigate, &v, &p), false, BUTTON_LEFT, at);
-        assert!(matches!(
-            d,
-            Drag::Pan {
-                button: BUTTON_LEFT,
-                ..
-            }
-        ));
+        assert!(matches!(d, Drag::Click { .. }));
         let (d, _) = Drag::press(&scene(Mode::Crop, &v, &p), false, BUTTON_LEFT, at);
         assert!(matches!(d, Drag::Crop { .. }));
         let end = (at.0 + 40.0, at.1 + 40.0);

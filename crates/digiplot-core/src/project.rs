@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::calibration::{Calibration, CalibrationError};
 use crate::metadata::Metadata;
+use crate::overlay::PALETTE;
 
 /// A rectangle in full-image pixels, limiting the view and the Overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -52,6 +53,10 @@ pub struct Point {
 pub struct Dataset {
     pub name: String,
     pub points: Vec<Point>,
+    /// Display colour (RGB). `None` only in a Project read from an older file; opening a Project
+    /// fills it in.
+    #[serde(default)]
+    pub colour: Option<[u8; 3]>,
 }
 
 impl Dataset {
@@ -144,12 +149,59 @@ impl Project {
 
     /// Add an empty Dataset; returns its index. The name is trimmed, non-blank and unique.
     pub fn add_dataset(&mut self, name: &str) -> Result<usize, ProjectError> {
+        self.add_dataset_with_image_colours(name, &[])
+    }
+
+    /// Like [`Project::add_dataset`], but the starting colour is the first of `image_colours`
+    /// no other Dataset uses (see [`crate::colours::starting_colour`]).
+    pub fn add_dataset_with_image_colours(
+        &mut self,
+        name: &str,
+        image_colours: &[[u8; 3]],
+    ) -> Result<usize, ProjectError> {
         let name = self.check_name(name, None)?;
+        let colour = crate::colours::starting_colour(self, image_colours);
         self.datasets.push(Dataset {
             name,
             points: Vec::new(),
+            colour: Some(colour),
         });
         Ok(self.datasets.len() - 1)
+    }
+
+    /// The first palette colour no Dataset uses; the palette cycled by Dataset count when all
+    /// are in use.
+    pub(crate) fn next_colour(&self) -> [u8; 3] {
+        PALETTE
+            .iter()
+            .find(|c| !self.datasets.iter().any(|d| d.colour == Some(**c)))
+            .copied()
+            .unwrap_or(PALETTE[self.datasets.len() % PALETTE.len()])
+    }
+
+    /// Give every Dataset without a colour `PALETTE[index % 8]` (Projects from before colours).
+    pub fn fill_missing_colours(&mut self) {
+        for (i, d) in self.datasets.iter_mut().enumerate() {
+            d.colour.get_or_insert(PALETTE[i % PALETTE.len()]);
+        }
+    }
+
+    /// Display colour of the Dataset at `index`: its own, else the palette colour of its index.
+    pub fn colour_of(&self, index: usize) -> [u8; 3] {
+        self.datasets
+            .get(index)
+            .and_then(|d| d.colour)
+            .unwrap_or(PALETTE[index % PALETTE.len()])
+    }
+
+    /// Set the display colour of a Dataset.
+    pub fn set_dataset_colour(
+        &mut self,
+        index: usize,
+        colour: [u8; 3],
+    ) -> Result<(), ProjectError> {
+        self.dataset_mut(index)?.colour = Some(colour);
+        Ok(())
     }
 
     pub fn rename_dataset(&mut self, index: usize, name: &str) -> Result<(), ProjectError> {
@@ -285,6 +337,68 @@ mod tests {
         // Case differs: a different name.
         p.add_dataset("oh").unwrap();
         assert_eq!(p.datasets.len(), 3);
+    }
+
+    #[test]
+    fn new_datasets_take_unused_palette_colours_then_cycle() {
+        let mut p = Project::new("fig");
+        for i in 0..9 {
+            p.add_dataset(&format!("d{i}")).unwrap();
+        }
+        for (d, c) in p.datasets.iter().zip(PALETTE) {
+            assert_eq!(d.colour, Some(c));
+        }
+        assert_eq!(p.datasets[8].colour, Some(PALETTE[0]));
+        // Dataset 8 still holds PALETTE[0], so every palette colour is in use: cycle by count.
+        p.set_dataset_colour(0, [1, 2, 3]).unwrap();
+        p.add_dataset("x").unwrap();
+        assert_eq!(p.datasets[9].colour, Some(PALETTE[1]));
+        // A colour nobody holds any more is the first unused one.
+        p.set_dataset_colour(8, [4, 5, 6]).unwrap();
+        p.add_dataset("y").unwrap();
+        assert_eq!(p.datasets[10].colour, Some(PALETTE[0]));
+    }
+
+    #[test]
+    fn set_colour_is_refused_out_of_range_and_undoable() {
+        use crate::history::History;
+        let mut h = History::new(Project::new("fig"));
+        h.edit(|p| p.add_dataset("A")).unwrap();
+        assert_eq!(
+            h.edit(|p| p.set_dataset_colour(3, [1, 2, 3])),
+            Err(ProjectError::NoSuchDataset(3))
+        );
+        h.edit(|p| p.set_dataset_colour(0, [9, 8, 7])).unwrap();
+        assert_eq!(h.project().datasets[0].colour, Some([9, 8, 7]));
+        assert!(h.undo());
+        assert_eq!(h.project().datasets[0].colour, Some(PALETTE[0]));
+    }
+
+    #[test]
+    fn deleting_a_dataset_keeps_the_other_colours() {
+        let mut p = Project::new("fig");
+        for n in ["A", "B", "C"] {
+            p.add_dataset(n).unwrap();
+        }
+        p.remove_dataset(0).unwrap();
+        assert_eq!(p.datasets[0].colour, Some(PALETTE[1]));
+        assert_eq!(p.datasets[1].colour, Some(PALETTE[2]));
+        // The freed colour goes to the next new Dataset.
+        p.add_dataset("D").unwrap();
+        assert_eq!(p.datasets[2].colour, Some(PALETTE[0]));
+    }
+
+    #[test]
+    fn missing_colours_are_filled_by_index() {
+        let mut p: Project = serde_json::from_str(
+            r#"{"name":"x","datasets":[{"name":"a","points":[]},{"name":"b","points":[],"colour":[5,6,7]},{"name":"c","points":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.datasets[0].colour, None);
+        p.fill_missing_colours();
+        assert_eq!(p.datasets[0].colour, Some(PALETTE[0]));
+        assert_eq!(p.datasets[1].colour, Some([5, 6, 7]));
+        assert_eq!(p.datasets[2].colour, Some(PALETTE[2]));
     }
 
     #[test]

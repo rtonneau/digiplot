@@ -1,0 +1,1070 @@
+//! The Control port (ADR 0005): the JSON-line protocol between `digiplot-mcp --connect <port>`
+//! (Live mode) and a window started with `digiplot --control <port>`, and both of its ends.
+//!
+//! Each [`Request`] is one JSON object on one line (UTF-8, ending in `\n`); the window answers each
+//! with one [`Reply`] line, in order. A client must open with `{"request": "hello"}`; a first
+//! request of another kind, or any line that is not a request, gets an error reply and the
+//! connection is closed (so a web page posting to 127.0.0.1 cannot reach it). The listener is on
+//! 127.0.0.1 only, with no authentication (like the ArtCraft apps' control ports), and serves one
+//! client at a time: a second one gets an error reply and is closed. [`serve`] runs the window's side with any handler (the window hands
+//! each request to its UI thread); [`Remote`] is the client, whose methods are what the MCP
+//! server's executor needs, with timeouts so a hung window cannot hang the agent.
+//!
+//! ```json
+//! {"request": "hello"}
+//! {"hello": {"app": "digiplot", "version": "0.1.0", "protocol": 1}}
+//! {"request": "apply", "op": {"op": "add_dataset", "name": "OH", "colour": "#e6194b"}}
+//! {"outcome": {"message": "dataset `OH` added at index 0", "changed": true, "dataset": 0}}
+//! {"request": "undo"}
+//! {"error": "nothing to undo"}
+//! ```
+//!
+//! The results shared by both modes of `digiplot-mcp` ([`ProjectInfo`], [`View`], [`Step`],
+//! [`Saved`], [`Exported`]) are defined here, so the window and the server read the same shapes.
+
+use std::io::{self, BufRead, BufReader, Cursor, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent_view::{AgentViewInfo, render_agent_view};
+use crate::axes::DetectedAxes;
+use crate::export::{digitise_command, save_export};
+use crate::history::History;
+use crate::ops::{OpOutcome, Operation, ProjectState};
+use crate::overlay::save_overlay;
+use crate::project::{CropRegion, Project};
+
+/// The Control port when `--control` / `--connect` are given without one.
+pub const DEFAULT_PORT: u16 = 7994;
+
+/// The version of this protocol; both ends must speak the same.
+pub const PROTOCOL: u32 = 1;
+
+/// How long [`Remote`] waits for a reply (and for a write) before giving up.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long [`Remote`] waits for the window to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `app` a digiplot window says it is in its [`Hello`].
+const APP: &str = "digiplot";
+
+const BUSY: &str = "the digiplot window's Control port is busy: another client (a digiplot-mcp) \
+     is connected, or a request of a client that gave up waiting is still running in the window. \
+     It serves one client at a time: stop the other client, or wait, then call again";
+
+// ---------------------------------------------------------------------------------------------
+// Results shared by Headless and Live mode.
+// ---------------------------------------------------------------------------------------------
+
+/// A Project with the folder it lives in, as `open_project`, `new_project` and `project_state`
+/// return it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    /// The Project folder (`<name>.digiplot`).
+    pub folder: PathBuf,
+    #[serde(flatten)]
+    pub state: ProjectState,
+    /// Live mode: the window has changes that are not in `project.json` yet (they are written by
+    /// the `save` tool or the user's Save). Never set in Headless mode, which saves at once.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unsaved: bool,
+    /// What happened on opening (a reload, a switch), if worth saying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl ProjectInfo {
+    /// The History's current Project in `folder`, saved (`unsaved` false), with no note.
+    pub fn new(folder: &Path, history: &History) -> Self {
+        Self {
+            folder: folder.to_path_buf(),
+            state: ProjectState::of(history),
+            unsaved: false,
+            note: None,
+        }
+    }
+}
+
+/// What the Agent view should show: `region` in full-image pixels (default: the Crop region,
+/// else the whole image), `zoom` in output pixels per image pixel, `max_size` the cap on the
+/// output's long side.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewRequest {
+    pub region: Option<CropRegion>,
+    pub zoom: Option<f64>,
+    pub max_size: Option<u32>,
+}
+
+/// A rendered Agent view: PNG bytes (base64 text in JSON) and what they show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    #[serde(with = "base64_bytes")]
+    pub png: Vec<u8>,
+    pub info: AgentViewInfo,
+}
+
+impl View {
+    /// Render the Agent view of `project` over its loaded source `image`, as PNG.
+    pub fn render(
+        project: &Project,
+        image: &image::RgbaImage,
+        request: ViewRequest,
+    ) -> Result<Self, String> {
+        let (view, info) = render_agent_view(
+            project,
+            image,
+            request.region,
+            request.zoom,
+            request.max_size,
+        )
+        .map_err(|e| format!("no view: {e}"))?;
+        let mut png = Vec::new();
+        view.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("cannot encode the view as PNG: {e}"))?;
+        Ok(Self { png, info })
+    }
+}
+
+/// The result of an undo or redo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub message: String,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+/// The result of a save.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub message: String,
+    pub folder: PathBuf,
+}
+
+/// The files an export wrote and the line that imports them into LiterArthur.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Exported {
+    /// The Export (WebPlotDigitizer JSON subset).
+    pub export: PathBuf,
+    /// The Overlay (verification evidence for a human).
+    pub overlay: PathBuf,
+    /// `literarthur digitise …`, quoted for a POSIX shell or PowerShell.
+    pub digitise_command: String,
+}
+
+impl Exported {
+    /// Write the Export and the Overlay of `project` into its `folder`.
+    pub fn write(project: &Project, folder: &Path) -> Result<Self, String> {
+        let export = save_export(project, folder).map_err(|e| e.to_string())?;
+        let overlay =
+            save_overlay(project, folder).map_err(|e| format!("cannot write the Overlay: {e}"))?;
+        Ok(Self {
+            digitise_command: digitise_command(project, &export),
+            export,
+            overlay,
+        })
+    }
+}
+
+/// What a window says it is, in answer to [`Request::Hello`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    /// `digiplot`.
+    pub app: String,
+    /// The window's version.
+    pub version: String,
+    /// The protocol version it speaks ([`PROTOCOL`]).
+    pub protocol: u32,
+}
+
+impl Hello {
+    /// This build's greeting.
+    pub fn this() -> Self {
+        Self {
+            app: APP.to_string(),
+            version: crate::VERSION.to_string(),
+            protocol: PROTOCOL,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The protocol.
+// ---------------------------------------------------------------------------------------------
+
+/// One request to the window. Paths should be absolute: the window's working directory is not
+/// the client's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    /// Who are you? Answered by [`Reply::Hello`]; [`Remote`] sends it on every connection.
+    Hello,
+    /// Open a Project folder in the window ([`Reply::Project`]).
+    OpenProject { folder: PathBuf },
+    /// Create a Project folder from an image inside `parent` and open it ([`Reply::Project`]).
+    NewProject { image: PathBuf, parent: PathBuf },
+    /// The open Project ([`Reply::Project`]).
+    State,
+    /// Apply one Operation as one undo step ([`Reply::Outcome`]).
+    Apply { op: Operation },
+    /// Render the Agent view ([`Reply::View`]).
+    View(ViewRequest),
+    /// Axis detection in `region`, else the Crop region, else the whole image ([`Reply::Axes`]).
+    DetectAxes { region: Option<CropRegion> },
+    /// The saturated colours in `region`, else the Crop region, else the whole image
+    /// ([`Reply::Colours`]).
+    ImageColours { region: Option<CropRegion> },
+    /// One undo step ([`Reply::Step`]).
+    Undo,
+    /// One redo step ([`Reply::Step`]).
+    Redo,
+    /// Write `project.json` ([`Reply::Saved`]), refused when it changed on disk.
+    Save,
+    /// Write the Export and the Overlay ([`Reply::Exported`]).
+    Export,
+}
+
+/// The window's answer to one [`Request`]: the result its request names, or an error message
+/// meant for the agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    Hello(Hello),
+    /// Boxed: by far the largest result.
+    Project(Box<ProjectInfo>),
+    Outcome(OpOutcome),
+    View(View),
+    Axes(DetectedAxes),
+    Colours(Vec<[u8; 3]>),
+    Step(Step),
+    Saved(Saved),
+    Exported(Exported),
+    Error(String),
+}
+
+impl Reply {
+    /// The variant's name, as on the wire.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Hello(_) => "hello",
+            Self::Project(_) => "project",
+            Self::Outcome(_) => "outcome",
+            Self::View(_) => "view",
+            Self::Axes(_) => "axes",
+            Self::Colours(_) => "colours",
+            Self::Step(_) => "step",
+            Self::Saved(_) => "saved",
+            Self::Exported(_) => "exported",
+            Self::Error(_) => "error",
+        }
+    }
+
+    /// The message of an error reply, or a note that this reply was not the one expected.
+    fn into_error(self) -> String {
+        match self {
+            Self::Error(message) => message,
+            other => format!(
+                "the digiplot window sent an unexpected `{}` reply; use digiplot and digiplot-mcp \
+                 from the same build",
+                other.name()
+            ),
+        }
+    }
+}
+
+/// Write `value` as one JSON line and flush it.
+fn write_line(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(io::Error::other)?;
+    line.push(b'\n');
+    out.write_all(&line)?;
+    out.flush()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window's side.
+// ---------------------------------------------------------------------------------------------
+
+/// Bind the Control port on 127.0.0.1 only (never on another interface).
+pub fn bind(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+}
+
+/// Answer clients on `listener` from background threads, for as long as the process runs: one
+/// client at a time (a second one gets an error reply and is closed), each request line answered
+/// by `handle`'s reply line. The first request must be [`Request::Hello`]; a first request of
+/// another kind, or a line that is not a [`Request`], gets an error reply and closes the
+/// connection.
+pub fn serve<H>(listener: TcpListener, handle: H) -> thread::JoinHandle<()>
+where
+    H: Fn(Request) -> Reply + Send + Sync + 'static,
+{
+    let handle = Arc::new(handle);
+    let busy = Arc::new(AtomicBool::new(false));
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(s) => s,
+                Err(_) => {
+                    // A failed accept (the client gave up, no descriptors left): try again soon.
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+            if busy.swap(true, Ordering::SeqCst) {
+                thread::spawn(move || refuse_busy(stream));
+                continue;
+            }
+            let (handle, busy) = (Arc::clone(&handle), Arc::clone(&busy));
+            thread::spawn(move || {
+                serve_client(stream, &*handle);
+                busy.store(false, Ordering::SeqCst);
+            });
+        }
+    })
+}
+
+/// Answer one client's request lines until it disconnects.
+fn serve_client(stream: TcpStream, handle: &dyn Fn(Request) -> Reply) {
+    let _ = stream.set_nodelay(true);
+    let Ok(mut out) = stream.try_clone() else {
+        return;
+    };
+    // A client must open with `hello`, and any line that is not a Request ends the connection:
+    // a web page can POST to 127.0.0.1 without a preflight, but its first line is an HTTP
+    // request line, so it can never smuggle Requests in through its body.
+    let mut greeted = false;
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => request,
+            Err(e) => {
+                let _ = write_line(
+                    &mut out,
+                    &Reply::Error(format!(
+                        "not a digiplot control request ({e}); the connection is closed. Open \
+                         with {{\"request\": \"hello\"}}, then send one JSON request per line"
+                    )),
+                );
+                break;
+            }
+        };
+        if !greeted && request != Request::Hello {
+            let _ = write_line(
+                &mut out,
+                &Reply::Error(
+                    "the first request must be {\"request\": \"hello\"}; the connection is closed"
+                        .to_string(),
+                ),
+            );
+            break;
+        }
+        greeted = true;
+        if write_line(&mut out, &handle(request)).is_err() {
+            break;
+        }
+    }
+    let _ = out.shutdown(Shutdown::Both);
+}
+
+/// Tell a second client that the port is taken. Its first request is read before the error is
+/// written and the rest drained after, so closing does not reset the connection and lose the
+/// error line.
+fn refuse_busy(stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let Ok(mut out) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    let _ = reader.read_line(&mut first);
+    let _ = write_line(&mut out, &Reply::Error(BUSY.to_string()));
+    let _ = out.shutdown(Shutdown::Write);
+    let _ = io::copy(&mut reader, &mut io::sink());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client's side.
+// ---------------------------------------------------------------------------------------------
+
+/// Why an exchange with the window failed.
+enum Failure {
+    Io(io::Error),
+    /// The window closed the connection before replying.
+    Closed,
+    /// No reply within the timeout.
+    Timeout,
+    /// The reply line is not a [`Reply`].
+    NotAReply,
+}
+
+/// One connection to a window.
+struct Connection {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+}
+
+impl Connection {
+    fn open(port: u16, timeout: Duration) -> io::Result<Self> {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT.min(timeout))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.set_nodelay(true)?;
+        let writer = stream.try_clone()?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            writer,
+        })
+    }
+
+    fn exchange(&mut self, request: &Request) -> Result<Reply, Failure> {
+        write_line(&mut self.writer, request).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Failure::Timeout,
+            _ => Failure::Io(e),
+        })?;
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => Err(Failure::Closed),
+            Ok(_) => serde_json::from_str(&line).map_err(|_| Failure::NotAReply),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(Failure::Timeout)
+            }
+            Err(e) => Err(Failure::Io(e)),
+        }
+    }
+
+    /// False when the window closed this connection since (it was restarted or closed), or sent
+    /// something nobody asked for: then a new connection is needed.
+    fn is_alive(&self) -> bool {
+        if !self.reader.buffer().is_empty() {
+            return false;
+        }
+        let stream = self.reader.get_ref();
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let alive =
+            matches!(stream.peek(&mut byte), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        stream.set_nonblocking(false).is_ok() && alive
+    }
+}
+
+/// The client of a window's Control port: each method sends one [`Request`] and returns its
+/// result, or a message for the agent (nothing listens, no reply in time, the window's refusal).
+///
+/// It connects on first use and again after a lost connection, greeting the window with
+/// [`Request::Hello`] each time. A request that times out drops the connection (a late reply
+/// would otherwise answer the next request); the message says the request may still be applied.
+pub struct Remote {
+    port: u16,
+    timeout: Duration,
+    connection: Option<Connection>,
+}
+
+/// The result variant `$variant` of a reply, else its error message.
+macro_rules! expect {
+    ($reply:expr, $variant:ident) => {
+        match $reply {
+            Reply::$variant(value) => Ok(value),
+            other => Err(other.into_error()),
+        }
+    };
+}
+
+/// A path made absolute in the client's working directory, which the window does not share.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+impl Remote {
+    /// A client of the window on 127.0.0.1:`port`, waiting [`DEFAULT_TIMEOUT`] for replies. Does
+    /// not connect yet.
+    pub fn new(port: u16) -> Self {
+        Self::with_timeout(port, DEFAULT_TIMEOUT)
+    }
+
+    /// Like [`Remote::new`], waiting `timeout` for each reply.
+    pub fn with_timeout(port: u16, timeout: Duration) -> Self {
+        Self {
+            port,
+            timeout,
+            connection: None,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Send one request and wait for its reply, connecting first when needed.
+    pub fn call(&mut self, request: &Request) -> Result<Reply, String> {
+        let (port, timeout) = (self.port, self.timeout);
+        let connection = self.connect()?;
+        match connection.exchange(request) {
+            Ok(reply) => Ok(reply),
+            Err(failure) => {
+                self.connection = None;
+                Err(describe(failure, port, timeout))
+            }
+        }
+    }
+
+    fn connect(&mut self) -> Result<&mut Connection, String> {
+        if self.connection.as_ref().is_some_and(|c| !c.is_alive()) {
+            self.connection = None;
+        }
+        if let Some(connection) = self.connection.take() {
+            return Ok(self.connection.insert(connection));
+        }
+        let port = self.port;
+        let mut connection = Connection::open(port, self.timeout).map_err(|e| match e.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => format!(
+                "no digiplot window listens on 127.0.0.1:{port}: start one with \
+                 `digiplot --control {port}` (add a Project folder to open it at start), then \
+                 call this tool again"
+            ),
+            _ => format!("cannot reach a digiplot window on 127.0.0.1:{port}: {e}"),
+        })?;
+        match connection.exchange(&Request::Hello) {
+            Ok(Reply::Hello(hello)) if hello.app == APP && hello.protocol == PROTOCOL => {}
+            Ok(Reply::Hello(hello)) if hello.app == APP => {
+                return Err(format!(
+                    "the digiplot window on port {port} (version {}) speaks control protocol {}, \
+                     this client speaks {PROTOCOL}: use digiplot and digiplot-mcp from the same \
+                     build",
+                    hello.version, hello.protocol
+                ));
+            }
+            Ok(Reply::Error(message)) => return Err(message),
+            Ok(_) | Err(Failure::NotAReply) => return Err(not_digiplot(port)),
+            // Nothing of the caller's was sent yet: say so, rather than "may still be applied".
+            Err(Failure::Timeout) => {
+                return Err(format!(
+                    "the digiplot window on port {port} did not answer within {} s (it may be \
+                     busy, e.g. showing the user a dialog); nothing was sent: call again",
+                    self.timeout.as_secs_f64()
+                ));
+            }
+            Err(failure) => return Err(describe(failure, port, self.timeout)),
+        }
+        Ok(self.connection.insert(connection))
+    }
+
+    /// Open a Project folder in the window.
+    pub fn open_project(&mut self, folder: &Path) -> Result<ProjectInfo, String> {
+        let folder = absolute(folder);
+        expect!(self.call(&Request::OpenProject { folder })?, Project).map(|p| *p)
+    }
+
+    /// Create a Project from an image inside `parent` and open it in the window.
+    pub fn new_project(&mut self, image: &Path, parent: &Path) -> Result<ProjectInfo, String> {
+        let (image, parent) = (absolute(image), absolute(parent));
+        expect!(self.call(&Request::NewProject { image, parent })?, Project).map(|p| *p)
+    }
+
+    /// The window's Project.
+    pub fn state(&mut self) -> Result<ProjectInfo, String> {
+        expect!(self.call(&Request::State)?, Project).map(|p| *p)
+    }
+
+    /// Apply one Operation in the window, as one undo step.
+    pub fn apply(&mut self, op: Operation) -> Result<OpOutcome, String> {
+        expect!(self.call(&Request::Apply { op })?, Outcome)
+    }
+
+    pub fn view(&mut self, request: ViewRequest) -> Result<View, String> {
+        expect!(self.call(&Request::View(request))?, View)
+    }
+
+    pub fn detect_axes(&mut self, region: Option<CropRegion>) -> Result<DetectedAxes, String> {
+        expect!(self.call(&Request::DetectAxes { region })?, Axes)
+    }
+
+    pub fn image_colours(&mut self, region: Option<CropRegion>) -> Result<Vec<[u8; 3]>, String> {
+        expect!(self.call(&Request::ImageColours { region })?, Colours)
+    }
+
+    pub fn undo(&mut self) -> Result<Step, String> {
+        expect!(self.call(&Request::Undo)?, Step)
+    }
+
+    pub fn redo(&mut self) -> Result<Step, String> {
+        expect!(self.call(&Request::Redo)?, Step)
+    }
+
+    pub fn save(&mut self) -> Result<Saved, String> {
+        expect!(self.call(&Request::Save)?, Saved)
+    }
+
+    pub fn export(&mut self) -> Result<Exported, String> {
+        expect!(self.call(&Request::Export)?, Exported)
+    }
+}
+
+fn not_digiplot(port: u16) -> String {
+    format!(
+        "the program listening on 127.0.0.1:{port} is not a digiplot window (its reply was not \
+         understood): start digiplot with `--control <port>` on a free port and connect to that"
+    )
+}
+
+/// The agent's message for a failed exchange; the connection is dropped after it.
+fn describe(failure: Failure, port: u16, timeout: Duration) -> String {
+    match failure {
+        Failure::Timeout => format!(
+            "no reply from the digiplot window on port {port} within {} s (it may be busy, e.g. \
+             showing the user a dialog). The request may still be applied there: check with \
+             project_state before repeating it",
+            timeout.as_secs_f64()
+        ),
+        Failure::Closed => format!(
+            "the digiplot window on port {port} closed the connection (was it closed?). Start it \
+             again with `digiplot --control {port}` if needed, then check with project_state"
+        ),
+        Failure::NotAReply => not_digiplot(port),
+        Failure::Io(e) => format!(
+            "lost the connection to the digiplot window on port {port} ({e}); call again to \
+             reconnect, and check with project_state whether the request was applied"
+        ),
+    }
+}
+
+/// Serialise and deserialise bytes as standard base64 text.
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        STANDARD.decode(text).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibration::CalibrationPoint;
+    use crate::ops::ColourSpec;
+    use crate::trace::TraceKind;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    fn request(value: serde_json::Value) -> Result<Request, String> {
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn requests_are_one_object_with_a_request_tag() {
+        let line = serde_json::to_string(&Request::Apply {
+            op: Operation::AddDataset {
+                name: "OH".into(),
+                colour: Some(ColourSpec::Hex("#e6194b".into())),
+            },
+        })
+        .unwrap();
+        assert!(!line.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"request": "apply", "op": {"op": "add_dataset", "name": "OH", "colour": "#e6194b"}})
+        );
+        assert_eq!(request(json!({"request": "state"})), Ok(Request::State));
+        assert_eq!(
+            request(json!({"request": "view", "zoom": 4})),
+            Ok(Request::View(ViewRequest {
+                zoom: Some(4.0),
+                ..ViewRequest::default()
+            }))
+        );
+        assert_eq!(
+            request(json!({"request": "detect_axes"})),
+            Ok(Request::DetectAxes { region: None })
+        );
+        let every = [
+            Request::Hello,
+            Request::OpenProject {
+                folder: "a.digiplot".into(),
+            },
+            Request::NewProject {
+                image: "a.png".into(),
+                parent: ".".into(),
+            },
+            Request::State,
+            Request::Apply {
+                op: Operation::AutoTrace {
+                    dataset: 0.into(),
+                    kind: TraceKind::Line,
+                    n: Some(12),
+                    tolerance: None,
+                    replace: true,
+                },
+            },
+            Request::View(ViewRequest::default()),
+            Request::DetectAxes {
+                region: Some(CropRegion::new(1.0, 2.0, 3.0, 4.0).unwrap()),
+            },
+            Request::ImageColours { region: None },
+            Request::Undo,
+            Request::Redo,
+            Request::Save,
+            Request::Export,
+        ];
+        for r in every {
+            let line = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), r, "{line}");
+        }
+        let err = request(json!({"request": "fly"})).unwrap_err();
+        assert!(err.contains("unknown variant `fly`"), "{err}");
+        let err = request(json!({"request": "detect_axes", "regoin": null})).unwrap_err();
+        assert!(err.contains("regoin"), "{err}");
+    }
+
+    #[test]
+    fn replies_round_trip_and_the_png_is_base64() {
+        let view = Reply::View(View {
+            png: vec![137, 80, 78, 71, 0, 255],
+            info: AgentViewInfo {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+                scale: 1.0,
+                grid_step: 10,
+                output_width: 2,
+                output_height: 1,
+            },
+        });
+        let line = serde_json::to_string(&view).unwrap();
+        assert!(line.contains("\"png\":\"iVBORwD/\""), "{line}");
+        assert_eq!(serde_json::from_str::<Reply>(&line).unwrap(), view);
+        let error = Reply::Error("nothing to undo".into());
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            json!({"error": "nothing to undo"})
+        );
+        let mut history = History::new(Project::new("fig"));
+        history.edit(|p| p.add_dataset("OH").map(|_| ())).unwrap();
+        let info = ProjectInfo {
+            unsaved: true,
+            ..ProjectInfo::new(Path::new("/x/fig.digiplot"), &history)
+        };
+        let reply = Reply::Project(Box::new(info));
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["project"]["unsaved"], true);
+        assert_eq!(value["project"]["datasets"][0]["name"], "OH");
+        assert_eq!(serde_json::from_value::<Reply>(value).unwrap(), reply);
+        // `unsaved` is left out when false (Headless mode never sets it).
+        let saved = ProjectInfo::new(Path::new("f"), &history);
+        assert!(
+            serde_json::to_value(&saved)
+                .unwrap()
+                .get("unsaved")
+                .is_none()
+        );
+    }
+
+    /// A listener on a free port serving `handle`; returns its port.
+    fn listen(handle: impl Fn(Request) -> Reply + Send + Sync + 'static) -> u16 {
+        let listener = bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve(listener, handle);
+        port
+    }
+
+    /// A port nothing listens on (bound, then released).
+    fn free_port() -> u16 {
+        bind(0).unwrap().local_addr().unwrap().port()
+    }
+
+    fn echo_state(request: Request) -> Reply {
+        match request {
+            Request::Hello => Reply::Hello(Hello::this()),
+            Request::State => Reply::Error("no Project open".into()),
+            Request::Undo => Reply::Step(Step {
+                message: "undid".into(),
+                can_undo: false,
+                can_redo: true,
+            }),
+            other => Reply::Error(format!("unexpected {other:?}")),
+        }
+    }
+
+    #[test]
+    fn nothing_listening_says_how_to_start_the_window() {
+        let port = free_port();
+        let err = Remote::new(port).state().unwrap_err();
+        assert!(
+            err.contains(&format!("digiplot --control {port}")) && err.contains("no digiplot"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_remote_gets_typed_results_and_the_windows_errors() {
+        let port = listen(echo_state);
+        let mut remote = Remote::new(port);
+        assert_eq!(remote.state().unwrap_err(), "no Project open");
+        let step = remote.undo().unwrap();
+        assert!(step.can_redo);
+        // A reply of the wrong kind is named, not misread.
+        let err = remote.redo().unwrap_err();
+        assert!(err.contains("unexpected"), "{err}");
+    }
+
+    /// Connect, send `text`, and read every reply line until the window closes the connection.
+    fn exchange_raw(port: u16, text: &str) -> Vec<String> {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut out = stream.try_clone().unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+        BufReader::new(stream)
+            .lines()
+            .map_while(Result::ok)
+            .collect()
+    }
+
+    #[test]
+    fn a_bad_line_gets_an_error_reply_and_the_connection_is_closed() {
+        let port = listen(echo_state);
+        let replies = exchange_raw(
+            port,
+            "{\"request\": \"hello\"}\nhello?\n{\"request\": \"undo\"}\n",
+        );
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        let hello: Reply = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(hello, Reply::Hello(Hello::this()));
+        let error: Reply = serde_json::from_str(&replies[1]).unwrap();
+        let error = error.into_error();
+        assert!(error.contains("not a digiplot control request"), "{error}");
+        assert!(error.contains("closed"), "{error}");
+    }
+
+    #[test]
+    fn a_client_must_open_with_hello() {
+        let port = listen(echo_state);
+        let replies = exchange_raw(port, "{\"request\": \"undo\"}\n{\"request\": \"hello\"}\n");
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let error: Reply = serde_json::from_str(&replies[0]).unwrap();
+        assert!(error.into_error().contains("first request must be"));
+    }
+
+    #[test]
+    fn a_browser_post_cannot_smuggle_requests_in_its_body() {
+        let port = listen(echo_state);
+        let body = "\n{\"request\": \"hello\"}\n{\"request\": \"undo\"}\n";
+        let post = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let replies = exchange_raw(port, &post);
+        assert_eq!(
+            replies.len(),
+            1,
+            "only the request line's refusal: {replies:?}"
+        );
+        let error: Reply = serde_json::from_str(&replies[0]).unwrap();
+        assert!(
+            error
+                .into_error()
+                .contains("not a digiplot control request")
+        );
+    }
+
+    #[test]
+    fn a_second_client_is_refused_until_the_first_leaves() {
+        let port = listen(echo_state);
+        let mut first = Remote::new(port);
+        first.undo().unwrap();
+        let mut second = Remote::new(port);
+        let err = second.undo().unwrap_err();
+        assert!(
+            err.contains("busy") && err.contains("another client"),
+            "{err}"
+        );
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match second.undo() {
+                Ok(_) => break,
+                Err(e) if Instant::now() < deadline && e.contains("busy") => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_reply_times_out_drops_the_connection_and_the_next_call_reconnects() {
+        let slow = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&slow);
+        let port = listen(move |request| {
+            if request == Request::Undo && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                thread::sleep(Duration::from_millis(800));
+            }
+            echo_state(request)
+        });
+        let mut remote = Remote::with_timeout(port, Duration::from_millis(200));
+        let err = remote.undo().unwrap_err();
+        assert!(
+            err.contains("no reply") && err.contains("may still be applied"),
+            "{err}"
+        );
+        // The window finishes the slow request, finds the client gone and serves the next one.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match remote.undo() {
+                Ok(step) => {
+                    assert_eq!(step.message, "undid");
+                    break;
+                }
+                Err(e) if Instant::now() < deadline => {
+                    assert!(e.contains("busy") || e.contains("no reply"), "{e}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_dropped_the_connection_is_reconnected_to() {
+        // A raw window that closes every connection after one request: the client must notice
+        // and greet a new connection instead of writing into the dead one.
+        let listener = bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&served);
+        thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let stream = stream.unwrap();
+                let mut out = stream.try_clone().unwrap();
+                let mut lines = BufReader::new(stream).lines();
+                for _ in 0..2 {
+                    let line = lines.next().unwrap().unwrap();
+                    let request: Request = serde_json::from_str(&line).unwrap();
+                    log.lock().unwrap().push(request.clone());
+                    write_line(&mut out, &echo_state(request)).unwrap();
+                }
+                // Closed here, as a window that quit.
+            }
+        });
+        let mut remote = Remote::new(port);
+        remote.undo().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        remote.undo().unwrap();
+        assert_eq!(
+            *served.lock().unwrap(),
+            [Request::Hello, Request::Undo, Request::Hello, Request::Undo]
+        );
+    }
+
+    #[test]
+    fn something_else_on_the_port_is_named_as_not_digiplot() {
+        let listener = bind(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            out.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+        });
+        let err = Remote::new(port).state().unwrap_err();
+        assert!(err.contains("not a digiplot window"), "{err}");
+    }
+
+    #[test]
+    fn a_window_too_busy_to_greet_is_told_apart_from_a_lost_request() {
+        let port = listen(|request| {
+            thread::sleep(Duration::from_millis(600));
+            echo_state(request)
+        });
+        let err = Remote::with_timeout(port, Duration::from_millis(150))
+            .state()
+            .unwrap_err();
+        assert!(
+            err.contains("did not answer") && err.contains("nothing was sent"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_view_renders_as_png_and_an_export_writes_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("fig.png");
+        image::RgbaImage::from_pixel(60, 40, image::Rgba([255, 255, 255, 255]))
+            .save(&image_path)
+            .unwrap();
+        let (mut project, folder) = Project::create(&image_path, dir.path()).unwrap();
+        let image = project.load_image(&folder).unwrap().to_rgba8();
+        let view = View::render(&project, &image, ViewRequest::default()).unwrap();
+        assert_eq!(&view.png[1..4], b"PNG");
+        assert_eq!((view.info.width, view.info.height), (60, 40));
+        let err = View::render(
+            &project,
+            &image,
+            ViewRequest {
+                zoom: Some(-1.0),
+                ..ViewRequest::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("no view"), "{err}");
+
+        assert!(
+            Exported::write(&project, &folder)
+                .unwrap_err()
+                .contains("cannot export")
+        );
+        let p = |px, py, value| CalibrationPoint { px, py, value };
+        for (slot, point) in [
+            (crate::CalibrationSlot::X1, p(0.0, 40.0, 0.0)),
+            (crate::CalibrationSlot::X2, p(60.0, 40.0, 6.0)),
+            (crate::CalibrationSlot::Y1, p(0.0, 40.0, 0.0)),
+            (crate::CalibrationSlot::Y2, p(0.0, 0.0, 4.0)),
+        ] {
+            project.calibration.set_point(slot, point).unwrap();
+        }
+        let d = project.add_dataset("OH").unwrap();
+        project.add_point(d, 30.0, 20.0).unwrap();
+        let exported = Exported::write(&project, &folder).unwrap();
+        assert!(exported.export.is_file() && exported.overlay.is_file());
+        assert!(
+            exported
+                .digitise_command
+                .starts_with("literarthur digitise")
+        );
+    }
+}

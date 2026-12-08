@@ -56,6 +56,7 @@ fn fixture_project() -> Project {
     }
     p.add_dataset("e-aq").unwrap();
     let h2o2 = p.add_dataset("H2O2").unwrap();
+    p.set_dataset_colour(h2o2, [12, 34, 56]).unwrap();
     for (px, py) in [(450.75, 300.5), (200.0, 380.0), (333.3, 333.3)] {
         p.add_point(h2o2, px, py).unwrap();
     }
@@ -88,6 +89,9 @@ fn fixture_is_current() {
         fs::write(&path, &text).unwrap();
     }
     let committed = fs::read_to_string(&path).expect("fixture tests/fixtures/fig-1.json");
+    // Each exported Dataset carries WPD's `colorRGB` (the importer ignores it).
+    assert!(text.contains("\"colorRGB\": [230, 25, 75, 255]"));
+    assert!(text.contains("\"colorRGB\": [12, 34, 56, 255]"));
     // A Windows checkout may have turned the line ends into CRLF.
     assert_eq!(
         committed.replace("\r\n", "\n"),

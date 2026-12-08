@@ -1,0 +1,231 @@
+{
+  "session_id": "2026-12-07__zoom-calibration-colors",
+  "feature_name": "zoom-calibration-colors",
+  "scratch_dir": ".scratch/tests/2026-12-07__zoom-calibration-colors",
+  "created_at": "2026-12-07T14:48:17.195Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-07T14:48:17.195Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T14:55:20.813Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T14:55:20.997Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-07T14:56:15.412Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-rotation-correction.md",
+        "02-plan/tickets/02-dataset-colour.md",
+        "02-plan/tickets/03-image-colours.md",
+        "02-plan/tickets/04-colour-editor.md",
+        "02-plan/tickets/05-loupe.md",
+        "02-plan/tickets/06-arrow-nudge.md"
+      ],
+      "detail": {
+        "tickets": 6
+      }
+    },
+    {
+      "at": "2026-12-07T14:56:33.305Z",
+      "event": "auto_started",
+      "phase": "ship",
+      "detail": {
+        "target": "finish",
+        "steps": "ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-07T14:56:36.615Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-rotation-correction.md",
+        "03-implement/01-rotation-correction/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-rotation-correction"
+      }
+    },
+    {
+      "at": "2026-12-07T15:05:15.250Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-rotation-correction/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-rotation-correction",
+        "commit": "1bb7b75"
+      }
+    },
+    {
+      "at": "2026-12-07T15:05:20.475Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-dataset-colour.md",
+        "03-implement/02-dataset-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-dataset-colour"
+      }
+    },
+    {
+      "at": "2026-12-07T15:10:19.009Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-dataset-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-dataset-colour",
+        "commit": "1d8a980"
+      }
+    },
+    {
+      "at": "2026-12-07T15:10:19.597Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-image-colours.md",
+        "03-implement/03-image-colours/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-image-colours"
+      }
+    },
+    {
+      "at": "2026-12-07T15:13:31.626Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-image-colours/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-image-colours",
+        "commit": "26a9950"
+      }
+    },
+    {
+      "at": "2026-12-07T15:13:32.092Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-colour-editor.md",
+        "03-implement/04-colour-editor/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-colour-editor"
+      }
+    },
+    {
+      "at": "2026-12-07T15:16:31.422Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-colour-editor/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-colour-editor",
+        "commit": "7dffff3"
+      }
+    },
+    {
+      "at": "2026-12-07T15:16:31.967Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-loupe.md",
+        "03-implement/05-loupe/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-loupe"
+      }
+    },
+    {
+      "at": "2026-12-07T15:20:33.436Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-loupe/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-loupe",
+        "commit": "0c67d10"
+      }
+    },
+    {
+      "at": "2026-12-07T15:20:33.868Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-arrow-nudge.md",
+        "03-implement/06-arrow-nudge/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-arrow-nudge"
+      }
+    },
+    {
+      "at": "2026-12-07T15:23:52.917Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/06-arrow-nudge/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-arrow-nudge",
+        "commit": "94d23e1"
+      }
+    },
+    {
+      "at": "2026-12-07T15:24:01.154Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-07T15:24:01.430Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "current_phase": "finished",
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-07__zoom-calibration-colors.md",
+    "written_at": "2026-12-07T15:24:01.145Z"
+  },
+  "finished_at": "2026-12-07T15:24:01.430Z"
+}
