@@ -93,6 +93,30 @@
         "ticket": "01-figure-project-split",
         "commit": "a806f9d"
       }
+    },
+    {
+      "at": "2026-12-08T15:50:04.858Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-project-format-2-and-migration.md",
+        "03-implement/02-project-format-2-and-migration/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-project-format-2-and-migration"
+      }
+    },
+    {
+      "at": "2026-12-08T17:22:07.653Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-project-format-2-and-migration/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-project-format-2-and-migration",
+        "commit": "5d85cbb"
+      }
     }
   ],
   "current_phase": "ship",
