@@ -138,6 +138,30 @@
         "ticket": "03-colour-metric-gui",
         "commit": "2a88b27"
       }
+    },
+    {
+      "at": "2026-12-08T08:52:02.805Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-trace-zones-core.md",
+        "03-implement/04-trace-zones-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-trace-zones-core"
+      }
+    },
+    {
+      "at": "2026-12-08T09:05:07.308Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-trace-zones-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-trace-zones-core",
+        "commit": "72a4e54"
+      }
     }
   ],
   "current_phase": "ship",
