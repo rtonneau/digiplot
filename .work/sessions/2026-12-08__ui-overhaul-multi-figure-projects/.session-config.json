@@ -189,6 +189,30 @@
         "ticket": "05-pointer-readout-and-bug-report",
         "commit": "7a1dd21"
       }
+    },
+    {
+      "at": "2026-12-08T17:48:20.560Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-side-toolbar-and-panels.md",
+        "03-implement/06-side-toolbar-and-panels/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-side-toolbar-and-panels"
+      }
+    },
+    {
+      "at": "2026-12-08T18:00:02.380Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-side-toolbar-and-panels/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-side-toolbar-and-panels",
+        "commit": "c1afca4"
+      }
     }
   ],
   "current_phase": "ship",
