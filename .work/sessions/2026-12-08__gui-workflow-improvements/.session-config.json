@@ -234,9 +234,33 @@
         "ticket": "07-live-mode-by-project",
         "commit": "e6b90f2"
       }
+    },
+    {
+      "at": "2026-12-08T10:45:32.495Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-paste-and-drop.md",
+        "03-implement/08-paste-and-drop/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-paste-and-drop"
+      }
+    },
+    {
+      "at": "2026-12-08T11:09:41.276Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/08-paste-and-drop/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-paste-and-drop",
+        "commit": "72752c5"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/gui-workflow-improvements",
     "base_branch": "main",
