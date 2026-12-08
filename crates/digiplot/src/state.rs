@@ -1778,6 +1778,7 @@ mod tests {
                     tolerance: None,
                     replace: true,
                     sampling: digiplot_core::LineSampling::default(),
+                    follow_hidden: None,
                 },
                 Some(&img),
             )
@@ -1941,6 +1942,7 @@ mod tests {
                     tolerance: None,
                     replace: true,
                     sampling: digiplot_core::LineSampling::default(),
+                    follow_hidden: None,
                 },
                 Some(&img),
             )

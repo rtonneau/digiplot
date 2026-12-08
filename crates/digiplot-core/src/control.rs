@@ -1189,6 +1189,7 @@ mod tests {
                     tolerance: None,
                     replace: true,
                     sampling: crate::LineSampling::default(),
+                    follow_hidden: None,
                 },
                 project: Some("b.digiplot".into()),
                 figure: Some(1.into()),

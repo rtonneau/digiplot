@@ -1314,6 +1314,7 @@ impl DigiplotMcp {
                 tolerance: a.tolerance,
                 replace: a.replace.unwrap_or(false),
                 sampling: a.sampling.map(Into::into).unwrap_or_default(),
+                follow_hidden: None,
             },
         )
     }

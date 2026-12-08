@@ -1416,6 +1416,7 @@ impl App {
             tolerance: None,
             replace,
             sampling,
+            follow_hidden: None,
         };
         match apply_with_image(&mut s.history, s.active_figure, op, Some(&s.image)) {
             Ok(outcome) => {

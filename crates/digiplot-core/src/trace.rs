@@ -35,6 +35,16 @@
 //! wanted x; an x the curve does not reach, or one inside a gap too wide to be a dash, gets no
 //! Point, and the caller is told rather than given a guess.
 //!
+//! A curve can lie partly under another curve drawn on top of it (glossary: Hidden stretch), so
+//! that none of its colour shows there. [`auto_trace_covered`] takes the other Datasets' curves
+//! as covering curves, each matched by its own colour, metric and tolerance. Where the target
+//! colour does not match, a run of a covering colour that keeps clear of the target's runs is
+//! also a node of the path search, worth less than a target run: the path keeps to the target
+//! colour wherever it goes on, and runs along a covering curve only where the target is hidden,
+//! out to that curve's ends. Path lengths are counted in target columns, so a covering curve is
+//! never the curve by itself. The result names the curves followed and the columns read along
+//! each.
+//!
 //! A Dataset's Trace zones (ADR 0006) narrow the search: [`rasterise_zones`] stamps them in order
 //! over the Crop region, and [`auto_trace_with_zones`] searches only the included pixels when
 //! any pixel is included, and never an excluded one.
@@ -310,6 +320,9 @@ pub struct TraceResult {
     pub x_range: Option<(f64, f64)>,
     /// Pieces of the colour left out: other short pieces of line, blobs too small or too large.
     pub ignored: usize,
+    /// Line: the hidden stretches (glossary: Hidden stretch) read along a covering curve, as the
+    /// curve's name and the pixel columns read along it; empty when none.
+    pub hidden: Vec<(String, usize)>,
     /// The part of the image searched, in full-image pixels.
     pub searched: CropRegion,
 }
@@ -340,6 +353,17 @@ impl TraceResult {
             s.push_str(&format!(
                 "; {} of them read across gaps in the line",
                 self.bridged
+            ));
+        }
+        if !self.hidden.is_empty() {
+            let list: Vec<String> = self
+                .hidden
+                .iter()
+                .map(|(name, n)| format!("{name} over {n} columns"))
+                .collect();
+            s.push_str(&format!(
+                "; followed where this colour is hidden under {}",
+                list.join(", ")
             ));
         }
         if !self.skipped.is_empty() {
@@ -414,6 +438,44 @@ pub fn auto_trace_with_zones(
     (metric, tolerance): (ColourMetric, f64),
     zones: &[ZoneStamp],
 ) -> Result<TraceResult, TraceError> {
+    auto_trace_covered(
+        image,
+        figure,
+        colour,
+        kind,
+        (n, sampling),
+        (metric, tolerance),
+        zones,
+        &[],
+    )
+}
+
+/// Another Dataset's curve, which may be drawn over the traced one (glossary: Hidden stretch):
+/// its name for the report and the colour, metric and tolerance its own Auto-trace would use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoveringCurve {
+    pub name: String,
+    pub colour: [u8; 3],
+    pub metric: ColourMetric,
+    pub tolerance: f64,
+}
+
+/// Like [`auto_trace_with_zones`], and a Line trace also follows the hidden stretches of the
+/// curve along the `covering` curves: where no pixel of `colour` shows, a run of a covering
+/// colour can carry the path (see the module doc). With no `covering` curve this is
+/// [`auto_trace_with_zones`]. A covering curve whose tolerance is not a finite number of at least
+/// 0 is left out. Markers traces ignore `covering`.
+#[allow(clippy::too_many_arguments)]
+pub fn auto_trace_covered(
+    image: &RgbaImage,
+    figure: &Figure,
+    colour: [u8; 3],
+    kind: TraceKind,
+    (n, sampling): (Option<usize>, LineSampling),
+    (metric, tolerance): (ColourMetric, f64),
+    zones: &[ZoneStamp],
+    covering: &[CoveringCurve],
+) -> Result<TraceResult, TraceError> {
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(TraceError::BadTolerance { metric, tolerance });
     }
@@ -430,8 +492,26 @@ pub fn auto_trace_with_zones(
     let bounds = search_bounds(image, figure.crop)?;
     let mask = (!zones.is_empty())
         .then(|| rasterise_zones(zones, figure.crop, image.width(), image.height()));
-    let grid = Grid::new(image, bounds, colour, metric, tolerance, mask.as_ref())
-        .ok_or(TraceError::NoRoom)?;
+    let covering: Vec<&CoveringCurve> = if kind == TraceKind::Line {
+        covering
+            .iter()
+            .filter(|c| c.tolerance.is_finite() && c.tolerance >= 0.0)
+            .take(usize::from(u8::MAX - COVER))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let grid = Grid::new(
+        image,
+        bounds,
+        Matcher::new(colour, metric, tolerance),
+        &covering
+            .iter()
+            .map(|c| Matcher::new(c.colour, c.metric, c.tolerance))
+            .collect::<Vec<_>>(),
+        mask.as_ref(),
+    )
+    .ok_or(TraceError::NoRoom)?;
     let nothing = || TraceError::NothingMatched {
         kind,
         colour,
@@ -440,7 +520,7 @@ pub fn auto_trace_with_zones(
         searched: grid.region(),
     };
     match kind {
-        TraceKind::Line => trace_line(&grid, figure, n, sampling)?.ok_or_else(nothing),
+        TraceKind::Line => trace_line(&grid, figure, n, sampling, &covering)?.ok_or_else(nothing),
         TraceKind::Markers => trace_markers(&grid).ok_or_else(nothing),
     }
 }
@@ -679,22 +759,62 @@ fn pixel_span(lo: f64, hi: f64, max: u32) -> (usize, usize) {
     }
 }
 
-/// Which pixels of the search area match the target colour.
+/// One colour to match, within a tolerance by a metric.
+struct Matcher {
+    rgb: [f64; 3],
+    lab: [f64; 3],
+    metric: ColourMetric,
+    tolerance: f64,
+}
+
+impl Matcher {
+    fn new(colour: [u8; 3], metric: ColourMetric, tolerance: f64) -> Self {
+        Self {
+            rgb: colour.map(f64::from),
+            lab: srgb_to_lab(colour),
+            metric,
+            tolerance,
+        }
+    }
+
+    /// Whether a pixel shown as `shown` (over white) matches; `lab` is its CIELAB colour.
+    fn matches(&self, shown: [f64; 3], lab: [f64; 3]) -> bool {
+        match self.metric {
+            ColourMetric::Rgb => {
+                let d2: f64 = shown
+                    .iter()
+                    .zip(&self.rgb)
+                    .map(|(s, t)| (s - t) * (s - t))
+                    .sum();
+                d2 <= self.tolerance * self.tolerance
+            }
+            ColourMetric::DeltaE => lab_distance(lab, self.lab) <= self.tolerance,
+        }
+    }
+}
+
+/// No colour matched at a pixel of the [`Grid`].
+const NONE: u8 = 0;
+/// The target colour matched at a pixel of the [`Grid`]; covering curve `k` is `COVER + k`.
+const TARGET: u8 = 1;
+const COVER: u8 = 2;
+
+/// Which pixels of the search area match the target colour, and, where it does not, which
+/// covering curve's colour (if any).
 struct Grid {
     x0: usize,
     y0: usize,
     w: usize,
     h: usize,
-    matched: Vec<bool>,
+    matched: Vec<u8>,
 }
 
 impl Grid {
     fn new(
         image: &RgbaImage,
         b: Bounds,
-        colour: [u8; 3],
-        metric: ColourMetric,
-        tolerance: f64,
+        target: Matcher,
+        covering: &[Matcher],
         zones: Option<&ZoneMask>,
     ) -> Option<Self> {
         let (xa, xb) = pixel_span(b.left, b.right, image.width());
@@ -702,30 +822,32 @@ impl Grid {
         if xb <= xa || yb <= ya {
             return None;
         }
-        let limit = tolerance * tolerance;
-        let target = colour.map(f64::from);
-        let target_lab = srgb_to_lab(colour);
+        let needs_lab = target.metric == ColourMetric::DeltaE
+            || covering.iter().any(|c| c.metric == ColourMetric::DeltaE);
         let mut matched = Vec::with_capacity((xb - xa) * (yb - ya));
         for y in ya..yb {
             for x in xa..xb {
+                if zones.is_some_and(|z| !z.allows(x, y)) {
+                    matched.push(NONE);
+                    continue;
+                }
                 let [r, g, bl, a] = image.get_pixel(x as u32, y as u32).0;
                 let cover = f64::from(a) / 255.0;
                 let shown = [r, g, bl].map(|c| cover * f64::from(c) + (1.0 - cover) * 255.0);
-                let close = match metric {
-                    ColourMetric::Rgb => {
-                        let d2: f64 = shown
-                            .iter()
-                            .zip(&target)
-                            .map(|(s, t)| (s - t) * (s - t))
-                            .sum();
-                        d2 <= limit
-                    }
-                    ColourMetric::DeltaE => {
-                        let lab = srgb_to_lab(shown.map(|c| c.round() as u8));
-                        lab_distance(lab, target_lab) <= tolerance
-                    }
+                let lab = if needs_lab {
+                    srgb_to_lab(shown.map(|c| c.round() as u8))
+                } else {
+                    [0.0; 3]
                 };
-                matched.push(close && zones.is_none_or(|z| z.allows(x, y)));
+                let class = if target.matches(shown, lab) {
+                    TARGET
+                } else {
+                    covering
+                        .iter()
+                        .position(|c| c.matches(shown, lab))
+                        .map_or(NONE, |k| COVER + k as u8)
+                };
+                matched.push(class);
             }
         }
         Some(Self {
@@ -746,24 +868,59 @@ impl Grid {
         }
     }
 
+    /// Whether the target colour matches at a pixel.
     fn at(&self, col: usize, row: usize) -> bool {
-        self.matched[row * self.w + col]
+        self.matched[row * self.w + col] == TARGET
     }
 
-    /// The runs of matching pixels in one column, top to bottom; runs closer than [`RUN_GAP`]
-    /// non-matching pixels are one.
-    fn column_runs(&self, col: usize) -> Vec<Run> {
+    /// The covering curve whose colour matches at a pixel the target colour does not.
+    fn cover_at(&self, col: usize, row: usize) -> Option<usize> {
+        let class = self.matched[row * self.w + col];
+        (class >= COVER).then(|| usize::from(class - COVER))
+    }
+
+    /// The runs of pixels where `hit` holds in one column, top to bottom; runs closer than
+    /// [`RUN_GAP`] other pixels are one.
+    fn runs_where(&self, hit: impl Fn(usize) -> bool) -> Vec<Run> {
         let mut runs: Vec<Run> = Vec::new();
-        for row in 0..self.h {
-            if !self.at(col, row) {
-                continue;
-            }
+        for row in (0..self.h).filter(|&row| hit(row)) {
             match runs.last_mut() {
                 Some(last) if row - last.hi - 1 <= RUN_GAP => last.hi = row,
                 _ => runs.push(Run { lo: row, hi: row }),
             }
         }
         runs
+    }
+
+    /// The runs of matching pixels in one column, top to bottom.
+    fn column_runs(&self, col: usize) -> Vec<Run> {
+        self.runs_where(|row| self.at(col, row))
+    }
+
+    /// The runs of covering pixels in one column that keep clear of the target's runs (more
+    /// than [`RUN_GAP`] pixels away), each with the covering curve most of its pixels match.
+    fn cover_runs(&self, col: usize, target: &[Run]) -> Vec<(Run, usize)> {
+        self.runs_where(|row| self.cover_at(col, row).is_some())
+            .into_iter()
+            .filter(|r| {
+                target
+                    .iter()
+                    .all(|t| r.lo > t.hi + RUN_GAP || t.lo > r.hi + RUN_GAP)
+            })
+            .map(|r| {
+                let mut count: Vec<usize> = Vec::new();
+                for row in r.lo..=r.hi {
+                    if let Some(k) = self.cover_at(col, row) {
+                        if count.len() <= k {
+                            count.resize(k + 1, 0);
+                        }
+                        count[k] += 1;
+                    }
+                }
+                let k = (0..count.len()).max_by_key(|&k| (count[k], usize::MAX - k));
+                (r, k.unwrap_or(0))
+            })
+            .collect()
     }
 }
 
@@ -783,11 +940,12 @@ struct Sample {
 }
 
 /// A run of matching pixels as a node of the path search: its span in y (full-image pixels,
-/// `[from, to)`).
+/// `[from, to)`), and the covering curve it belongs to (`None`: the target colour).
 #[derive(Debug, Clone, Copy)]
 struct Span {
     from: f64,
     to: f64,
+    cover: Option<usize>,
 }
 
 impl Span {
@@ -801,20 +959,38 @@ impl Span {
     }
 }
 
-/// The best path ending at a node: the columns it covers, how much the run centre changes along
-/// it, and the node before.
+/// Score of a column the path reads in the target colour.
+const TARGET_SCORE: usize = 2;
+/// Score of a column the path reads along a covering curve: less than [`TARGET_SCORE`], so the
+/// path keeps to the target colour wherever it goes on, and more than none, so it follows a
+/// hidden stretch rather than end.
+const COVER_SCORE: usize = 1;
+
+/// The best path ending at a node: its score (columns, a covering column counting less than a
+/// target one), its columns in the target colour, how much the run centre changes along it, and
+/// the node before.
 #[derive(Debug, Clone, Copy)]
 struct Best {
-    columns: usize,
+    score: usize,
+    target: usize,
     change: f64,
     prev: Option<(usize, usize)>,
 }
 
 impl Best {
-    /// More columns win; with as many, the smoother path (less total change of run centre).
+    /// The higher score wins; with as high, the smoother path (less total change of run centre).
     fn beats(&self, other: &Best) -> bool {
-        self.columns > other.columns
-            || (self.columns == other.columns && self.change < other.change - 1e-9)
+        self.score > other.score || (self.score == other.score && self.change < other.change - 1e-9)
+    }
+}
+
+impl Span {
+    fn score(&self) -> usize {
+        if self.cover.is_some() {
+            COVER_SCORE
+        } else {
+            TARGET_SCORE
+        }
     }
 }
 
@@ -823,17 +999,25 @@ fn bridge_limit(width: usize) -> usize {
     BRIDGE_MIN.max((BRIDGE_SHARE * width as f64).round() as usize)
 }
 
-/// The matching runs of every column of the grid, as nodes of the path search.
+/// The matching runs of every column of the grid, target and covering, as nodes of the path
+/// search, top to bottom.
 fn column_spans(grid: &Grid) -> Vec<Vec<Span>> {
+    let span = |run: &Run, cover: Option<usize>| Span {
+        from: grid.y0 as f64 + run.lo as f64,
+        to: grid.y0 as f64 + run.hi as f64 + 1.0,
+        cover,
+    };
     (0..grid.w)
         .map(|col| {
-            grid.column_runs(col)
-                .iter()
-                .map(|run| Span {
-                    from: grid.y0 as f64 + run.lo as f64,
-                    to: grid.y0 as f64 + run.hi as f64 + 1.0,
-                })
-                .collect()
+            let target = grid.column_runs(col);
+            let mut spans: Vec<Span> = target.iter().map(|r| span(r, None)).collect();
+            spans.extend(
+                grid.cover_runs(col, &target)
+                    .iter()
+                    .map(|(r, k)| span(r, Some(*k))),
+            );
+            spans.sort_by(|a, b| a.from.total_cmp(&b.from));
+            spans
         })
         .collect()
 }
@@ -856,8 +1040,10 @@ fn best_path(
     for col in cols {
         let mut here: Vec<Best> = Vec::with_capacity(spans[col].len());
         for (i, node) in spans[col].iter().enumerate() {
+            let own = usize::from(node.cover.is_none());
             let mut best = Best {
-                columns: 1,
+                score: node.score(),
+                target: own,
                 change: 0.0,
                 prev: None,
             };
@@ -873,7 +1059,8 @@ fn best_path(
                     }
                     let via = table[pc - start][pi];
                     let cand = Best {
-                        columns: via.columns + 1,
+                        score: via.score + node.score(),
+                        target: via.target + own,
                         change: via.change + (node.centre() - prev.centre()).abs(),
                         prev: Some((pc, pi)),
                     };
@@ -882,7 +1069,7 @@ fn best_path(
                     }
                 }
             }
-            if top.as_ref().is_none_or(|(_, t)| best.beats(t)) {
+            if best.target > 0 && top.as_ref().is_none_or(|(_, t)| best.beats(t)) {
                 top = Some(((col, i), best));
             }
             here.push(best);
@@ -901,9 +1088,11 @@ fn best_path(
 
 /// The curve out of the grid's runs: the best path, and any long path beside it (in columns the
 /// first does not span), which keeps a curve with a real hole whole. Returns the samples in
-/// column order and the number of noticeable structures of the colour left out (a legend sample,
-/// a marker beside the line).
-fn find_curve(grid: &Grid) -> (Vec<Sample>, usize) {
+/// column order, the number of noticeable structures of the colour left out (a legend sample,
+/// a marker beside the line), and the columns read along each covering curve (by index).
+/// Lengths are counted in the target colour's columns, so a path along a covering curve never
+/// stands for the curve by itself.
+fn find_curve(grid: &Grid, covering: usize) -> (Vec<Sample>, usize, Vec<usize>) {
     let max_gap = bridge_limit(grid.w);
     let spans = column_spans(grid);
     let mut paths: Vec<Vec<(usize, usize)>> = Vec::new();
@@ -924,12 +1113,17 @@ fn find_curve(grid: &Grid) -> (Vec<Sample>, usize) {
         if from < grid.w {
             free.push(from..grid.w);
         }
+        let own = |path: &Vec<(usize, usize)>| {
+            path.iter()
+                .filter(|&&(col, i)| spans[col][i].cover.is_none())
+                .count()
+        };
         let candidate = free
             .into_iter()
             .map(|cols| best_path(&spans, cols, max_gap))
-            .max_by_key(Vec::len);
+            .max_by_key(own);
         let Some(path) = candidate else { break };
-        let len = path.len();
+        let len = own(&path);
         if paths.is_empty() {
             if len == 0 {
                 break;
@@ -941,10 +1135,18 @@ fn find_curve(grid: &Grid) -> (Vec<Sample>, usize) {
         paths.push(path);
     }
 
-    let mut taken: Vec<Vec<bool>> = spans.iter().map(|c| vec![false; c.len()]).collect();
+    // Covering runs are never counted as left out: they are other Datasets' curves.
+    let mut taken: Vec<Vec<bool>> = spans
+        .iter()
+        .map(|c| c.iter().map(|s| s.cover.is_some()).collect())
+        .collect();
     let mut samples: Vec<Sample> = Vec::new();
+    let mut hidden = vec![0; covering];
     for &(col, i) in paths.iter().flatten() {
         taken[col][i] = true;
+        if let Some(k) = spans[col][i].cover {
+            hidden[k] += 1;
+        }
         samples.push(Sample {
             col,
             px: (grid.x0 + col) as f64 + 0.5,
@@ -953,7 +1155,7 @@ fn find_curve(grid: &Grid) -> (Vec<Sample>, usize) {
     }
     samples.sort_by_key(|s| s.col);
     let ignored = left_out(&spans, &taken);
-    (samples, ignored)
+    (samples, ignored, hidden)
 }
 
 /// How many structures of the colour, of at least [`NOTICEABLE_COLUMNS`] runs, the runs not
@@ -1019,8 +1221,15 @@ fn trace_line(
     figure: &Figure,
     n: usize,
     sampling: LineSampling,
+    covering: &[&CoveringCurve],
 ) -> Result<Option<TraceResult>, TraceError> {
-    let (samples, ignored) = find_curve(grid);
+    let (samples, ignored, hidden) = find_curve(grid, covering.len());
+    let hidden: Vec<(String, usize)> = covering
+        .iter()
+        .zip(hidden)
+        .filter(|(_, n)| *n > 0)
+        .map(|(c, n)| (c.name.clone(), n))
+        .collect();
     if samples.len() < 2 {
         return Ok(None);
     }
@@ -1103,6 +1312,7 @@ fn trace_line(
         sampling,
         x_range: (!at_snap_x).then_some((lo, hi)),
         ignored,
+        hidden,
         searched: grid.region(),
     }))
 }
@@ -1256,6 +1466,7 @@ fn trace_markers(grid: &Grid) -> Option<TraceResult> {
         sampling: LineSampling::default(),
         x_range: None,
         ignored,
+        hidden: Vec::new(),
         searched: grid.region(),
     })
 }
@@ -2592,5 +2803,127 @@ mod tests {
         )
         .unwrap();
         assert!(r.points.iter().all(|pt| pt.px <= 560.0), "{r:?}");
+    }
+
+    const PINK: [u8; 3] = [234, 36, 231];
+    const YELLOW: [u8; 3] = [231, 175, 43];
+
+    /// How far the yellow curve of [`hidden_image`] lies below the pink wave at `px`: 0 (on top
+    /// of it) up to px 300 and from px 520, 14 px over px 360 to 460, linear in between.
+    fn yellow_offset(px: f64) -> f64 {
+        if px <= 300.0 || px >= 520.0 {
+            0.0
+        } else if px < 360.0 {
+            14.0 * (px - 300.0) / 60.0
+        } else if px <= 460.0 {
+            14.0
+        } else {
+            14.0 * (520.0 - px) / 60.0
+        }
+    }
+
+    /// A pink wave from px 150 to 650 and a wider yellow curve drawn over it, which hides the
+    /// pink rise (to px 300) and tail (from px 520) and lies apart from it in the middle.
+    fn hidden_image() -> RgbaImage {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 650.0), PINK, 1.5);
+        let yellow: Vec<(f64, f64)> = wave(150.0, 650.0)
+            .into_iter()
+            .map(|(x, y)| (x, y + yellow_offset(x)))
+            .collect();
+        stroke(&mut img, &yellow, YELLOW, 3.0);
+        img
+    }
+
+    fn sim() -> CoveringCurve {
+        CoveringCurve {
+            name: "Sim".into(),
+            colour: YELLOW,
+            metric: ColourMetric::DeltaE,
+            tolerance: DEFAULT_DELTA_E_TOLERANCE,
+        }
+    }
+
+    fn trace_covered(
+        img: &RgbaImage,
+        colour: [u8; 3],
+        covering: &[CoveringCurve],
+    ) -> Result<TraceResult, TraceError> {
+        auto_trace_covered(
+            img,
+            &figure(AxisScale::Linear, &[]),
+            colour,
+            TraceKind::Line,
+            (Some(60), LineSampling::EvenAlongCurve),
+            (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE),
+            &[],
+            covering,
+        )
+    }
+
+    #[test]
+    fn a_line_follows_its_hidden_stretches_along_a_covering_curve() {
+        let img = hidden_image();
+        let r = trace_covered(&img, PINK, &[sim()]).unwrap();
+        let (first, last) = (r.points[0], r.points[r.points.len() - 1]);
+        near(first.px, 150.5, 3.0, "the trace starts at the hidden rise");
+        near(last.px, 650.5, 3.0, "the trace ends at the hidden tail");
+        for pt in &r.points {
+            // Each Point is on pink or on yellow; where the curves lie apart, on pink. (The round
+            // caps of the yellow stroke reach a little beyond the curve's ends.)
+            let x = pt.px.clamp(150.0, 650.0);
+            let pink = (pt.py - wave_y(x)).abs();
+            let yellow = (pt.py - wave_y(x) - yellow_offset(x)).abs();
+            assert!(pink.min(yellow) <= 1.5, "{pt:?} is on neither curve");
+            if yellow_offset(x) >= 8.0 {
+                near(pt.py, wave_y(x), 1.5, &format!("py at px {}", pt.px));
+            }
+        }
+        assert!(
+            r.points
+                .iter()
+                .filter(|pt| (370.0..450.0).contains(&pt.px))
+                .count()
+                >= 5,
+            "{r:?}"
+        );
+        assert!(
+            r.hidden.len() == 1 && r.hidden[0].0 == "Sim" && r.hidden[0].1 > 200,
+            "{r:?}"
+        );
+        assert!(
+            r.describe().contains("hidden under Sim over"),
+            "{}",
+            r.describe()
+        );
+    }
+
+    #[test]
+    fn without_covering_curves_a_line_is_traced_in_its_colour_alone() {
+        let img = hidden_image();
+        let alone = trace_covered(&img, PINK, &[]).unwrap();
+        let zones = auto_trace_with_zones(
+            &img,
+            &figure(AxisScale::Linear, &[]),
+            PINK,
+            TraceKind::Line,
+            (Some(60), LineSampling::EvenAlongCurve),
+            (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(alone, zones);
+        assert!(alone.hidden.is_empty());
+        // Only the stretch where pink shows, between the hidden rise and tail.
+        assert!(alone.points[0].px > 300.0, "{alone:?}");
+        assert!(alone.points[alone.points.len() - 1].px < 520.0, "{alone:?}");
+    }
+
+    #[test]
+    fn a_covering_curve_alone_is_never_the_line() {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 650.0), YELLOW, 3.0);
+        let e = trace_covered(&img, PINK, &[sim()]).unwrap_err();
+        assert!(matches!(e, TraceError::NothingMatched { .. }), "{e:?}");
     }
 }
