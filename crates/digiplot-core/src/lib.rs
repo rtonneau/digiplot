@@ -61,9 +61,9 @@ pub use project::{
     CropRegion, Dataset, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
 };
 pub use trace::{
-    ColourMetric, DEFAULT_DELTA_E_TOLERANCE, DEFAULT_POINTS, DEFAULT_RGB_TOLERANCE, MAX_POINTS,
-    TraceError, TraceKind, TraceResult, ZoneCell, ZoneMask, auto_trace, auto_trace_with_zones,
-    delta_e, rasterise_zones, srgb_to_lab,
+    ColourMetric, DEFAULT_DELTA_E_TOLERANCE, DEFAULT_POINTS, DEFAULT_RGB_TOLERANCE, LineSampling,
+    MAX_POINTS, TraceError, TraceKind, TraceResult, ZoneCell, ZoneMask, auto_trace,
+    auto_trace_with_zones, delta_e, rasterise_zones, srgb_to_lab,
 };
 
 /// The crate version, as built.

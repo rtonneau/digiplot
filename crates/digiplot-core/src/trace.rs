@@ -18,15 +18,22 @@
 //! when the target colour is black. Where no axis is found (an image already cropped to the plot
 //! interior) the Crop region or the whole image is searched.
 //!
-//! Line tracing works column by column. Each pixel column has runs of matching pixels (gaps of
-//! two pixels bridged); a run continues the piece of curve whose last run is nearest, within a
-//! jump that grows with the columns skipped, so a dashed line, or a curve a second curve crosses,
-//! stays one piece, while a legend sample or a label of the same colour starts a piece of its
-//! own. The longest piece is the curve; other pieces count only if they are long enough and
-//! lie beside it, which keeps a curve with a real hole whole. A run is read at its centre, so a
-//! very steep or vertical stretch is a single point per column. The samples are joined by
-//! straight lines to read the curve at a wanted x; an x the curve does not reach, or one inside a
-//! gap too wide to be a dash, gets no Point, and the caller is told rather than given a guess.
+//! Line tracing is a best-path search over the runs of matching pixels. Each pixel column has
+//! runs (gaps of two pixels bridged). A run can follow a run of a later column, within a jump that
+//! grows with the columns skipped (and a limit on the columns skipped), so a dashed line, or a
+//! curve a second curve crosses, is one path. Dynamic programming in column order picks the path
+//! covering the most columns and, among equals, the smoothest one (least total change of run
+//! centre). Markers of the curve's colour sitting on the line, such as open circles, are side
+//! branches that cost columns or smoothness, so the path stays on the line through them, where
+//! following the nearest run column by column would be led round an arc and lose the curve. The
+//! score is columns, not arc length, which would favour detours round markers. A legend sample or
+//! a label of the same colour is a separate, shorter path. Other paths count as part of the curve
+//! only if they are long enough and lie beside the first (the columns it does not span), which
+//! keeps a curve with a real hole whole; the rest of the colour that forms a noticeable structure
+//! is reported as ignored. A run is read at its centre, so a very steep or vertical stretch is a
+//! single point per column. The samples are joined by straight lines to read the curve at a
+//! wanted x; an x the curve does not reach, or one inside a gap too wide to be a dash, gets no
+//! Point, and the caller is told rather than given a guess.
 //!
 //! A Dataset's Trace zones (ADR 0006) narrow the search: [`rasterise_zones`] stamps them in order
 //! over the Crop region, and [`auto_trace_with_zones`] searches only the included pixels when
@@ -181,6 +188,21 @@ pub enum TraceKind {
     Markers,
 }
 
+/// How the N Points of a line without snap-x values are spread over the curve (glossary: Line
+/// sampling). Snap-x values override both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineSampling {
+    /// Equal arc length in image pixels along the traced curve, so a steep stretch gets as many
+    /// Points as a flat one. The first and last Points are the curve's ends. The default.
+    #[default]
+    #[serde(rename = "along_curve")]
+    EvenAlongCurve,
+    /// Equal steps in data x (in log x on a log axis).
+    #[serde(rename = "even_x")]
+    EvenInX,
+}
+
 /// Why no trace was made.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceError {
@@ -280,8 +302,10 @@ pub struct TraceResult {
     pub skipped: Vec<f64>,
     /// Line: the Points read by joining samples across a gap in the curve (a dash gap, a crossing).
     pub bridged: usize,
-    /// Line: sampled at the snap-x values; else evenly over the curve's extent in data x.
+    /// Line: sampled at the snap-x values; else spread over the curve by `sampling`.
     pub at_snap_x: bool,
+    /// Line without snap-x values: how the Points were spread (else the requested mode, unused).
+    pub sampling: LineSampling,
     /// Line without snap-x values: data x of the first and last sample of the curve.
     pub x_range: Option<(f64, f64)>,
     /// Pieces of the colour left out: other short pieces of line, blobs too small or too large.
@@ -301,8 +325,12 @@ impl TraceResult {
                 let range = self.x_range.map_or(String::new(), |(a, b)| {
                     format!(", from x = {} to {}", short(a), short(b))
                 });
+                let spacing = match self.sampling {
+                    LineSampling::EvenAlongCurve => "evenly spaced along the curve",
+                    LineSampling::EvenInX => "evenly spaced in data x",
+                };
                 format!(
-                    "traced the line with {} points evenly spaced in data x{range}",
+                    "traced the line with {} points {spacing}{range}",
                     self.points.len()
                 )
             }
@@ -351,17 +379,26 @@ fn short(v: f64) -> String {
 /// [`ColourMetric::default_tolerance`] for the metric's default; a Dataset's own settings are
 /// [`crate::Dataset::trace_settings`]). `n` (points of a line without snap-x values) defaults to
 /// [`DEFAULT_POINTS`]; it is not used for markers. The whole search area is used, with no Trace
-/// zones; see [`auto_trace_with_zones`].
+/// zones; see [`auto_trace_with_zones`]. `sampling` spreads the N Points of a line (see
+/// [`LineSampling`]); snap-x values and markers ignore it.
 pub fn auto_trace(
     image: &RgbaImage,
     project: &Project,
     colour: [u8; 3],
     kind: TraceKind,
-    n: Option<usize>,
+    (n, sampling): (Option<usize>, LineSampling),
     metric: ColourMetric,
     tolerance: f64,
 ) -> Result<TraceResult, TraceError> {
-    auto_trace_with_zones(image, project, colour, kind, n, (metric, tolerance), &[])
+    auto_trace_with_zones(
+        image,
+        project,
+        colour,
+        kind,
+        (n, sampling),
+        (metric, tolerance),
+        &[],
+    )
 }
 
 /// Like [`auto_trace`], with a Dataset's Trace `zones` (its `zones` field) and its
@@ -373,7 +410,7 @@ pub fn auto_trace_with_zones(
     project: &Project,
     colour: [u8; 3],
     kind: TraceKind,
-    n: Option<usize>,
+    (n, sampling): (Option<usize>, LineSampling),
     (metric, tolerance): (ColourMetric, f64),
     zones: &[ZoneStamp],
 ) -> Result<TraceResult, TraceError> {
@@ -403,7 +440,7 @@ pub fn auto_trace_with_zones(
         searched: grid.region(),
     };
     match kind {
-        TraceKind::Line => trace_line(&grid, project, n)?.ok_or_else(nothing),
+        TraceKind::Line => trace_line(&grid, project, n, sampling)?.ok_or_else(nothing),
         TraceKind::Markers => trace_markers(&grid).ok_or_else(nothing),
     }
 }
@@ -737,19 +774,6 @@ struct Run {
     hi: usize,
 }
 
-/// A stretch of the curve found column by column.
-struct Piece {
-    samples: Vec<Sample>,
-    /// The span in y (full-image pixels, `[from, to)`) of the last run added.
-    last: (f64, f64),
-}
-
-impl Piece {
-    fn last_col(&self) -> usize {
-        self.samples.last().map_or(0, |s| s.col)
-    }
-}
-
 /// The curve in one column: the column index in the grid and the centre of the run.
 #[derive(Debug, Clone, Copy)]
 struct Sample {
@@ -758,100 +782,228 @@ struct Sample {
     py: f64,
 }
 
+/// A run of matching pixels as a node of the path search: its span in y (full-image pixels,
+/// `[from, to)`).
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    from: f64,
+    to: f64,
+}
+
+impl Span {
+    fn centre(&self) -> f64 {
+        (self.from + self.to) / 2.0
+    }
+
+    /// The vertical gap between two spans, 0 when they touch or overlap.
+    fn distance(&self, other: &Span) -> f64 {
+        (self.from - other.to).max(other.from - self.to).max(0.0)
+    }
+}
+
+/// The best path ending at a node: the columns it covers, how much the run centre changes along
+/// it, and the node before.
+#[derive(Debug, Clone, Copy)]
+struct Best {
+    columns: usize,
+    change: f64,
+    prev: Option<(usize, usize)>,
+}
+
+impl Best {
+    /// More columns win; with as many, the smoother path (less total change of run centre).
+    fn beats(&self, other: &Best) -> bool {
+        self.columns > other.columns
+            || (self.columns == other.columns && self.change < other.change - 1e-9)
+    }
+}
+
 /// How many columns without a match still leave the curve one piece.
 fn bridge_limit(width: usize) -> usize {
     BRIDGE_MIN.max((BRIDGE_SHARE * width as f64).round() as usize)
 }
 
-/// Follow the matching runs from column to column into pieces of curve.
-fn follow(grid: &Grid) -> Vec<Piece> {
-    let max_gap = bridge_limit(grid.w);
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
-    for col in 0..grid.w {
-        active.retain(|&i| col - pieces[i].last_col() - 1 <= max_gap);
-        let runs = grid.column_runs(col);
-        if runs.is_empty() {
-            continue;
+/// The matching runs of every column of the grid, as nodes of the path search.
+fn column_spans(grid: &Grid) -> Vec<Vec<Span>> {
+    (0..grid.w)
+        .map(|col| {
+            grid.column_runs(col)
+                .iter()
+                .map(|run| Span {
+                    from: grid.y0 as f64 + run.lo as f64,
+                    to: grid.y0 as f64 + run.hi as f64 + 1.0,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The best path through the runs of the columns `cols`: from a run to a run of a later column,
+/// at most `max_gap` columns on and within a jump of `JUMP_BASE` plus `JUMP_PER_GAP` per skipped
+/// column, so a dashed line, or a curve a second curve crosses, is one path. Dynamic programming
+/// in column order picks the path covering the most columns and, among those, the one whose run
+/// centre changes least in total: a marker of the curve's colour sitting on the line is a side
+/// branch that costs columns or smoothness, so the path stays on the line. Returns the
+/// `(column, index in that column)` of each run on it, in column order.
+fn best_path(
+    spans: &[Vec<Span>],
+    cols: std::ops::Range<usize>,
+    max_gap: usize,
+) -> Vec<(usize, usize)> {
+    let start = cols.start;
+    let mut table: Vec<Vec<Best>> = Vec::with_capacity(cols.len());
+    let mut top: Option<((usize, usize), Best)> = None;
+    for col in cols {
+        let mut here: Vec<Best> = Vec::with_capacity(spans[col].len());
+        for (i, node) in spans[col].iter().enumerate() {
+            let mut best = Best {
+                columns: 1,
+                change: 0.0,
+                prev: None,
+            };
+            // Nearest columns first, so a tie is kept by the shorter jump.
+            for pc in (start.max(col.saturating_sub(max_gap + 1))..col).rev() {
+                let allowed = JUMP_BASE + JUMP_PER_GAP * (col - pc - 1) as f64;
+                let before = &spans[pc];
+                // Runs of a column are ordered top to bottom and do not overlap.
+                let first = before.partition_point(|b| b.to < node.from - allowed);
+                for (pi, prev) in before.iter().enumerate().skip(first) {
+                    if prev.from > node.to + allowed {
+                        break;
+                    }
+                    let via = table[pc - start][pi];
+                    let cand = Best {
+                        columns: via.columns + 1,
+                        change: via.change + (node.centre() - prev.centre()).abs(),
+                        prev: Some((pc, pi)),
+                    };
+                    if cand.beats(&best) {
+                        best = cand;
+                    }
+                }
+            }
+            if top.as_ref().is_none_or(|(_, t)| best.beats(t)) {
+                top = Some(((col, i), best));
+            }
+            here.push(best);
         }
-        let span = |run: &Run| {
-            (
-                grid.y0 as f64 + run.lo as f64,
-                grid.y0 as f64 + run.hi as f64 + 1.0,
-            )
-        };
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-        for (ri, run) in runs.iter().enumerate() {
-            let (from, to) = span(run);
-            for &ti in &active {
-                let (lf, lt) = pieces[ti].last;
-                let gap = col - pieces[ti].last_col() - 1;
-                let allowed = JUMP_BASE + JUMP_PER_GAP * gap as f64;
-                let distance = (from - lt).max(lf - to).max(0.0);
-                if distance <= allowed {
-                    pairs.push((distance, ti, ri));
+        table.push(here);
+    }
+    let mut path = Vec::new();
+    let mut at = top.map(|(node, _)| node);
+    while let Some((col, i)) = at {
+        path.push((col, i));
+        at = table[col - start][i].prev;
+    }
+    path.reverse();
+    path
+}
+
+/// The curve out of the grid's runs: the best path, and any long path beside it (in columns the
+/// first does not span), which keeps a curve with a real hole whole. Returns the samples in
+/// column order and the number of noticeable structures of the colour left out (a legend sample,
+/// a marker beside the line).
+fn find_curve(grid: &Grid) -> (Vec<Sample>, usize) {
+    let max_gap = bridge_limit(grid.w);
+    let spans = column_spans(grid);
+    let mut paths: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut longest = 0;
+    loop {
+        // The columns not yet spanned by a kept path, as intervals.
+        let mut kept: Vec<(usize, usize)> =
+            paths.iter().map(|p| (p[0].0, p[p.len() - 1].0)).collect();
+        kept.sort_unstable();
+        let mut free = Vec::new();
+        let mut from = 0;
+        for (a, b) in kept {
+            if a > from {
+                free.push(from..a);
+            }
+            from = b + 1;
+        }
+        if from < grid.w {
+            free.push(from..grid.w);
+        }
+        let candidate = free
+            .into_iter()
+            .map(|cols| best_path(&spans, cols, max_gap))
+            .max_by_key(Vec::len);
+        let Some(path) = candidate else { break };
+        let len = path.len();
+        if paths.is_empty() {
+            if len == 0 {
+                break;
+            }
+            longest = len;
+        } else if len < MIN_PIECE_COLUMNS || (len as f64) < MIN_PIECE_SHARE * longest as f64 {
+            break;
+        }
+        paths.push(path);
+    }
+
+    let mut taken: Vec<Vec<bool>> = spans.iter().map(|c| vec![false; c.len()]).collect();
+    let mut samples: Vec<Sample> = Vec::new();
+    for &(col, i) in paths.iter().flatten() {
+        taken[col][i] = true;
+        samples.push(Sample {
+            col,
+            px: (grid.x0 + col) as f64 + 0.5,
+            py: spans[col][i].centre(),
+        });
+    }
+    samples.sort_by_key(|s| s.col);
+    let ignored = left_out(&spans, &taken);
+    (samples, ignored)
+}
+
+/// How many structures of the colour, of at least [`NOTICEABLE_COLUMNS`] runs, the runs not
+/// `taken` form: runs of neighbouring columns that lie within [`RUN_GAP`] pixels belong together.
+fn left_out(spans: &[Vec<Span>], taken: &[Vec<bool>]) -> usize {
+    let mut id = Vec::with_capacity(spans.len());
+    let mut total = 0;
+    for col in spans {
+        id.push((total..total + col.len()).collect::<Vec<usize>>());
+        total += col.len();
+    }
+    let mut parent: Vec<usize> = (0..total).collect();
+    let mut size = vec![1usize; total];
+    fn root(parent: &mut [usize], mut a: usize) -> usize {
+        while parent[a] != a {
+            parent[a] = parent[parent[a]];
+            a = parent[a];
+        }
+        a
+    }
+    for col in 1..spans.len() {
+        for (i, node) in spans[col].iter().enumerate() {
+            if taken[col][i] {
+                continue;
+            }
+            for (pi, prev) in spans[col - 1].iter().enumerate() {
+                if taken[col - 1][pi] || node.distance(prev) > RUN_GAP as f64 {
+                    continue;
+                }
+                let (a, b) = (
+                    root(&mut parent, id[col][i]),
+                    root(&mut parent, id[col - 1][pi]),
+                );
+                if a != b {
+                    parent[a] = b;
+                    size[b] += size[a];
                 }
             }
         }
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        let mut run_taken = vec![false; runs.len()];
-        let mut piece_taken: Vec<usize> = Vec::new();
-        for (_, ti, ri) in pairs {
-            if run_taken[ri] || piece_taken.contains(&ti) {
-                continue;
-            }
-            run_taken[ri] = true;
-            piece_taken.push(ti);
-            let (from, to) = span(&runs[ri]);
-            pieces[ti].samples.push(sample(grid, col, from, to));
-            pieces[ti].last = (from, to);
-        }
-        for (ri, run) in runs.iter().enumerate() {
-            if !run_taken[ri] {
-                let (from, to) = span(run);
-                pieces.push(Piece {
-                    samples: vec![sample(grid, col, from, to)],
-                    last: (from, to),
-                });
-                active.push(pieces.len() - 1);
+    }
+    let mut count = 0;
+    for (col, nodes) in spans.iter().enumerate() {
+        for i in 0..nodes.len() {
+            let me = id[col][i];
+            if !taken[col][i] && root(&mut parent, me) == me && size[me] >= NOTICEABLE_COLUMNS {
+                count += 1;
             }
         }
     }
-    pieces
-}
-
-fn sample(grid: &Grid, col: usize, from: f64, to: f64) -> Sample {
-    Sample {
-        col,
-        px: (grid.x0 + col) as f64 + 0.5,
-        py: (from + to) / 2.0,
-    }
-}
-
-/// The curve out of the pieces: the longest, and any long piece beside it. Returns the samples
-/// in column order and the number of noticeable pieces left out.
-fn choose(mut pieces: Vec<Piece>) -> (Vec<Sample>, usize) {
-    pieces.sort_by_key(|p| std::cmp::Reverse(p.samples.len()));
-    let mut kept: Vec<Sample> = Vec::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut ignored = 0;
-    let longest = pieces.first().map_or(0, |p| p.samples.len());
-    for piece in &pieces {
-        let len = piece.samples.len();
-        let first = piece.samples[0].col;
-        let last = piece.last_col();
-        let long_enough =
-            len >= MIN_PIECE_COLUMNS && len as f64 >= MIN_PIECE_SHARE * longest as f64;
-        let beside = spans.iter().all(|&(a, b)| last < a || first > b);
-        if spans.is_empty() || (long_enough && beside) {
-            kept.extend_from_slice(&piece.samples);
-            spans.push((first, last));
-        } else if len >= NOTICEABLE_COLUMNS {
-            ignored += 1;
-        }
-    }
-    kept.sort_by_key(|s| s.col);
-    (kept, ignored)
+    count
 }
 
 /// A curve sample with the data x it stands at.
@@ -862,8 +1014,13 @@ struct Read {
 
 /// `Ok(None)` when no line of the colour was found; `Err` when one was, but no snap-x value
 /// lies on it.
-fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceResult>, TraceError> {
-    let (samples, ignored) = choose(follow(grid));
+fn trace_line(
+    grid: &Grid,
+    project: &Project,
+    n: usize,
+    sampling: LineSampling,
+) -> Result<Option<TraceResult>, TraceError> {
+    let (samples, ignored) = find_curve(grid);
     if samples.len() < 2 {
         return Ok(None);
     }
@@ -894,35 +1051,38 @@ fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceRe
     let first_x = reads[0].x;
     let last_x = reads[reads.len() - 1].x;
     let (lo, hi) = (first_x.min(last_x), first_x.max(last_x));
-    let wanted: Vec<f64> = if at_snap_x {
-        snap
-    } else {
-        (0..n)
-            .map(|i| {
-                if i == 0 {
-                    lo
-                } else if i == n - 1 {
-                    hi
-                } else {
-                    let f = i as f64 / (n - 1) as f64;
-                    let (tl, th) = (transform(lo), transform(hi));
-                    let t = tl + f * (th - tl);
-                    if log { t.exp() } else { t }
-                }
-            })
-            .collect()
-    };
-
-    let mut points = Vec::with_capacity(wanted.len());
+    let mut points = Vec::new();
     let mut skipped = Vec::new();
     let mut bridged = 0;
-    for x in wanted {
-        match read_at(&reads, x, log, max_gap) {
-            Some((point, across)) => {
-                points.push(point);
-                bridged += usize::from(across);
+    if !at_snap_x && sampling == LineSampling::EvenAlongCurve {
+        (points, bridged) = even_along_curve(&samples, n, max_gap);
+    } else {
+        let wanted: Vec<f64> = if at_snap_x {
+            snap
+        } else {
+            (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        lo
+                    } else if i == n - 1 {
+                        hi
+                    } else {
+                        let f = i as f64 / (n - 1) as f64;
+                        let (tl, th) = (transform(lo), transform(hi));
+                        let t = tl + f * (th - tl);
+                        if log { t.exp() } else { t }
+                    }
+                })
+                .collect()
+        };
+        for x in wanted {
+            match read_at(&reads, x, log, max_gap) {
+                Some((point, across)) => {
+                    points.push(point);
+                    bridged += usize::from(across);
+                }
+                None => skipped.push(x),
             }
-            None => skipped.push(x),
         }
     }
     if points.is_empty() {
@@ -940,10 +1100,71 @@ fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceRe
         skipped,
         bridged,
         at_snap_x,
+        sampling,
         x_range: (!at_snap_x).then_some((lo, hi)),
         ignored,
         searched: grid.region(),
     }))
+}
+
+/// `n` Points at equal arc length, in image pixels, along the curve's `samples`. A segment
+/// between neighbouring samples is walked unless more than `max_gap` columns are missing between
+/// them; such a gap adds no length and holds no Point. The first and last Points are the curve's
+/// ends. Also the number of Points read across a noticeable gap.
+fn even_along_curve(samples: &[Sample], n: usize, max_gap: usize) -> (Vec<Point>, usize) {
+    struct Seg {
+        start: f64,
+        len: f64,
+        a: Sample,
+        b: Sample,
+        across: bool,
+    }
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut total = 0.0;
+    for pair in samples.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let missing = b.col - a.col - 1;
+        if missing > max_gap {
+            continue;
+        }
+        let len = (b.px - a.px).hypot(b.py - a.py);
+        segs.push(Seg {
+            start: total,
+            len,
+            a,
+            b,
+            across: missing >= NOTICEABLE_GAP,
+        });
+        total += len;
+    }
+    if segs.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut points = Vec::with_capacity(n);
+    let mut bridged = 0;
+    let mut k = 0;
+    for i in 0..n {
+        let s = if i == n - 1 {
+            total
+        } else {
+            total * i as f64 / (n - 1) as f64
+        };
+        while k + 1 < segs.len() && s > segs[k].start + segs[k].len {
+            k += 1;
+        }
+        let seg = &segs[k];
+        let f = if seg.len > 0.0 {
+            ((s - seg.start) / seg.len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        points.push(Point {
+            px: seg.a.px + f * (seg.b.px - seg.a.px),
+            py: seg.a.py + f * (seg.b.py - seg.a.py),
+        });
+        bridged += usize::from(seg.across);
+    }
+    (points, bridged)
 }
 
 /// The curve at data x `x`, by joining the two samples that straddle it; whether that crosses
@@ -1032,6 +1253,7 @@ fn trace_markers(grid: &Grid) -> Option<TraceResult> {
         skipped: Vec::new(),
         bridged: 0,
         at_snap_x: false,
+        sampling: LineSampling::default(),
         x_range: None,
         ignored,
         searched: grid.region(),
@@ -1184,7 +1406,7 @@ mod tests {
             p,
             colour,
             kind,
-            n,
+            (n, LineSampling::EvenInX),
             ColourMetric::DeltaE,
             DEFAULT_DELTA_E_TOLERANCE,
         )
@@ -1439,6 +1661,185 @@ mod tests {
         near(r.points[1].py, 300.0, 15.0, "on the rise");
     }
 
+    fn trace_along(img: &RgbaImage, p: &Project, n: usize) -> Result<TraceResult, TraceError> {
+        auto_trace(
+            img,
+            p,
+            RED,
+            TraceKind::Line,
+            (Some(n), LineSampling::EvenAlongCurve),
+            ColourMetric::DeltaE,
+            DEFAULT_DELTA_E_TOLERANCE,
+        )
+    }
+
+    #[test]
+    fn even_along_curve_spaces_points_evenly_on_screen_across_a_steep_stretch() {
+        let mut img = blank();
+        let pts = [
+            (150.0, 450.0),
+            (300.0, 450.0),
+            (320.0, 150.0),
+            (650.0, 150.0),
+        ];
+        stroke(&mut img, &pts, RED, 1.5);
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace_along(&img, &p, 21).unwrap();
+        assert_eq!(r.points.len(), 21);
+        assert_eq!(r.sampling, LineSampling::EvenAlongCurve);
+        assert!(r.skipped.is_empty() && !r.at_snap_x);
+        near(r.points[0].px, 150.0, 2.5, "first");
+        near(r.points[20].px, 650.0, 2.5, "last");
+        let steps: Vec<f64> = r
+            .points
+            .windows(2)
+            .map(|w| (w[1].px - w[0].px).hypot(w[1].py - w[0].py))
+            .collect();
+        let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+        for s in &steps {
+            assert!((s - mean).abs() <= 0.3 * mean, "{s} vs {mean}: {steps:?}");
+        }
+        // The rise (px 300 to 320) is 300 px of the 780: it gets its share of the Points.
+        let on_rise = r
+            .points
+            .iter()
+            .filter(|pt| pt.px > 300.0 && pt.px < 320.0)
+            .count();
+        assert!(on_rise >= 6, "{on_rise} points on the rise");
+        assert!(
+            r.describe().contains("evenly spaced along the curve"),
+            "{}",
+            r.describe()
+        );
+        // Even in x, by contrast, leaves the rise nearly bare.
+        let by_x = trace(&img, &p, RED, TraceKind::Line, Some(21)).unwrap();
+        let bare = by_x
+            .points
+            .iter()
+            .filter(|pt| pt.px > 300.0 && pt.px < 320.0)
+            .count();
+        assert!(bare < on_rise, "{bare} vs {on_rise}");
+    }
+
+    #[test]
+    fn even_along_curve_never_walks_across_a_gap_too_wide_to_bridge() {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 330.0), RED, 1.5);
+        stroke(&mut img, &wave(500.0, 600.0), RED, 1.5);
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace_along(&img, &p, 15).unwrap();
+        assert_eq!(r.points.len(), 15, "{r:?}");
+        assert!(r.points.iter().all(|pt| pt.px < 332.5 || pt.px > 497.5));
+        near(r.points[0].px, 150.0, 2.5, "first");
+        near(r.points[14].px, 600.0, 2.5, "last");
+        let first = r.points.iter().filter(|pt| pt.px < 400.0).count();
+        assert!(first > 4 && first < 11, "{first} on the first stretch");
+    }
+
+    #[test]
+    fn even_along_curve_reads_across_the_gaps_of_a_dashed_line() {
+        let mut img = blank();
+        let mut from = 150.0;
+        while from < 650.0 {
+            stroke(&mut img, &wave(from, (from + 14.0).min(650.0)), RED, 1.5);
+            from += 22.0;
+        }
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace_along(&img, &p, 30).unwrap();
+        assert_eq!(r.points.len(), 30);
+        assert!(r.bridged > 0, "{r:?}");
+        near(r.points[29].px, 650.0, 2.5, "last");
+    }
+
+    #[test]
+    fn snap_x_values_override_the_line_sampling() {
+        let img = wave_image();
+        let p = project(AxisScale::Linear, &[1.0, 5.0]);
+        let r = trace_along(&img, &p, 11).unwrap();
+        assert!(r.at_snap_x);
+        assert_eq!(r.points.len(), 2);
+        near(r.points[0].px, 160.0, 0.05, "px");
+    }
+
+    /// An open circle of `radius` (centre line of its 1 px outline) in `colour`.
+    fn ring(img: &mut RgbaImage, cx: f64, cy: f64, radius: f64, colour: [u8; 3]) {
+        let outline: Vec<(f64, f64)> = (0..=64)
+            .map(|i| {
+                let a = 2.0 * PI * f64::from(i) / 64.0;
+                (cx + radius * a.cos(), cy + radius * a.sin())
+            })
+            .collect();
+        stroke(img, &outline, colour, 0.9);
+    }
+
+    /// The test curve of the falloff image: a plateau at y = 200 to px 400, a falloff of 7 px
+    /// per column down to y = 480 at px 440, then flat to px 470.
+    fn falloff_y(px: f64) -> f64 {
+        if px <= 400.0 {
+            200.0
+        } else if px <= 440.0 {
+            200.0 + 7.0 * (px - 400.0)
+        } else {
+            480.0
+        }
+    }
+
+    #[test]
+    fn a_falloff_through_same_colour_circles_is_traced_to_its_end() {
+        let mut img = blank();
+        let line = [
+            (150.0, 200.0),
+            (400.0, 200.0),
+            (440.0, 480.0),
+            (470.0, 480.0),
+        ];
+        stroke(&mut img, &line, BLUE, 1.0);
+        // Open circles of the same colour: on the plateau, one at the peak, one just above and
+        // one just below the line, and several down the falloff, some off the line.
+        let circles = [
+            (250.0, 200.0),
+            (330.0, 197.0),
+            (400.0, 200.0),
+            (402.0, 196.0),
+            (409.0, 266.0),
+            (416.0, 314.0),
+            (421.0, 350.0),
+            (426.0, 388.0),
+            (431.0, 420.0),
+            (435.0, 450.0),
+        ];
+        for (cx, cy) in circles {
+            ring(&mut img, cx, cy, 4.0, BLUE);
+        }
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace(&img, &p, BLUE, TraceKind::Line, Some(40)).unwrap();
+        assert_eq!(r.points.len(), 40, "{r:?}");
+        let (first, last) = (r.points[0], r.points[39]);
+        near(first.px, 150.0, 2.5, "first");
+        near(
+            last.px,
+            470.0,
+            2.5,
+            "the trace reaches the end of the curve",
+        );
+        near(last.py, 480.0, 1.5, "end y");
+        // Every read Point is on the line (circle arcs are up to 4 px off it).
+        for pt in &r.points {
+            near(pt.py, falloff_y(pt.px), 2.5, "on the line, not on a circle");
+        }
+        // The circles are matching structures left out of the curve, and said to be.
+        assert!(r.ignored > 0, "{r:?}");
+        // The falloff itself got Points.
+        assert!(
+            r.points
+                .iter()
+                .filter(|pt| pt.px > 405.0 && pt.px < 435.0)
+                .count()
+                >= 2,
+            "{r:?}"
+        );
+    }
+
     #[test]
     fn the_axes_are_never_traced_even_for_a_black_curve() {
         let mut img = blank();
@@ -1464,7 +1865,7 @@ mod tests {
                 &p,
                 colour,
                 TraceKind::Line,
-                Some(20),
+                (Some(20), LineSampling::EvenInX),
                 ColourMetric::Rgb,
                 80.0,
             )
@@ -1482,7 +1883,7 @@ mod tests {
                 &p,
                 colour,
                 TraceKind::Markers,
-                None,
+                (None, LineSampling::EvenInX),
                 ColourMetric::Rgb,
                 80.0,
             );
@@ -1601,7 +2002,16 @@ mod tests {
     fn a_tight_tolerance_still_finds_the_core_of_an_antialiased_line() {
         let img = wave_image();
         let p = project(AxisScale::Linear, &[5.0]);
-        let r = auto_trace(&img, &p, RED, TraceKind::Line, None, ColourMetric::Rgb, 8.0).unwrap();
+        let r = auto_trace(
+            &img,
+            &p,
+            RED,
+            TraceKind::Line,
+            (None, LineSampling::EvenInX),
+            ColourMetric::Rgb,
+            8.0,
+        )
+        .unwrap();
         near(r.points[0].py, wave_y(400.0), 1.0, "py");
         // Blue is nowhere near, even at a generous tolerance.
         let e = auto_trace(
@@ -1609,7 +2019,7 @@ mod tests {
             &p,
             BLUE,
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::Rgb,
             120.0,
         )
@@ -1653,7 +2063,7 @@ mod tests {
                 &p,
                 RED,
                 TraceKind::Line,
-                None,
+                (None, LineSampling::EvenInX),
                 ColourMetric::DeltaE,
                 bad,
             )
@@ -1685,7 +2095,7 @@ mod tests {
             &p,
             [0, 200, 0],
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::Rgb,
             DEFAULT_RGB_TOLERANCE,
         )
@@ -1754,7 +2164,7 @@ mod tests {
             &p,
             CYAN,
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::Rgb,
             DEFAULT_RGB_TOLERANCE,
         )
@@ -1786,7 +2196,7 @@ mod tests {
             &p,
             CYAN,
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::DeltaE,
             40.0,
         )
@@ -1799,7 +2209,16 @@ mod tests {
         let img = wave_image();
         let p = project(AxisScale::Linear, &[5.0]);
         for metric in [ColourMetric::DeltaE, ColourMetric::Rgb] {
-            let e = auto_trace(&img, &p, RED, TraceKind::Line, None, metric, -1.0).unwrap_err();
+            let e = auto_trace(
+                &img,
+                &p,
+                RED,
+                TraceKind::Line,
+                (None, LineSampling::EvenInX),
+                metric,
+                -1.0,
+            )
+            .unwrap_err();
             let text = e.to_string();
             assert!(
                 text.contains(metric.name())
@@ -2014,7 +2433,15 @@ mod tests {
     /// The x of each marker found with these zones (None: the search failed).
     fn marker_xs(img: &RgbaImage, p: &Project, zones: &[ZoneStamp]) -> Vec<f64> {
         let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
-        match auto_trace_with_zones(img, p, RED, TraceKind::Markers, None, settings, zones) {
+        match auto_trace_with_zones(
+            img,
+            p,
+            RED,
+            TraceKind::Markers,
+            (None, LineSampling::EvenInX),
+            settings,
+            zones,
+        ) {
             Ok(r) => r.points.iter().map(|pt| pt.px.round()).collect(),
             Err(TraceError::NothingMatched { .. }) => Vec::new(),
             Err(e) => panic!("{e}"),
@@ -2134,8 +2561,16 @@ mod tests {
         let p = project(AxisScale::Linear, &[]);
         let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
         let zone = [rect(ZoneMode::Include, 300.0, 0.0, 200.0, 600.0)];
-        let r = auto_trace_with_zones(&img, &p, RED, TraceKind::Line, Some(9), settings, &zone)
-            .unwrap();
+        let r = auto_trace_with_zones(
+            &img,
+            &p,
+            RED,
+            TraceKind::Line,
+            (Some(9), LineSampling::EvenInX),
+            settings,
+            &zone,
+        )
+        .unwrap();
         assert_eq!(r.points.len(), 9);
         for pt in &r.points {
             assert!((299.0..=501.0).contains(&pt.px), "{pt:?}");
@@ -2145,8 +2580,16 @@ mod tests {
         near(r.points[8].px, 500.0, 1.5, "last");
         // An exclusion cutting the line in two long pieces keeps the longer one.
         let cut = [rect(ZoneMode::Exclude, 560.0, 0.0, 200.0, 600.0)];
-        let r =
-            auto_trace_with_zones(&img, &p, RED, TraceKind::Line, Some(9), settings, &cut).unwrap();
+        let r = auto_trace_with_zones(
+            &img,
+            &p,
+            RED,
+            TraceKind::Line,
+            (Some(9), LineSampling::EvenInX),
+            settings,
+            &cut,
+        )
+        .unwrap();
         assert!(r.points.iter().all(|pt| pt.px <= 560.0), "{r:?}");
     }
 }

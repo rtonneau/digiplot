@@ -100,7 +100,7 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `add_points` | Append pixel points to a dataset. |
 | `move_point` | Move one point. |
 | `remove_point` | Remove one point. |
-| `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`; optional `metric` and `tolerance` (see Colour metric). |
+| `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`; optional `n`, `sampling` (see Line sampling), `metric` and `tolerance` (see Colour metric). |
 | `set_trace_settings` | Store a dataset's colour `metric` and `tolerance` with the Project (one undo step). |
 | `add_zone` | Add a trace zone stamp (`rect`, `circle` or `stroke`; `include`, `exclude` or `erase`) to a dataset (one undo step; see Trace zones). |
 | `clear_zones` | Remove all trace zone stamps of a dataset (one undo step). |
@@ -144,6 +144,24 @@ dataset saved without a metric reads as `delta_e`. A `tolerance` that an agent w
 RGB distance (the default was 60) is now a delta E: pass `"metric": "rgb"` with it to keep the old
 meaning. No Project stored a tolerance before, so no Project needs migrating. Error messages name
 the metric and its default.
+
+## Line sampling
+
+A `line` trace without `snap_x` metadata puts `n` points (default 20) on the curve. `sampling`
+chooses how they are spread:
+
+| `sampling` | Points | Notes |
+|---|---|---|
+| `along_curve` (default) | Evenly spaced along the traced curve (equal arc length in image pixels) | A steep stretch gets as many points as a flat one; the first and last points are the curve's ends. |
+| `even_x` | Evenly spaced in data x (log x on a log axis) | The spacing `auto_trace` used before. |
+
+With `snap_x` set, the line is sampled at those x values and `sampling` is ignored; so is it for
+`markers`.
+
+**Break from earlier versions.** A line trace now spreads its points along the curve by default,
+not evenly in x. Pass `"sampling": "even_x"` to get the old spacing. The window has the same choice
+(the Line sampling list beside N in the Trace control, and its default in Settings, stored as
+`trace_sampling` in `settings.json`).
 
 ## Trace zones
 

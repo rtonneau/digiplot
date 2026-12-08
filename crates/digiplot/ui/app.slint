@@ -752,6 +752,8 @@ export component AppWindow inherits Window {
     // Trace control: kind (0 Line, 1 Markers) and N (empty: the default).
     in-out property <int> trace-kind;
     in-out property <string> trace-n: "20";
+    in-out property <int> trace-sampling;
+    in property <[string]> trace-samplings: ["Along curve", "Even in x"];
     in property <[string]> trace-kinds: ["Line", "Markers"];
     // Colour metric of the active Dataset (0 ΔE, 1 RGB) and its tolerance, whose slider range
     // follows the metric. Stored on the Dataset.
@@ -765,6 +767,7 @@ export component AppWindow inherits Window {
     in property <float> settings-trace-max: 100;
     in-out property <int> settings-trace-kind;
     in-out property <string> settings-trace-n;
+    in-out property <int> settings-trace-sampling;
     in property <string> points-title;
     in property <[PointItem]> points;
     in property <bool> has-selection;
@@ -847,13 +850,14 @@ export component AppWindow inherits Window {
     callback colour-image(index: int);
     callback colour-hex-commit(text: string);
     callback eyedropper();
-    callback trace(kind: int, n: string);
+    callback trace(kind: int, n: string, sampling: int);
     callback trace-metric-set(index: int);
     callback trace-tolerance-set(value: float);
     callback settings-set-trace-metric(index: int);
     callback settings-set-trace-tolerance(value: float);
     callback settings-set-trace-kind(index: int);
     callback settings-set-trace-n(text: string);
+    callback settings-set-trace-sampling(index: int);
     callback point-select(pick: int);
     callback point-delete();
     callback meta-commit(field: string, text: string);
@@ -1391,13 +1395,19 @@ export component AppWindow inherits Window {
                                         text <=> root.trace-n;
                                         placeholder-text: "N";
                                         enabled: root.has-dataset;
-                                        accepted(t) => { root.trace(root.trace-kind, t); canvas.take-focus(); }
+                                        accepted(t) => { root.trace(root.trace-kind, t, root.trace-sampling); canvas.take-focus(); }
                                     }
                                     Button {
                                         text: "Trace";
                                         enabled: root.has-dataset;
-                                        clicked => { root.trace(root.trace-kind, root.trace-n); canvas.take-focus(); }
+                                        clicked => { root.trace(root.trace-kind, root.trace-n, root.trace-sampling); canvas.take-focus(); }
                                     }
+                                }
+                                Hint { text: "Line sampling: how a line's N Points are spread"; }
+                                ComboBox {
+                                    model: root.trace-samplings;
+                                    current-index <=> root.trace-sampling;
+                                    enabled: root.has-dataset;
                                 }
                                 HorizontalLayout {
                                     spacing: 4px;
@@ -1983,6 +1993,18 @@ export component AppWindow inherits Window {
                         text <=> root.settings-trace-n;
                         placeholder-text: "N";
                         accepted(t) => { root.settings-set-trace-n(t); }
+                    }
+                }
+                Text {
+                    text: "Line sampling";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in root.trace-samplings: Button {
+                        text: label;
+                        primary: root.settings-trace-sampling == index;
+                        clicked => { root.settings-set-trace-sampling(index); }
                     }
                 }
                 Text {

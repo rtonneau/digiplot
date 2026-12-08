@@ -514,6 +514,7 @@ mod tests {
                     metric: None,
                     tolerance: None,
                     replace: true,
+                    sampling: digiplot_core::LineSampling::default(),
                 },
             )
         };
@@ -580,6 +581,7 @@ mod tests {
                     metric: None,
                     tolerance: None,
                     replace: false,
+                    sampling: digiplot_core::LineSampling::default(),
                 },
             )
             .unwrap();

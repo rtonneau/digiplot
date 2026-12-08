@@ -1,0 +1,211 @@
+{
+  "session_id": "2026-12-08__auto-trace-stops-before-end-of-curve",
+  "feature_name": "auto-trace stops before end of curve",
+  "scratch_dir": ".scratch/tests/2026-12-08__auto-trace-stops-before-end-of-curve",
+  "created_at": "2026-12-08T11:19:47.365Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-08T11:19:47.365Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ],
+      "detail": {
+        "kind": "issue"
+      }
+    },
+    {
+      "at": "2026-12-08T11:34:07.484Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-08T11:34:31.508Z",
+      "event": "issue_created",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ],
+      "detail": {
+        "number": 3,
+        "url": "https://github.com/rtonneau/digiplot/issues/3"
+      }
+    },
+    {
+      "at": "2026-12-08T11:34:31.517Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T11:34:34.029Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T11:35:07.034Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "fix/auto-trace-through-markers",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-08T11:35:07.061Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-best-path-curve-search.md",
+        "02-plan/tickets/02-line-sampling-core.md",
+        "02-plan/tickets/03-line-sampling-ui-and-mcp.md"
+      ],
+      "detail": {
+        "tickets": 3
+      }
+    },
+    {
+      "at": "2026-12-08T11:35:13.148Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-best-path-curve-search.md",
+        "03-implement/01-best-path-curve-search/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-best-path-curve-search"
+      }
+    },
+    {
+      "at": "2026-12-08T11:44:22.030Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-best-path-curve-search/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-best-path-curve-search",
+        "commit": "3da5efa"
+      }
+    },
+    {
+      "at": "2026-12-08T11:44:26.729Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-line-sampling-core.md",
+        "03-implement/02-line-sampling-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-line-sampling-core"
+      }
+    },
+    {
+      "at": "2026-12-08T11:48:59.170Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-line-sampling-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-line-sampling-core",
+        "commit": "ba27f4a"
+      }
+    },
+    {
+      "at": "2026-12-08T11:49:03.593Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-line-sampling-ui-and-mcp.md",
+        "03-implement/03-line-sampling-ui-and-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-line-sampling-ui-and-mcp"
+      }
+    },
+    {
+      "at": "2026-12-08T11:52:24.056Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/03-line-sampling-ui-and-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-line-sampling-ui-and-mcp",
+        "commit": "578c215"
+      }
+    },
+    {
+      "at": "2026-12-08T11:52:31.346Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-08T11:52:40.611Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/4"
+      }
+    },
+    {
+      "at": "2026-12-08T11:52:34.030Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T11:52:43.081Z",
+      "event": "scratch_cleaned",
+      "phase": "finished",
+      "detail": {
+        "policy": "build-artifacts",
+        "removed": [
+          ".scratch/tests/2026-12-08__auto-trace-stops-before-end-of-curve/target"
+        ],
+        "freedBytes": 6118307853
+      }
+    }
+  ],
+  "kind": "issue",
+  "current_phase": "finished",
+  "issue": {
+    "number": 3,
+    "url": "https://github.com/rtonneau/digiplot/issues/3",
+    "created_at": "2026-12-08T11:34:31.508Z"
+  },
+  "git": {
+    "branch": "fix/auto-trace-through-markers",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-08T11:35:07.034Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/4"
+  },
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 2,
+    "path": ".work/changelog/2026-12-08__auto-trace-stops-before-end-of-curve.md",
+    "written_at": "2026-12-08T11:52:31.340Z"
+  },
+  "finished_at": "2026-12-08T11:52:34.030Z"
+}
