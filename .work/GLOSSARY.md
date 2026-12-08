@@ -20,8 +20,24 @@ _Avoid_: the other words people use for it
 ## Language
 
 **Project**:
-A folder `<name>.digiplot/` holding `project.json`, a copy of the source image, and the exports: the unit of work that is saved and reopened.
+A folder `<name>.digiplot/` holding `project.json` (the shared metadata and the list of Figures) and one subfolder per Figure: the unit of work that is saved, reopened and shown in one Tab.
 _Avoid_: document, session, workspace
+
+**Figure**:
+One plot image inside a Project, in its own subfolder under `figures/`, with its own Crop region, Calibration, Datasets, metadata and Export; a format-1 Project opens as a one-Figure Project.
+_Avoid_: plot, page, image (for the stored object)
+
+**Draft**:
+A Project not saved by the user yet, kept in `%LOCALAPPDATA%\digiplot\drafts\` and written on every change; its first Save moves and renames it where the user chooses.
+_Avoid_: untitled, temp project, autosave
+
+**Shared metadata**:
+The Project-level metadata defaults (Paper, Source, Record type, X condition, X unit, Y unit) copied into each new Figure, which then owns its copy.
+_Avoid_: global metadata, inherited metadata
+
+**Shared origin**:
+A per-Figure Calibration setting where X1 and Y1 share one pixel position (often the plot origin) but keep their own typed values, so a Calibration run takes three clicks.
+_Avoid_: origin point, merged X1/Y1
 
 **Crop region**:
 A rectangle on the source image that limits the view and the Overlay; every pixel coordinate stays in the full image's space.

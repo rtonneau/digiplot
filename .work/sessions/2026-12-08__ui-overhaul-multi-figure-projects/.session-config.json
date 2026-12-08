@@ -1,0 +1,81 @@
+{
+  "session_id": "2026-12-08__ui-overhaul-multi-figure-projects",
+  "feature_name": "ui-overhaul-multi-figure-projects",
+  "scratch_dir": ".scratch/tests/2026-12-08__ui-overhaul-multi-figure-projects",
+  "created_at": "2026-12-08T15:00:32.167Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-08T15:00:32.167Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T15:12:03.715Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T15:12:03.842Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T15:16:43.468Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-08T15:16:43.819Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/multi-figure-projects-ui-overhaul",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-08T15:16:43.881Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-figure-project-split.md",
+        "02-plan/tickets/02-project-format-2-and-migration.md",
+        "02-plan/tickets/03-figure-and-shared-metadata-operations.md",
+        "02-plan/tickets/04-csv-and-export-all.md",
+        "02-plan/tickets/05-pointer-readout-and-bug-report.md",
+        "02-plan/tickets/06-side-toolbar-and-panels.md",
+        "02-plan/tickets/07-project-panel-tree.md",
+        "02-plan/tickets/08-figure-management-and-shared-metadata-ui.md",
+        "02-plan/tickets/09-shared-origin.md",
+        "02-plan/tickets/10-drafts.md",
+        "02-plan/tickets/11-mcp-multi-figure.md"
+      ],
+      "detail": {
+        "tickets": 11
+      }
+    }
+  ],
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/multi-figure-projects-ui-overhaul",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-08T15:16:43.819Z",
+    "pr_url": null
+  }
+}
