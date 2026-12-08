@@ -268,17 +268,19 @@ fn save(s: &mut Session) -> Handled {
             }
         }
         Err(IoError::ChangedOnDisk(_)) if project != s.saved => Handled::error(format!(
-            "refused: project.json in `{}` changed on disk since the window opened or last saved \
-             it (another program wrote it, perhaps digiplot-mcp in Headless mode). Nothing was \
-             saved, and the window keeps its unsaved changes. Ask the user which version to \
-             keep: saving from the window asks them whether to overwrite the file.",
+            "refused: the Project files in `{}` (project.json or a figure.json) changed on disk \
+             since the window opened or last saved them (another program wrote them, perhaps \
+             digiplot-mcp in Headless mode). Nothing was saved, and the window keeps its unsaved \
+             changes. Ask the user which version to keep: saving from the window asks them \
+             whether to overwrite the files.",
             folder.display()
         )),
         Err(IoError::ChangedOnDisk(_)) => Handled::error(format!(
-            "refused: project.json in `{}` changed on disk since the window opened or last saved \
-             it (another program wrote it, perhaps digiplot-mcp in Headless mode), and the \
-             window has no unsaved changes. Nothing was saved. Call open_project on the same \
-             folder to reload the newer file into the window.",
+            "refused: the Project files in `{}` (project.json or a figure.json) changed on disk \
+             since the window opened or last saved them (another program wrote them, perhaps \
+             digiplot-mcp in Headless mode), and the window has no unsaved changes. Nothing was \
+             saved. Call open_project on the same folder to reload the newer files into the \
+             window.",
             folder.display()
         )),
         Err(e) => Handled::error(format!(
@@ -289,7 +291,7 @@ fn save(s: &mut Session) -> Handled {
 }
 
 fn export(s: &Session) -> Handled {
-    match Exported::write(s.figure(), &absolute(s.folder())) {
+    match Exported::write(s.figure(), &absolute(&s.figure_folder())) {
         Ok(exported) => Handled {
             status: Some(format!("Agent exported {}.", exported.export.display())),
             reply: Reply::Exported(exported),
@@ -300,7 +302,7 @@ fn export(s: &Session) -> Handled {
 }
 
 /// Open a Project folder as the user's Open does (see the module docs). A Project that is open
-/// already is not read again, unless `project.json` changed on disk since and the tab has no
+/// already is not read again, unless its files changed on disk since and the tab has no
 /// unsaved changes: then the tab is reloaded as it is on disk, its undo history dropped.
 fn open_project(tabs: &mut Tabs, folder: &Path) -> Handled {
     let mut note = None;
@@ -324,7 +326,7 @@ fn open_project(tabs: &mut Tabs, folder: &Path) -> Handled {
             ),
             (true, true) => Some(
                 "this Project is already open in the window, with unsaved changes, and \
-                 project.json also changed on disk since (another writer): the window keeps \
+                 its files also changed on disk since (another writer): the window keeps \
                  its version; the save tool is refused, and the user's Save asks before \
                  overwriting",
             ),
@@ -345,7 +347,7 @@ fn open_project(tabs: &mut Tabs, folder: &Path) -> Handled {
             };
         }
         note = Some(
-            "project.json had changed on disk: reloaded as it is now; the window's undo \
+            "the Project files had changed on disk: reloaded as they are now; the window's undo \
              history of it is dropped"
                 .to_string(),
         );

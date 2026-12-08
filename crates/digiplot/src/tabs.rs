@@ -43,9 +43,8 @@ impl Session {
     /// A Project as opened or created, with the image of its first Figure decoded.
     pub fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
         let active_figure = 0;
-        let image = project.figures[active_figure]
-            .load_image(file.folder())?
-            .to_rgba8();
+        let figure = &project.figures[active_figure];
+        let image = figure.load_image(&file.figure_folder(figure))?.to_rgba8();
         let (w, h) = image.dimensions();
         Ok(Self {
             file,
@@ -72,6 +71,12 @@ impl Session {
     /// The Figure the tab shows and edits (see [`Session::active_figure`]).
     pub fn figure(&self) -> &Figure {
         &self.history.project().figures[self.active_figure]
+    }
+
+    /// The folder of the Figure the tab shows: where its image copy is and its Exports go
+    /// (`figures/<slug>/`, or the Project folder until a save migrates a format-1 folder).
+    pub fn figure_folder(&self) -> PathBuf {
+        self.file.figure_folder(self.figure())
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -529,6 +534,40 @@ mod tests {
             .edit_figure(0, |f| f.add_dataset("OH").map(|_| ()))
             .unwrap();
         assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn a_format_1_project_shows_its_image_and_exports_into_its_figure_folder_once_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("old.digiplot");
+        std::fs::create_dir(&folder).unwrap();
+        RgbaImage::from_raw(8, 6, vec![255u8; 8 * 6 * 4])
+            .unwrap()
+            .save(folder.join("image.png"))
+            .unwrap();
+        let v1 = r#"{"format_version": 1, "name": "old", "image_file": "image.png",
+                     "image_width": 8, "image_height": 6}"#;
+        std::fs::write(folder.join("project.json"), v1).unwrap();
+
+        // Format 1: the image and the Exports are in the Project folder itself.
+        let (file, project) = ProjectFile::open(&folder).unwrap();
+        let mut session = Session::new(file, project).unwrap();
+        assert_eq!(session.image.dimensions(), (8, 6));
+        assert_eq!(session.figure_folder(), folder);
+
+        // The user's Save migrates it: the Figure folder is `figures/<slug>/` from then on.
+        make_dirty(&mut session);
+        let project = session.project().clone();
+        session.file.save_checked(&project).unwrap();
+        session.saved = project;
+        assert!(!session.is_dirty() && !session.is_stale().unwrap());
+        let figure_folder = folder.join("figures").join("old");
+        assert_eq!(session.figure_folder(), figure_folder);
+        assert!(figure_folder.join("image.png").is_file());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("project.v1.json")).unwrap(),
+            v1
+        );
     }
 
     #[test]

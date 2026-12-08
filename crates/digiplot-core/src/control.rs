@@ -183,7 +183,8 @@ pub struct Exported {
 }
 
 impl Exported {
-    /// Write the Export and the Overlay of `figure` into its `folder`.
+    /// Write the Export and the Overlay of `figure` into its `folder` (the Figure's folder, see
+    /// [`crate::ProjectFile::figure_folder`]).
     pub fn write(figure: &Figure, folder: &Path) -> Result<Self, String> {
         let export = save_export(figure, folder).map_err(|e| e.to_string())?;
         let overlay =
@@ -1329,8 +1330,9 @@ mod tests {
         image::RgbaImage::from_pixel(60, 40, image::Rgba([255, 255, 255, 255]))
             .save(&image_path)
             .unwrap();
-        let (mut project, folder) = Project::create(&image_path, dir.path()).unwrap();
+        let (mut project, project_folder) = Project::create(&image_path, dir.path()).unwrap();
         let figure = &mut project.figures[0];
+        let folder = figure.folder(&project_folder);
         let image = figure.load_image(&folder).unwrap().to_rgba8();
         let view = View::render(figure, &image, ViewRequest::default()).unwrap();
         assert_eq!(&view.png[1..4], b"PNG");

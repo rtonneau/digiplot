@@ -229,7 +229,8 @@ fn compose_with_band(figure: &Figure, area: &RgbaImage) -> RgbaImage {
     out
 }
 
-/// Render the Overlay of the Figure saved in `folder` and write it there as
+/// Render the Overlay of the Figure whose folder (holding its image copy, see
+/// [`crate::ProjectFile::figure_folder`]) is `folder` and write it there as
 /// [`overlay_file_name`], replacing an earlier one; returns its path.
 pub fn save_overlay(figure: &Figure, folder: &Path) -> Result<PathBuf, IoError> {
     let image = figure.load_image(folder)?.to_rgba8();
@@ -558,14 +559,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("fig.png");
         grey(300, 220).save(&src).unwrap();
-        let (mut project, folder) = Project::create(&src, dir.path()).unwrap();
+        let (mut project, project_folder) = Project::create(&src, dir.path()).unwrap();
         let q = figure();
         let p = &mut project.figures[0];
+        let folder = p.folder(&project_folder);
         p.calibration = q.calibration;
         p.datasets = q.datasets;
         p.metadata.figure = Some("Fig. 7".into());
         let path = save_overlay(p, &folder).unwrap();
-        assert_eq!(path, folder.join("fig-7.overlay.png"));
+        assert_eq!(path, project_folder.join("figures/fig/fig-7.overlay.png"));
         let first = fs::read(&path).unwrap();
         save_overlay(p, &folder).unwrap();
         assert_eq!(first, fs::read(&path).unwrap());

@@ -52,6 +52,32 @@ give the same values.
 To stay importable without any LiterArthur change, digiplot's first export target is exactly
 this subset (a real WPD-shaped `axesColl` entry is the safe choice).
 
+## Where digiplot writes the Export
+
+Since 2026-12-08 a Project holds several Figures, one per plot image of a paper. Its folder is
+format 2 (`.work/adr/0008-project-format-2-figure-subfolders.md`):
+
+```text
+<name>.digiplot/
+  project.json              the Project: name, Shared metadata, the Figures in order
+  figures/<slug>/           one folder per Figure
+    figure.json             its Crop region, Calibration, Datasets and Metadata
+    image.png | image.jpg   its image copy
+    <export>.json           its Export: the WPD JSON above
+    <export>.overlay.png    its Overlay: the verification evidence
+```
+
+- The Export is still one file per Figure, and it is unchanged: the same WPD subset, the same
+  bytes for the same Figure, and the same name (`<export>` is the slug of the metadata figure
+  name, else of the Figure). Only its folder moved, from the Project folder to
+  `figures/<slug>/`. The `literarthur digitise` line digiplot prints carries the new path.
+- LiterArthur reads only the Export, never `project.json` or `figure.json`.
+- A format-1 folder (one image, its Export beside `project.json`) opens as a Project of one
+  Figure and is migrated at its next save: its Exports move into `figures/<slug>/` unchanged, and
+  its old `project.json` stays as `project.v1.json`. Exporting it again gives the same bytes.
+- An Export is never named `figure` or `project` (it would overwrite `figure.json`, or the
+  `project.json` of a format-1 folder): such a name gets `-export` added (`figure-export.json`).
+
 ## What digiplot should provide for the base
 
 - **Input:** a page image (the PNG of `literarthur page --png`), or an image file; crop to the

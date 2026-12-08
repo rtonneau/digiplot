@@ -264,7 +264,7 @@ impl From<CalibrationError> for ProjectError {
 /// unit, Y unit). A Figure copies it and then owns its copy: a later edit here does not reach the
 /// Figures already made.
 ///
-/// Format 1 has no place for it, so it is not written to disk yet and reads back empty.
+/// It is saved in `project.json` (format 2); a format-1 file has none, so it reads back empty.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SharedMetadata {
@@ -347,11 +347,11 @@ impl DerefMut for Project {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Figure {
     /// The Figure's name in file names: lower-case ASCII letters, digits and `-` (see
-    /// [`crate::export::slug`]). The Export and Overlay are named after it when the metadata
-    /// names no figure.
+    /// [`crate::export::slug`]), unique in the Project. It names the Figure's folder
+    /// (`figures/<slug>/`), and the Export and Overlay when the metadata names no figure.
     #[serde(default)]
     pub slug: String,
-    /// Fixed name of the image copy inside the Project folder (`image.png` or `image.jpg`);
+    /// Fixed name of the image copy inside the Figure's folder (`image.png` or `image.jpg`);
     /// empty for a Figure not yet created on disk.
     #[serde(default)]
     pub image_file: String,

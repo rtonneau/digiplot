@@ -10,8 +10,9 @@
 //!
 //! [`Operation`] is the vocabulary an agent changes a Figure with, applied to a [`History`] by
 //! [`apply`] (one undo step each); [`ProjectState`] summarises a Figure for it, and
-//! [`ProjectFile`] guards `project.json` against a second writer. [`detect_axes`] finds the plot's
-//! axis lines and tick pixels (candidates for the Calibration, which it never sets), and
+//! [`ProjectFile`] guards the Project files (`project.json` and each Figure's `figure.json`)
+//! against a second writer and knows where each Figure's files are. [`detect_axes`] finds the
+//! plot's axis lines and tick pixels (candidates for the Calibration, which it never sets), and
 //! [`auto_trace`] finds a curve or marker symbols of a colour (the `auto_trace` Operation, which
 //! needs the source image: [`apply_with_image`]). [`control`] is the Control port protocol by
 //! which `digiplot-mcp --connect` drives a window started with `digiplot --control` (Live mode).

@@ -323,6 +323,9 @@ fn digitises_a_synthetic_plot_over_stdio() {
     let folder = PathBuf::from(info["folder"].as_str().expect("folder"));
     assert!(folder.ends_with("fig2.digiplot"), "{info}");
     assert!(folder.join("project.json").is_file());
+    // Format 2: the Figure's work is in its own file.
+    let figure_json = folder.join("figures").join("fig2").join("figure.json");
+    assert!(figure_json.is_file());
     assert_eq!(
         (info["image_width"].clone(), info["image_height"].clone()),
         (json!(400), json!(300))
@@ -385,7 +388,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
         .json();
     assert_eq!(o["dataset"], 0);
     // Saved at once.
-    let on_disk = read_json(&folder.join("project.json"));
+    let on_disk = read_json(&figure_json);
     assert_eq!(on_disk["datasets"][0]["name"], "OH");
 
     // A badly shaped argument gets a hint, not serde's untagged-enum text.
@@ -410,7 +413,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
     // The colour metric: ΔE unless said otherwise, stored per dataset by set_trace_settings
     // (saved at once), and taken by auto_trace as `metric`. The Export does not carry it.
     assert!(
-        read_json(&folder.join("project.json"))["datasets"][0]
+        read_json(&figure_json)["datasets"][0]
             .get("metric")
             .is_none(),
         "a dataset without settings stores none"
@@ -425,7 +428,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
         o["message"].as_str().unwrap().contains("metric `rgb`"),
         "{o}"
     );
-    let on_disk = read_json(&folder.join("project.json"));
+    let on_disk = read_json(&figure_json);
     assert_eq!(on_disk["datasets"][0]["metric"], "rgb");
     assert_eq!(on_disk["datasets"][0]["tolerance"], 60.0);
     let err = c.call("set_trace_settings", json!({"dataset": "OH"}));
@@ -458,14 +461,11 @@ fn digitises_a_synthetic_plot_over_stdio() {
         json!({"dataset": "OH", "metric": "delta_e"}),
     )
     .json();
-    assert_eq!(
-        read_json(&folder.join("project.json"))["datasets"][0]["tolerance"],
-        10.0
-    );
+    assert_eq!(read_json(&figure_json)["datasets"][0]["tolerance"], 10.0);
 
     // Trace zones: stamps stored per dataset (saved at once), limiting auto_trace, drawn by view.
     assert!(
-        read_json(&folder.join("project.json"))["datasets"][0]
+        read_json(&figure_json)["datasets"][0]
             .get("zones")
             .is_none(),
         "a dataset without zones stores none"
@@ -496,7 +496,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
         o["message"].as_str().unwrap().contains("1 zone stamps"),
         "{o}"
     );
-    let zones = read_json(&folder.join("project.json"))["datasets"][0]["zones"].clone();
+    let zones = read_json(&figure_json)["datasets"][0]["zones"].clone();
     assert_eq!(
         zones,
         json!([{"mode": "include",
@@ -586,7 +586,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
         "{o}"
     );
     assert!(
-        read_json(&folder.join("project.json"))["datasets"][0]
+        read_json(&figure_json)["datasets"][0]
             .get("zones")
             .is_none()
     );
@@ -618,8 +618,10 @@ fn digitises_a_synthetic_plot_over_stdio() {
     let exported = c.call("export", json!({})).json();
     let export = PathBuf::from(exported["export"].as_str().expect("export path"));
     let overlay = PathBuf::from(exported["overlay"].as_str().expect("overlay path"));
-    assert_eq!(export, folder.join("fig-2.json"));
-    assert_eq!(overlay, folder.join("fig-2.overlay.png"));
+    // Into the Figure's folder, beside its figure.json.
+    let figure_folder = figure_json.parent().unwrap();
+    assert_eq!(export, figure_folder.join("fig-2.json"));
+    assert_eq!(overlay, figure_folder.join("fig-2.overlay.png"));
     assert!(overlay.is_file());
     let line = exported["digitise_command"].as_str().unwrap();
     assert!(
@@ -662,15 +664,9 @@ fn digitises_a_synthetic_plot_over_stdio() {
     // undo and redo are saved at once.
     let step = c.call("undo", json!({})).json();
     assert_eq!(step["can_redo"], true);
-    assert_eq!(
-        read_json(&folder.join("project.json"))["metadata"]["paper"],
-        Value::Null
-    );
+    assert_eq!(read_json(&figure_json)["metadata"]["paper"], Value::Null);
     c.call("redo", json!({})).json();
-    assert_eq!(
-        read_json(&folder.join("project.json"))["metadata"]["paper"],
-        "Doe_2020"
-    );
+    assert_eq!(read_json(&figure_json)["metadata"]["paper"], "Doe_2020");
 
     // Two-writer guard: the window (here: this test) rewrites project.json.
     let theirs = std::fs::read_to_string(folder.join("project.json")).unwrap() + "\n";
@@ -709,7 +705,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
     )
     .json();
     assert_eq!(
-        read_json(&folder.join("project.json"))["datasets"][0]["points"]
+        read_json(&figure_json)["datasets"][0]["points"]
             .as_array()
             .map(Vec::len),
         Some(13)

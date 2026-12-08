@@ -1,10 +1,11 @@
 //! Headless mode: the tools work on Project folders, with no window (ADR 0005).
 //!
 //! [`Headless`] keeps every Project it opened with a [`History`] (undo and redo last as long as
-//! the server) and the decoded image, and one of them is current. Every change is saved to
-//! `project.json` at once through the two-writer guard ([`ProjectFile::save_checked`]); when the
-//! file changed on disk (the Project is probably open in the digiplot window), the change is
-//! refused and rolled back, and the message names Live mode as the way to work on it.
+//! the server) and the decoded image, and one of them is current. Every change is saved to the
+//! Project files at once through the two-writer guard ([`ProjectFile::save_checked`]), so a
+//! format-1 folder is migrated to format 2 at its first change; when the files changed on disk
+//! (the Project is probably open in the digiplot window), the change is refused and rolled back,
+//! and the message names Live mode as the way to work on it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,15 +45,38 @@ impl Session {
         Ok(ProjectInfo { note, ..info })
     }
 
-    /// Save after a change; on failure put `before` back, so memory and disk agree.
+    /// Save after a change. On failure the change is undone here (`before` comes back), and when
+    /// the failed save had written part of the Project files (one Figure's `figure.json` but not
+    /// `project.json`, say), the version from before the change is written back over them, so
+    /// memory and disk agree. The message says whether they do.
     fn save_or_roll_back(&mut self, before: History) -> ExecResult<()> {
-        match self.file.save_checked(self.history.project()) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.history = before;
-                Err(refusal(e))
-            }
+        let stamp = self.file.stamp();
+        let Err(e) = self.file.save_checked(self.history.project()) else {
+            return Ok(());
+        };
+        self.history = before;
+        if self.file.stamp() == stamp {
+            // Nothing the two-writer guard looks at was written.
+            return Err(match e {
+                IoError::ChangedOnDisk(_) => refusal(e),
+                other => format!("could not save the Project files, nothing was changed: {other}"),
+            });
         }
+        let project = self.history.project();
+        let put_back =
+            self.file.save_checked(project).is_ok() || self.file.holds(project).unwrap_or(false);
+        Err(if put_back {
+            format!(
+                "could not save the Project files ({e}); the files it had written in part were \
+                 put back, so nothing was changed"
+            )
+        } else {
+            format!(
+                "could not save the Project files ({e}), nor put back the files it had written in \
+                 part: the folder may hold part of this change, which this server undid. The next \
+                 change or save writes this server's version over it"
+            )
+        })
     }
 }
 
@@ -61,15 +85,16 @@ impl Session {
 fn refusal(e: IoError) -> String {
     match e {
         IoError::ChangedOnDisk(folder) => format!(
-            "refused: project.json in `{}` changed on disk since this server opened or last saved \
-             it, so the Project is probably open in the digiplot window (or another program \
-             wrote it). Nothing was changed or saved here. To work on a Project open in the \
-             window, use Live mode: start the window with `digiplot --control 7994` and this \
-             server with `digiplot-mcp --connect 7994`. Or call open_project on the folder again \
-             to reload it as it is on disk now (this server's undo history for it is dropped).",
+            "refused: the Project files in `{}` (project.json or a figure.json) changed on disk \
+             since this server opened or last saved them, so the Project is probably open in the \
+             digiplot window (or another program wrote it). Nothing was changed or saved here. \
+             To work on a Project open in the window, use Live mode: start the window with \
+             `digiplot --control 7994` and this server with `digiplot-mcp --connect 7994`. Or \
+             call open_project on the folder again to reload it as it is on disk now (this \
+             server's undo history for it is dropped).",
             folder.display()
         ),
-        other => format!("could not save project.json, nothing was changed: {other}"),
+        other => format!("could not save the Project files: {other}"),
     }
 }
 
@@ -95,10 +120,9 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 fn load(file: ProjectFile, project: digiplot_core::Project) -> ExecResult<Session> {
-    let image = project
-        .figure(FIGURE)
-        .map_err(|e| e.to_string())?
-        .load_image(file.folder())
+    let figure = project.figure(FIGURE).map_err(|e| e.to_string())?;
+    let image = figure
+        .load_image(&file.figure_folder(figure))
         .map_err(|e| e.to_string())?
         .to_rgba8();
     Ok(Session {
@@ -173,7 +197,7 @@ impl Executor for Headless {
         if let Some(open) = self.sessions.get(&key) {
             let changed = open.file.changed_on_disk().map_err(|e| e.to_string())?;
             if !changed {
-                let note = "this Project was already open here and project.json is unchanged on \
+                let note = "this Project was already open here and its files are unchanged on \
                             disk: it is current again, with its undo history"
                     .to_string();
                 let info = open.info(Some(note))?;
@@ -185,8 +209,8 @@ impl Executor for Headless {
         let (file, project) = ProjectFile::open(&folder).map_err(|e| e.to_string())?;
         let session = load(file, project)?;
         let note = reloaded.then(|| {
-            "project.json had changed on disk: reloaded as it is now; the earlier undo history \
-             of this Project is dropped"
+            "the Project files had changed on disk: reloaded as they are now; the earlier undo \
+             history of this Project is dropped"
                 .to_string()
         });
         self.make_current(key, session, note)
@@ -295,7 +319,8 @@ impl Executor for Headless {
                 s.file.folder().to_path_buf(),
             )));
         }
-        Exported::write(s.figure()?, s.file.folder())
+        let figure = s.figure()?;
+        Exported::write(figure, &s.file.figure_folder(figure))
     }
 }
 
@@ -572,6 +597,127 @@ mod tests {
         h.apply(None, Operation::ClearZones { dataset: 0.into() })
             .unwrap();
         assert!(on_disk(&folder).figures[0].datasets[0].zones.is_empty());
+    }
+
+    #[test]
+    fn a_save_that_fails_half_way_is_put_back_so_memory_and_disk_agree() {
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        let folder = h.new_project(&img, dir.path()).unwrap().folder;
+        add(&mut h, "OH").unwrap();
+        let figure_json = folder.join("figures/fig/figure.json");
+        let saved = std::fs::read(&figure_json).unwrap();
+
+        // project.json cannot be replaced (a folder takes its temp file's name), but figure.json
+        // can: a save writes the Figure's file, then fails.
+        let blocker = folder.join("project.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let err = add(&mut h, "H2O2").unwrap_err();
+        assert!(
+            err.contains("put back") && err.contains("nothing was changed"),
+            "{err}"
+        );
+        // Memory and disk both hold the Project from before the change.
+        let state = h.state(None).unwrap().state;
+        assert_eq!(state.datasets.len(), 1);
+        assert!(state.can_undo && !state.can_redo);
+        assert_eq!(std::fs::read(&figure_json).unwrap(), saved);
+        assert_eq!(on_disk(&folder).figures[0].datasets.len(), 1);
+        // The server's own writes are no other writer's: once a save can go through, the next
+        // change is saved.
+        std::fs::remove_dir(&blocker).unwrap();
+        add(&mut h, "H2O2").unwrap();
+        assert_eq!(on_disk(&folder).figures[0].datasets.len(), 2);
+
+        // A save that fails before writing anything says so too.
+        std::fs::create_dir(folder.join("figures/fig/figure.json.tmp")).unwrap();
+        let err = add(&mut h, "HO2").unwrap_err();
+        assert!(
+            err.contains("nothing was changed") && !err.contains("put back"),
+            "{err}"
+        );
+        assert_eq!(h.state(None).unwrap().state.datasets.len(), 2);
+        assert_eq!(on_disk(&folder).figures[0].datasets.len(), 2);
+    }
+
+    /// The names in `folder`, sorted.
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_format_1_folder_opened_headless_is_migrated_at_its_first_change() {
+        let (dir, img) = image();
+        // A format-1 folder, as an older digiplot left it.
+        let folder = dir.path().join("old.digiplot");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::copy(&img, folder.join("image.png")).unwrap();
+        let v1 = r#"{"format_version": 1, "name": "old", "image_file": "image.png",
+                     "image_width": 200, "image_height": 100}"#;
+        std::fs::write(folder.join("project.json"), v1).unwrap();
+
+        // Opening it, looking at it and a refused export write nothing.
+        let mut h = Headless::new();
+        let info = h.open_project(&folder).unwrap();
+        assert_eq!(info.state.image_width, 200);
+        h.view(ViewRequest::default()).unwrap();
+        assert!(h.export(None).unwrap_err().contains("cannot export"));
+        assert_eq!(names(&folder), ["image.png", "project.json"]);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("project.json")).unwrap(),
+            v1
+        );
+
+        // The first change is saved at once, so it migrates the folder to format 2.
+        add(&mut h, "OH").unwrap();
+        assert_eq!(
+            names(&folder),
+            ["figures", "project.json", "project.v1.json"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("project.v1.json")).unwrap(),
+            v1
+        );
+        assert_eq!(
+            names(&folder.join("figures/old")),
+            ["figure.json", "image.png"]
+        );
+        assert_eq!(on_disk(&folder).figures[0].datasets.len(), 1);
+        // The next changes, an undo and the Export work on the migrated folder.
+        let p = |px, py, value| CalibrationPoint { px, py, value };
+        h.apply(
+            None,
+            Operation::SetCalibration {
+                x1: p(0.0, 100.0, 0.0),
+                x2: p(200.0, 100.0, 2.0),
+                y1: p(0.0, 100.0, 0.0),
+                y2: p(0.0, 0.0, 1.0),
+                x_scale: None,
+                y_scale: None,
+                rotation_correction: None,
+            },
+        )
+        .unwrap();
+        h.apply(
+            None,
+            Operation::AddPoints {
+                dataset: 0.into(),
+                points: vec![Point { px: 10.0, py: 50.0 }],
+            },
+        )
+        .unwrap();
+        h.undo(None).unwrap();
+        h.redo(None).unwrap();
+        let e = h.export(None).unwrap();
+        assert_eq!(e.export, folder.join("figures/old/old.json"));
+        assert_eq!(e.overlay, folder.join("figures/old/old.overlay.png"));
+        assert!(e.export.is_file() && e.overlay.is_file());
+        assert_eq!(on_disk(&folder).figures[0].datasets[0].points.len(), 1);
     }
 
     #[test]

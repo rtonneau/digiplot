@@ -295,17 +295,32 @@ pub fn slug(text: &str) -> String {
 }
 
 /// Base name of the Export and the Overlay: the slug of the metadata figure name, else the
-/// Figure's slug, else `export`. Always a plain file name (no spaces, no path separator, no
-/// leading dot).
+/// Figure's slug, else `export`; `-export` is added to `figure` and `project`, so the Export never
+/// overwrites a Figure's `figure.json` (nor the `project.json` of a format-1 folder). Always a
+/// plain file name (no spaces, no path separator, no leading dot).
 pub fn export_name(figure: &Figure) -> String {
-    figure
+    let name = figure
         .metadata
         .figure
         .as_deref()
         .map(slug)
         .filter(|s| !s.is_empty())
         .or_else(|| Some(slug(&figure.slug)).filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| FALLBACK_NAME.to_string())
+        .unwrap_or_else(|| FALLBACK_NAME.to_string());
+    unreserved(&name)
+}
+
+/// Names the files kept beside the Exports have: `figure.json` in a Figure folder, `project.json`
+/// in a format-1 Project folder.
+const RESERVED_NAMES: [&str; 2] = ["figure", "project"];
+
+/// An Export name that is not one of [`RESERVED_NAMES`]: `name`, or `<name>-export`.
+pub(crate) fn unreserved(name: &str) -> String {
+    if RESERVED_NAMES.contains(&name) {
+        format!("{name}-export")
+    } else {
+        name.to_string()
+    }
 }
 
 /// File name of the Export: `<export_name>.json`.
@@ -313,8 +328,8 @@ pub fn export_file_name(figure: &Figure) -> String {
     format!("{}.json", export_name(figure))
 }
 
-/// Write the Export into `folder` (normally the Project folder) as [`export_file_name`],
-/// replacing an earlier one; returns its path.
+/// Write the Export into `folder`, the Figure's folder (see [`crate::ProjectFile::figure_folder`]),
+/// as [`export_file_name`], replacing an earlier one; returns its path.
 pub fn save_export(figure: &Figure, folder: &Path) -> Result<PathBuf, ExportError> {
     let text = export_wpd(figure)?;
     let path = folder.join(export_file_name(figure));
@@ -608,8 +623,9 @@ mod tests {
         let reopened = Project::open(&folder).unwrap();
         assert_eq!(reopened, project);
         assert_eq!(export_wpd(&reopened.figures[0]).unwrap(), first);
-        let path = save_export(&reopened.figures[0], &folder).unwrap();
-        assert_eq!(path, folder.join("fig.json"));
+        let figure_folder = reopened.figures[0].folder(&folder);
+        let path = save_export(&reopened.figures[0], &figure_folder).unwrap();
+        assert_eq!(path, folder.join("figures/fig/fig.json"));
         assert_eq!(fs::read_to_string(&path).unwrap(), first);
     }
 
@@ -736,6 +752,22 @@ mod tests {
         p.metadata.figure = None;
         assert_eq!(export_file_name(&p), "export.json");
         assert_eq!(export_file_name(&Figure::default()), "export.json");
+    }
+
+    #[test]
+    fn an_export_never_takes_the_name_of_a_project_file() {
+        let mut p = Figure::new("figure");
+        assert_eq!(export_file_name(&p), "figure-export.json");
+        assert_eq!(crate::overlay_file_name(&p), "figure-export.overlay.png");
+        p.slug = "project".into();
+        assert_eq!(export_file_name(&p), "project-export.json");
+        p.metadata.figure = Some("Figure".into());
+        assert_eq!(export_name(&p), "figure-export");
+        // Only the exact names: others keep theirs.
+        for (figure, name) in [("Figure 1", "figure-1"), ("Project B", "project-b")] {
+            p.metadata.figure = Some(figure.into());
+            assert_eq!(export_name(&p), name);
+        }
     }
 
     #[test]

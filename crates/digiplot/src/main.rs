@@ -1231,7 +1231,7 @@ impl App {
         let Some(s) = self.session() else {
             return;
         };
-        match save_export(s.figure(), s.folder()) {
+        match save_export(s.figure(), &s.figure_folder()) {
             Ok(path) => self.info(format!("Exported {}.", path.display())),
             Err(e) => self.error(e.to_string()),
         }
@@ -1241,7 +1241,7 @@ impl App {
         let Some(s) = self.session() else {
             return;
         };
-        match save_overlay(s.figure(), s.folder()) {
+        match save_overlay(s.figure(), &s.figure_folder()) {
             Ok(path) => self.info(format!("Overlay written to {}.", path.display())),
             Err(e) => self.error(format!("Could not write the Overlay: {e}")),
         }
@@ -1343,7 +1343,7 @@ impl App {
                 self.info(format!("Saved {folder}."));
             }
             Err(IoError::ChangedOnDisk(_)) => self.error(format!(
-                "Not saved: project.json in {folder} changed on disk just now. Save again to choose whether to overwrite it."
+                "Not saved: the Project files in {folder} changed on disk just now. Save again to choose whether to overwrite them."
             )),
             Err(e) => self.error(format!("Could not save {folder}: {e}")),
         }
@@ -1477,7 +1477,7 @@ impl App {
         self.focus_canvas = true;
         let name = self.tab().title();
         self.info(format!(
-            "{name} reloaded: project.json had changed on disk (the undo history of this tab is dropped)."
+            "{name} reloaded: its files had changed on disk (the undo history of this tab is dropped)."
         ));
         self.remember_folder(&folder);
     }
@@ -2202,11 +2202,18 @@ fn push(ui: &AppWindow, app: &mut App) {
     sync(&app.models.points, rows);
 
     // Export.
-    let export_path = s.folder().join(export_file_name(p));
+    let figure_folder = s.figure_folder();
+    let export_path = figure_folder.join(export_file_name(p));
     ui.set_digitise_command(digitise_command(p, &export_path).into());
+    let place = match figure_folder.strip_prefix(s.folder()) {
+        Ok(inside) if !inside.as_os_str().is_empty() => {
+            format!("{} in the Project folder", inside.display())
+        }
+        _ => "the Project folder".to_string(),
+    };
     ui.set_export_names(
         format!(
-            "Writes {} and {} into the Project folder.",
+            "Writes {} and {} into {place}.",
             export_file_name(p),
             overlay_file_name(p)
         )
@@ -2578,11 +2585,11 @@ impl Ctx {
             }
             Ok(true) => self.update(move |_, app| {
                 app.info(format!(
-                    "Not saved: project.json in {folder} was changed by another program, and stays as it is. To see that version, close this tab (its changes would be lost) and open the Project again; or save again to overwrite it."
+                    "Not saved: the Project files in {folder} (project.json or a figure.json) were changed by another program, and stay as they are. To see that version, close this tab (its changes would be lost) and open the Project again; or save again to overwrite it."
                 ))
             }),
             Err(e) => self.update(move |_, app| {
-                app.error(format!("Could not check project.json in {folder}: {e}"))
+                app.error(format!("Could not check the Project files in {folder}: {e}"))
             }),
         }
     }
@@ -2629,13 +2636,14 @@ impl Ctx {
         self.update(move |_, app| app.auto_trace(id, dataset, kind, n, sampling, replace));
     }
 
-    /// Ask whether to write over a `project.json` another program changed.
+    /// Ask whether to write over Project files (`project.json`, a `figure.json`) another program
+    /// changed.
     fn confirm_overwrite(&self, folder: &str) -> bool {
         let mut dialog = MessageDialog::new()
             .set_level(MessageLevel::Warning)
-            .set_title("project.json changed on disk")
+            .set_title("Project files changed on disk")
             .set_description(format!(
-                "project.json in {folder} was changed by another program since you opened or last saved it (an agent working on the folder, or another digiplot window).\n\nOverwrite it with what this window shows? Their changes in the file would be lost. No leaves the file as it is and keeps this window's changes unsaved."
+                "The Project files in {folder} (project.json or a figure.json) were changed by another program since you opened or last saved them (an agent working on the folder, or another digiplot window).\n\nOverwrite them with what this window shows? Their changes in the files would be lost. No leaves the files as they are and keeps this window's changes unsaved."
             ))
             .set_buttons(MessageButtons::YesNo);
         if let Some(ui) = self.ui.upgrade() {
