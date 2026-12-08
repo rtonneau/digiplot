@@ -18,15 +18,22 @@
 //! when the target colour is black. Where no axis is found (an image already cropped to the plot
 //! interior) the Crop region or the whole image is searched.
 //!
-//! Line tracing works column by column. Each pixel column has runs of matching pixels (gaps of
-//! two pixels bridged); a run continues the piece of curve whose last run is nearest, within a
-//! jump that grows with the columns skipped, so a dashed line, or a curve a second curve crosses,
-//! stays one piece, while a legend sample or a label of the same colour starts a piece of its
-//! own. The longest piece is the curve; other pieces count only if they are long enough and
-//! lie beside it, which keeps a curve with a real hole whole. A run is read at its centre, so a
-//! very steep or vertical stretch is a single point per column. The samples are joined by
-//! straight lines to read the curve at a wanted x; an x the curve does not reach, or one inside a
-//! gap too wide to be a dash, gets no Point, and the caller is told rather than given a guess.
+//! Line tracing is a best-path search over the runs of matching pixels. Each pixel column has
+//! runs (gaps of two pixels bridged). A run can follow a run of a later column, within a jump that
+//! grows with the columns skipped (and a limit on the columns skipped), so a dashed line, or a
+//! curve a second curve crosses, is one path. Dynamic programming in column order picks the path
+//! covering the most columns and, among equals, the smoothest one (least total change of run
+//! centre). Markers of the curve's colour sitting on the line, such as open circles, are side
+//! branches that cost columns or smoothness, so the path stays on the line through them, where
+//! following the nearest run column by column would be led round an arc and lose the curve. The
+//! score is columns, not arc length, which would favour detours round markers. A legend sample or
+//! a label of the same colour is a separate, shorter path. Other paths count as part of the curve
+//! only if they are long enough and lie beside the first (the columns it does not span), which
+//! keeps a curve with a real hole whole; the rest of the colour that forms a noticeable structure
+//! is reported as ignored. A run is read at its centre, so a very steep or vertical stretch is a
+//! single point per column. The samples are joined by straight lines to read the curve at a
+//! wanted x; an x the curve does not reach, or one inside a gap too wide to be a dash, gets no
+//! Point, and the caller is told rather than given a guess.
 //!
 //! A Dataset's Trace zones (ADR 0006) narrow the search: [`rasterise_zones`] stamps them in order
 //! over the Crop region, and [`auto_trace_with_zones`] searches only the included pixels when
@@ -737,19 +744,6 @@ struct Run {
     hi: usize,
 }
 
-/// A stretch of the curve found column by column.
-struct Piece {
-    samples: Vec<Sample>,
-    /// The span in y (full-image pixels, `[from, to)`) of the last run added.
-    last: (f64, f64),
-}
-
-impl Piece {
-    fn last_col(&self) -> usize {
-        self.samples.last().map_or(0, |s| s.col)
-    }
-}
-
 /// The curve in one column: the column index in the grid and the centre of the run.
 #[derive(Debug, Clone, Copy)]
 struct Sample {
@@ -758,100 +752,228 @@ struct Sample {
     py: f64,
 }
 
+/// A run of matching pixels as a node of the path search: its span in y (full-image pixels,
+/// `[from, to)`).
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    from: f64,
+    to: f64,
+}
+
+impl Span {
+    fn centre(&self) -> f64 {
+        (self.from + self.to) / 2.0
+    }
+
+    /// The vertical gap between two spans, 0 when they touch or overlap.
+    fn distance(&self, other: &Span) -> f64 {
+        (self.from - other.to).max(other.from - self.to).max(0.0)
+    }
+}
+
+/// The best path ending at a node: the columns it covers, how much the run centre changes along
+/// it, and the node before.
+#[derive(Debug, Clone, Copy)]
+struct Best {
+    columns: usize,
+    change: f64,
+    prev: Option<(usize, usize)>,
+}
+
+impl Best {
+    /// More columns win; with as many, the smoother path (less total change of run centre).
+    fn beats(&self, other: &Best) -> bool {
+        self.columns > other.columns
+            || (self.columns == other.columns && self.change < other.change - 1e-9)
+    }
+}
+
 /// How many columns without a match still leave the curve one piece.
 fn bridge_limit(width: usize) -> usize {
     BRIDGE_MIN.max((BRIDGE_SHARE * width as f64).round() as usize)
 }
 
-/// Follow the matching runs from column to column into pieces of curve.
-fn follow(grid: &Grid) -> Vec<Piece> {
-    let max_gap = bridge_limit(grid.w);
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
-    for col in 0..grid.w {
-        active.retain(|&i| col - pieces[i].last_col() - 1 <= max_gap);
-        let runs = grid.column_runs(col);
-        if runs.is_empty() {
-            continue;
+/// The matching runs of every column of the grid, as nodes of the path search.
+fn column_spans(grid: &Grid) -> Vec<Vec<Span>> {
+    (0..grid.w)
+        .map(|col| {
+            grid.column_runs(col)
+                .iter()
+                .map(|run| Span {
+                    from: grid.y0 as f64 + run.lo as f64,
+                    to: grid.y0 as f64 + run.hi as f64 + 1.0,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The best path through the runs of the columns `cols`: from a run to a run of a later column,
+/// at most `max_gap` columns on and within a jump of `JUMP_BASE` plus `JUMP_PER_GAP` per skipped
+/// column, so a dashed line, or a curve a second curve crosses, is one path. Dynamic programming
+/// in column order picks the path covering the most columns and, among those, the one whose run
+/// centre changes least in total: a marker of the curve's colour sitting on the line is a side
+/// branch that costs columns or smoothness, so the path stays on the line. Returns the
+/// `(column, index in that column)` of each run on it, in column order.
+fn best_path(
+    spans: &[Vec<Span>],
+    cols: std::ops::Range<usize>,
+    max_gap: usize,
+) -> Vec<(usize, usize)> {
+    let start = cols.start;
+    let mut table: Vec<Vec<Best>> = Vec::with_capacity(cols.len());
+    let mut top: Option<((usize, usize), Best)> = None;
+    for col in cols {
+        let mut here: Vec<Best> = Vec::with_capacity(spans[col].len());
+        for (i, node) in spans[col].iter().enumerate() {
+            let mut best = Best {
+                columns: 1,
+                change: 0.0,
+                prev: None,
+            };
+            // Nearest columns first, so a tie is kept by the shorter jump.
+            for pc in (start.max(col.saturating_sub(max_gap + 1))..col).rev() {
+                let allowed = JUMP_BASE + JUMP_PER_GAP * (col - pc - 1) as f64;
+                let before = &spans[pc];
+                // Runs of a column are ordered top to bottom and do not overlap.
+                let first = before.partition_point(|b| b.to < node.from - allowed);
+                for (pi, prev) in before.iter().enumerate().skip(first) {
+                    if prev.from > node.to + allowed {
+                        break;
+                    }
+                    let via = table[pc - start][pi];
+                    let cand = Best {
+                        columns: via.columns + 1,
+                        change: via.change + (node.centre() - prev.centre()).abs(),
+                        prev: Some((pc, pi)),
+                    };
+                    if cand.beats(&best) {
+                        best = cand;
+                    }
+                }
+            }
+            if top.as_ref().is_none_or(|(_, t)| best.beats(t)) {
+                top = Some(((col, i), best));
+            }
+            here.push(best);
         }
-        let span = |run: &Run| {
-            (
-                grid.y0 as f64 + run.lo as f64,
-                grid.y0 as f64 + run.hi as f64 + 1.0,
-            )
-        };
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-        for (ri, run) in runs.iter().enumerate() {
-            let (from, to) = span(run);
-            for &ti in &active {
-                let (lf, lt) = pieces[ti].last;
-                let gap = col - pieces[ti].last_col() - 1;
-                let allowed = JUMP_BASE + JUMP_PER_GAP * gap as f64;
-                let distance = (from - lt).max(lf - to).max(0.0);
-                if distance <= allowed {
-                    pairs.push((distance, ti, ri));
+        table.push(here);
+    }
+    let mut path = Vec::new();
+    let mut at = top.map(|(node, _)| node);
+    while let Some((col, i)) = at {
+        path.push((col, i));
+        at = table[col - start][i].prev;
+    }
+    path.reverse();
+    path
+}
+
+/// The curve out of the grid's runs: the best path, and any long path beside it (in columns the
+/// first does not span), which keeps a curve with a real hole whole. Returns the samples in
+/// column order and the number of noticeable structures of the colour left out (a legend sample,
+/// a marker beside the line).
+fn find_curve(grid: &Grid) -> (Vec<Sample>, usize) {
+    let max_gap = bridge_limit(grid.w);
+    let spans = column_spans(grid);
+    let mut paths: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut longest = 0;
+    loop {
+        // The columns not yet spanned by a kept path, as intervals.
+        let mut kept: Vec<(usize, usize)> =
+            paths.iter().map(|p| (p[0].0, p[p.len() - 1].0)).collect();
+        kept.sort_unstable();
+        let mut free = Vec::new();
+        let mut from = 0;
+        for (a, b) in kept {
+            if a > from {
+                free.push(from..a);
+            }
+            from = b + 1;
+        }
+        if from < grid.w {
+            free.push(from..grid.w);
+        }
+        let candidate = free
+            .into_iter()
+            .map(|cols| best_path(&spans, cols, max_gap))
+            .max_by_key(Vec::len);
+        let Some(path) = candidate else { break };
+        let len = path.len();
+        if paths.is_empty() {
+            if len == 0 {
+                break;
+            }
+            longest = len;
+        } else if len < MIN_PIECE_COLUMNS || (len as f64) < MIN_PIECE_SHARE * longest as f64 {
+            break;
+        }
+        paths.push(path);
+    }
+
+    let mut taken: Vec<Vec<bool>> = spans.iter().map(|c| vec![false; c.len()]).collect();
+    let mut samples: Vec<Sample> = Vec::new();
+    for &(col, i) in paths.iter().flatten() {
+        taken[col][i] = true;
+        samples.push(Sample {
+            col,
+            px: (grid.x0 + col) as f64 + 0.5,
+            py: spans[col][i].centre(),
+        });
+    }
+    samples.sort_by_key(|s| s.col);
+    let ignored = left_out(&spans, &taken);
+    (samples, ignored)
+}
+
+/// How many structures of the colour, of at least [`NOTICEABLE_COLUMNS`] runs, the runs not
+/// `taken` form: runs of neighbouring columns that lie within [`RUN_GAP`] pixels belong together.
+fn left_out(spans: &[Vec<Span>], taken: &[Vec<bool>]) -> usize {
+    let mut id = Vec::with_capacity(spans.len());
+    let mut total = 0;
+    for col in spans {
+        id.push((total..total + col.len()).collect::<Vec<usize>>());
+        total += col.len();
+    }
+    let mut parent: Vec<usize> = (0..total).collect();
+    let mut size = vec![1usize; total];
+    fn root(parent: &mut [usize], mut a: usize) -> usize {
+        while parent[a] != a {
+            parent[a] = parent[parent[a]];
+            a = parent[a];
+        }
+        a
+    }
+    for col in 1..spans.len() {
+        for (i, node) in spans[col].iter().enumerate() {
+            if taken[col][i] {
+                continue;
+            }
+            for (pi, prev) in spans[col - 1].iter().enumerate() {
+                if taken[col - 1][pi] || node.distance(prev) > RUN_GAP as f64 {
+                    continue;
+                }
+                let (a, b) = (
+                    root(&mut parent, id[col][i]),
+                    root(&mut parent, id[col - 1][pi]),
+                );
+                if a != b {
+                    parent[a] = b;
+                    size[b] += size[a];
                 }
             }
         }
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        let mut run_taken = vec![false; runs.len()];
-        let mut piece_taken: Vec<usize> = Vec::new();
-        for (_, ti, ri) in pairs {
-            if run_taken[ri] || piece_taken.contains(&ti) {
-                continue;
-            }
-            run_taken[ri] = true;
-            piece_taken.push(ti);
-            let (from, to) = span(&runs[ri]);
-            pieces[ti].samples.push(sample(grid, col, from, to));
-            pieces[ti].last = (from, to);
-        }
-        for (ri, run) in runs.iter().enumerate() {
-            if !run_taken[ri] {
-                let (from, to) = span(run);
-                pieces.push(Piece {
-                    samples: vec![sample(grid, col, from, to)],
-                    last: (from, to),
-                });
-                active.push(pieces.len() - 1);
+    }
+    let mut count = 0;
+    for (col, nodes) in spans.iter().enumerate() {
+        for i in 0..nodes.len() {
+            let me = id[col][i];
+            if !taken[col][i] && root(&mut parent, me) == me && size[me] >= NOTICEABLE_COLUMNS {
+                count += 1;
             }
         }
     }
-    pieces
-}
-
-fn sample(grid: &Grid, col: usize, from: f64, to: f64) -> Sample {
-    Sample {
-        col,
-        px: (grid.x0 + col) as f64 + 0.5,
-        py: (from + to) / 2.0,
-    }
-}
-
-/// The curve out of the pieces: the longest, and any long piece beside it. Returns the samples
-/// in column order and the number of noticeable pieces left out.
-fn choose(mut pieces: Vec<Piece>) -> (Vec<Sample>, usize) {
-    pieces.sort_by_key(|p| std::cmp::Reverse(p.samples.len()));
-    let mut kept: Vec<Sample> = Vec::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut ignored = 0;
-    let longest = pieces.first().map_or(0, |p| p.samples.len());
-    for piece in &pieces {
-        let len = piece.samples.len();
-        let first = piece.samples[0].col;
-        let last = piece.last_col();
-        let long_enough =
-            len >= MIN_PIECE_COLUMNS && len as f64 >= MIN_PIECE_SHARE * longest as f64;
-        let beside = spans.iter().all(|&(a, b)| last < a || first > b);
-        if spans.is_empty() || (long_enough && beside) {
-            kept.extend_from_slice(&piece.samples);
-            spans.push((first, last));
-        } else if len >= NOTICEABLE_COLUMNS {
-            ignored += 1;
-        }
-    }
-    kept.sort_by_key(|s| s.col);
-    (kept, ignored)
+    count
 }
 
 /// A curve sample with the data x it stands at.
@@ -863,7 +985,7 @@ struct Read {
 /// `Ok(None)` when no line of the colour was found; `Err` when one was, but no snap-x value
 /// lies on it.
 fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceResult>, TraceError> {
-    let (samples, ignored) = choose(follow(grid));
+    let (samples, ignored) = find_curve(grid);
     if samples.len() < 2 {
         return Ok(None);
     }
@@ -1437,6 +1559,85 @@ mod tests {
         near(r.points[2].py, 150.0, 1.0, "after the rise");
         // px 310 is half way up: x = 3.5.
         near(r.points[1].py, 300.0, 15.0, "on the rise");
+    }
+
+    /// An open circle of `radius` (centre line of its 1 px outline) in `colour`.
+    fn ring(img: &mut RgbaImage, cx: f64, cy: f64, radius: f64, colour: [u8; 3]) {
+        let outline: Vec<(f64, f64)> = (0..=64)
+            .map(|i| {
+                let a = 2.0 * PI * f64::from(i) / 64.0;
+                (cx + radius * a.cos(), cy + radius * a.sin())
+            })
+            .collect();
+        stroke(img, &outline, colour, 0.9);
+    }
+
+    /// The test curve of the falloff image: a plateau at y = 200 to px 400, a falloff of 7 px
+    /// per column down to y = 480 at px 440, then flat to px 470.
+    fn falloff_y(px: f64) -> f64 {
+        if px <= 400.0 {
+            200.0
+        } else if px <= 440.0 {
+            200.0 + 7.0 * (px - 400.0)
+        } else {
+            480.0
+        }
+    }
+
+    #[test]
+    fn a_falloff_through_same_colour_circles_is_traced_to_its_end() {
+        let mut img = blank();
+        let line = [
+            (150.0, 200.0),
+            (400.0, 200.0),
+            (440.0, 480.0),
+            (470.0, 480.0),
+        ];
+        stroke(&mut img, &line, BLUE, 1.0);
+        // Open circles of the same colour: on the plateau, one at the peak, one just above and
+        // one just below the line, and several down the falloff, some off the line.
+        let circles = [
+            (250.0, 200.0),
+            (330.0, 197.0),
+            (400.0, 200.0),
+            (402.0, 196.0),
+            (409.0, 266.0),
+            (416.0, 314.0),
+            (421.0, 350.0),
+            (426.0, 388.0),
+            (431.0, 420.0),
+            (435.0, 450.0),
+        ];
+        for (cx, cy) in circles {
+            ring(&mut img, cx, cy, 4.0, BLUE);
+        }
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace(&img, &p, BLUE, TraceKind::Line, Some(40)).unwrap();
+        assert_eq!(r.points.len(), 40, "{r:?}");
+        let (first, last) = (r.points[0], r.points[39]);
+        near(first.px, 150.0, 2.5, "first");
+        near(
+            last.px,
+            470.0,
+            2.5,
+            "the trace reaches the end of the curve",
+        );
+        near(last.py, 480.0, 1.5, "end y");
+        // Every read Point is on the line (circle arcs are up to 4 px off it).
+        for pt in &r.points {
+            near(pt.py, falloff_y(pt.px), 2.5, "on the line, not on a circle");
+        }
+        // The circles are matching structures left out of the curve, and said to be.
+        assert!(r.ignored > 0, "{r:?}");
+        // The falloff itself got Points.
+        assert!(
+            r.points
+                .iter()
+                .filter(|pt| pt.px > 405.0 && pt.px < 435.0)
+                .count()
+                >= 2,
+            "{r:?}"
+        );
     }
 
     #[test]
