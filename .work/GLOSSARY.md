@@ -120,3 +120,7 @@ _Avoid_: auto-calibration (the values still come from the labels)
 **Agent view**:
 A PNG of a region of the image at a chosen zoom, with a labelled pixel grid and the current Calibration points and Points, returned to an agent so it can see where things are.
 _Avoid_: screenshot, View (that is the canvas's pan and zoom in the UI), Overlay (that is the verification evidence)
+
+**Line sampling**:
+Where a Line Auto-trace without snap-x values puts its N Points: even along the curve (the default: equal on-screen length between Points, so a steep stretch gets as many as a flat one) or even in data x (log-even on a log x axis); an app setting next to N.
+_Avoid_: spacing, distribution, resampling
