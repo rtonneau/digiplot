@@ -1172,6 +1172,91 @@ pub fn report_url(version: &str, os: &str, last_error: Option<&str>) -> String {
     format!("{REPORT_URL}?title=&body={}", url_encode(&body))
 }
 
+/// An item of the side toolbar, and so a panel of the side column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidePanel {
+    Project,
+    Calibration,
+    Datasets,
+    Metadata,
+    Export,
+}
+
+impl SidePanel {
+    /// The panel shown at startup.
+    pub const STARTUP: SidePanel = SidePanel::Calibration;
+
+    /// Position of the item in the toolbar, which is the window's `side-panel` value.
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Project => 0,
+            Self::Calibration => 1,
+            Self::Datasets => 2,
+            Self::Metadata => 3,
+            Self::Export => 4,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Project),
+            1 => Some(Self::Calibration),
+            2 => Some(Self::Datasets),
+            3 => Some(Self::Metadata),
+            4 => Some(Self::Export),
+            _ => None,
+        }
+    }
+}
+
+/// The panel shown after a click on a toolbar item: the active item collapses the panel (`None`),
+/// any other item opens its own, and a click while collapsed opens it.
+pub fn side_panel_after_click(shown: Option<SidePanel>, clicked: SidePanel) -> Option<SidePanel> {
+    if shown == Some(clicked) {
+        None
+    } else {
+        Some(clicked)
+    }
+}
+
+/// The status line after Export all: the files written (names, in `out`) and the Figures left
+/// out with their reasons.
+pub fn export_all_message(
+    report: &digiplot_core::ExportAllReport,
+    out: &std::path::Path,
+) -> String {
+    let names: Vec<String> = report
+        .written
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    let mut message = if names.is_empty() {
+        format!("Nothing exported to {}.", out.display())
+    } else {
+        format!(
+            "Exported {} files to {}: {}.",
+            names.len(),
+            out.display(),
+            names.join(", ")
+        )
+    };
+    if !report.skipped.is_empty() {
+        let skipped: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|(slug, why)| format!("{slug} ({why})"))
+            .collect();
+        message.push_str(&format!(" Skipped: {}.", skipped.join(", ")));
+    }
+    message
+}
+
+/// The window's `side-panel` value for the panel shown (-1: collapsed).
+pub fn side_panel_index(shown: Option<SidePanel>) -> i32 {
+    shown.map_or(-1, SidePanel::index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2519,4 +2604,93 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.pick).collect::<Vec<_>>(), [0, 1]);
         assert!(rows.iter().all(|r| r.x == NO_VALUE && r.y == NO_VALUE));
     }
+
+    #[test]
+    fn side_panel_starts_on_calibration() {
+        assert_eq!(SidePanel::STARTUP, SidePanel::Calibration);
+        assert_eq!(side_panel_index(Some(SidePanel::STARTUP)), 1);
+    }
+
+    #[test]
+    fn side_panel_opens_from_collapsed() {
+        for panel in ALL_PANELS {
+            assert_eq!(side_panel_after_click(None, panel), Some(panel));
+        }
+    }
+
+    #[test]
+    fn side_panel_switches_to_another_item() {
+        for from in ALL_PANELS {
+            for to in ALL_PANELS.into_iter().filter(|&to| to != from) {
+                assert_eq!(side_panel_after_click(Some(from), to), Some(to));
+            }
+        }
+    }
+
+    #[test]
+    fn side_panel_collapses_on_a_click_of_the_active_item() {
+        for panel in ALL_PANELS {
+            assert_eq!(side_panel_after_click(Some(panel), panel), None);
+        }
+        // Click again: it opens again.
+        let closed = side_panel_after_click(Some(SidePanel::Export), SidePanel::Export);
+        assert_eq!(
+            side_panel_after_click(closed, SidePanel::Export),
+            Some(SidePanel::Export)
+        );
+    }
+
+    #[test]
+    fn side_panel_indexes_follow_the_toolbar_order() {
+        for (i, panel) in ALL_PANELS.into_iter().enumerate() {
+            assert_eq!(panel.index(), i as i32);
+            assert_eq!(SidePanel::from_index(i as i32), Some(panel));
+            assert_eq!(side_panel_index(Some(panel)), i as i32);
+        }
+        assert_eq!(side_panel_index(None), -1);
+        assert_eq!(SidePanel::from_index(-1), None);
+        assert_eq!(SidePanel::from_index(5), None);
+    }
+
+    #[test]
+    fn export_all_message_lists_what_was_written_and_what_was_skipped() {
+        use digiplot_core::{ExportAllReport, SkipReason};
+        use std::path::{Path, PathBuf};
+        let out = Path::new("out");
+        let report = ExportAllReport {
+            written: vec![
+                PathBuf::from("out/a.json"),
+                PathBuf::from("out/a.csv"),
+                PathBuf::from("out/a.overlay.png"),
+            ],
+            skipped: vec![
+                ("b".to_string(), SkipReason::Uncalibrated),
+                ("c".to_string(), SkipReason::NoPoints),
+            ],
+        };
+        let m = export_all_message(&report, out);
+        assert!(m.contains("3 files"), "{m}");
+        assert!(m.contains("a.json, a.csv, a.overlay.png"), "{m}");
+        assert!(
+            m.contains("Skipped: b (not calibrated), c (no points)."),
+            "{m}"
+        );
+        let none = ExportAllReport {
+            written: vec![],
+            skipped: vec![("b".to_string(), SkipReason::NoPoints)],
+        };
+        let m = export_all_message(&none, out);
+        assert!(m.starts_with("Nothing exported"), "{m}");
+        assert!(m.contains("b (no points)"), "{m}");
+        let clean = export_all_message(&ExportAllReport::default(), out);
+        assert!(!clean.contains("Skipped"), "{clean}");
+    }
+
+    const ALL_PANELS: [SidePanel; 5] = [
+        SidePanel::Project,
+        SidePanel::Calibration,
+        SidePanel::Datasets,
+        SidePanel::Metadata,
+        SidePanel::Export,
+    ];
 }

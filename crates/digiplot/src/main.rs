@@ -33,8 +33,8 @@ use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
     Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, apply,
-    apply_with_image, classify_dropped, detect_axes, digitise_command, export_file_name,
-    format_value, overlay_file_name, save_export, save_overlay,
+    apply_with_image, classify_dropped, detect_axes, digitise_command, export_all, export_csv,
+    export_file_name, export_name, format_value, overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -44,9 +44,10 @@ use slint::{
 };
 
 use digiplot_core::{ColourMetric, TraceKind, ZoneMode, ZoneStamp, rasterise_zones};
-use settings::{MarkerSize, Settings};
+use settings::{CsvLayoutSetting, MarkerSize, Settings};
 use state::{
-    Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, slot_name,
+    Action, Brush, Calibrate, Command, Drag, MetaField, SLOTS, Scene, Selection, SidePanel,
+    slot_name,
 };
 use tabs::{Opened, Session, Tab, Tabs, Unsaved};
 use view::{
@@ -132,6 +133,8 @@ struct App {
     /// under and is dropped if that tab is no longer the active one, so text typed on one tab
     /// can never be written into another.
     fields_owner: Rc<Cell<u64>>,
+    /// The side panel shown (none: collapsed). Kept per window, not per tab.
+    side_panel: Option<SidePanel>,
     /// The Trace zone brush of Zone mode (not part of the Project).
     brush: Brush,
     /// The zone overlay last pushed to the window (`None`: none shown).
@@ -198,6 +201,7 @@ impl App {
             strip_first: 0,
             tabs_restored: false,
             fields_owner: Rc::new(Cell::new(0)),
+            side_panel: Some(SidePanel::STARTUP),
             brush: Brush::default(),
             shown_zones: None,
             shown_brush_radius: None,
@@ -266,9 +270,14 @@ impl App {
         self.save_settings();
     }
 
-    /// View menu: show or hide the Metadata panel. Saved.
-    fn set_show_metadata(&mut self, on: bool) {
-        self.settings.show_metadata = on;
+    /// A click on an item of the side toolbar: open its panel, or collapse the one shown.
+    fn side_panel_click(&mut self, panel: SidePanel) {
+        self.side_panel = state::side_panel_after_click(self.side_panel, panel);
+    }
+
+    /// Export panel: the column layout of Export CSV. Saved.
+    fn set_csv_layout(&mut self, layout: CsvLayoutSetting) {
+        self.settings.csv_layout = layout;
         self.save_settings();
     }
 
@@ -861,6 +870,8 @@ impl App {
                     ),
                     None => {
                         self.focus_cal_value = true;
+                        // The value fields are in the Calibration panel.
+                        self.side_panel = Some(SidePanel::Calibration);
                         format!(
                             "{} placed at px {:.1}, py {:.1}. Type the four values (Enter moves on), then Apply.",
                             slot_name(slot),
@@ -1238,6 +1249,49 @@ impl App {
         match save_export(s.figure(), &s.figure_folder()) {
             Ok(path) => self.info(format!("Exported {}.", path.display())),
             Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    /// Export the Figure as CSV, in the layout chosen in the Export panel, next to its JSON.
+    fn export_csv(&mut self) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let figure = s.figure();
+        let path = s
+            .figure_folder()
+            .join(format!("{}.csv", export_name(figure)));
+        let result = export_csv(figure, self.settings.csv_layout.layout())
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                std::fs::write(&path, text).map_err(|e| format!("Could not write the CSV: {e}"))
+            });
+        match result {
+            Ok(()) => self.info(format!("CSV written to {}.", path.display())),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Export all: every calibrated Figure with Points into `out`, in the chosen CSV layout.
+    fn export_all(&mut self, out: &Path) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        match export_all(
+            s.project(),
+            s.folder(),
+            out,
+            self.settings.csv_layout.layout(),
+        ) {
+            Ok(report) => {
+                let message = state::export_all_message(&report, out);
+                if report.written.is_empty() {
+                    self.error(message);
+                } else {
+                    self.info(message);
+                }
+            }
+            Err(e) => self.error(format!("Could not export all: {e}")),
         }
     }
 
@@ -1933,7 +1987,8 @@ fn push(ui: &AppWindow, app: &mut App) {
             .unwrap_or_default()
             .into(),
     );
-    ui.set_show_metadata(app.settings.show_metadata);
+    ui.set_side_panel(state::side_panel_index(app.side_panel));
+    ui.set_csv_layout(app.settings.csv_layout.index());
     ui.set_marker_size(app.settings.marker_size.index());
     ui.set_marker_scale(app.settings.marker_size.scale() as f32);
     ui.set_panning(app.tab().drag.is_panning());
@@ -2206,8 +2261,9 @@ fn push(ui: &AppWindow, app: &mut App) {
     };
     ui.set_export_names(
         format!(
-            "Writes {} and {} into {place}.",
+            "Writes {}, {}.csv and {} into {place}.",
             export_file_name(p),
+            export_name(p),
             overlay_file_name(p)
         )
         .into(),
@@ -2434,6 +2490,27 @@ impl Ctx {
         if let Some(folder) = dialog.pick_folder() {
             self.update(move |_, app| app.set_default_folder(Some(folder)));
         }
+    }
+
+    /// Export panel ▸ Export all…: ask for a folder, then export every calibrated Figure with
+    /// Points into it.
+    fn export_all(&self) {
+        let Some(project) = self
+            .app
+            .borrow()
+            .session()
+            .map(|s| s.folder().to_path_buf())
+        else {
+            return;
+        };
+        let Some(out) = self
+            .file_dialog("Choose the folder to export all Figures into")
+            .set_directory(&project)
+            .pick_folder()
+        else {
+            return;
+        };
+        self.update(move |_, app| app.export_all(&out));
     }
 
     /// Open Project…: pick a `<name>.digiplot` folder.
@@ -3120,7 +3197,11 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         }
     });
     let c = ctx.clone();
-    ui.on_set_show_metadata(move |on| c.update(move |_, app| app.set_show_metadata(on)));
+    ui.on_side_panel_click(move |index| {
+        if let Some(panel) = SidePanel::from_index(index) {
+            c.update(move |_, app| app.side_panel_click(panel));
+        }
+    });
     let c = ctx.clone();
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
 
@@ -3217,6 +3298,16 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_export_json(move || c.update(|_, app| app.export_json()));
     let c = ctx.clone();
     ui.on_export_overlay(move || c.update(|_, app| app.export_overlay()));
+    let c = ctx.clone();
+    ui.on_export_csv(move || c.update(|_, app| app.export_csv()));
+    let c = ctx.clone();
+    ui.on_csv_layout_set(move |index| {
+        if let Some(layout) = CsvLayoutSetting::from_index(index) {
+            c.update(move |_, app| app.set_csv_layout(layout));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_export_all(move || c.export_all());
     let c = ctx.clone();
     ui.on_command_copied(move || {
         c.update(|_, app| app.info("The literarthur digitise command is in the clipboard."))

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use digiplot_core::trace::DEFAULT_POINTS;
-use digiplot_core::{ColourMetric, LineSampling, TraceKind};
+use digiplot_core::{ColourMetric, CsvLayout, LineSampling, TraceKind};
 
 use crate::view::DEFAULT_LOUPE_FACTOR;
 
@@ -53,6 +53,42 @@ impl MarkerSize {
     }
 }
 
+/// Column layout of Export CSV (Export panel), saved: core's [`CsvLayout`] in the form the
+/// Settings file keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CsvLayoutSetting {
+    #[default]
+    Long,
+    Wpd,
+}
+
+impl CsvLayoutSetting {
+    pub fn layout(self) -> CsvLayout {
+        match self {
+            Self::Long => CsvLayout::Long,
+            Self::Wpd => CsvLayout::Wpd,
+        }
+    }
+
+    /// Position in the Long/WPD choice of the Export panel.
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Long => 0,
+            Self::Wpd => 1,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Long),
+            1 => Some(Self::Wpd),
+            _ => None,
+        }
+    }
+}
+
+// An old settings file may still hold `show_metadata` (the View > Metadata toggle, now gone):
+// unknown fields are ignored, so it loads and the next save drops it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -63,8 +99,8 @@ pub struct Settings {
     /// Folder where Open image… creates new Projects (none: ask each time).
     pub default_folder: Option<PathBuf>,
     pub marker_size: MarkerSize,
-    /// Metadata panel shown in the side panel (View menu).
-    pub show_metadata: bool,
+    /// Column layout of Export CSV in the Export panel.
+    pub csv_layout: CsvLayoutSetting,
     /// Auto-trace defaults for new Datasets (Settings ▸ Auto-trace): the colour metric and its
     /// tolerance (in that metric's unit), the kind and the number of points N.
     pub trace_metric: ColourMetric,
@@ -89,7 +125,7 @@ impl Default for Settings {
             loupe_always: false,
             default_folder: None,
             marker_size: MarkerSize::default(),
-            show_metadata: false,
+            csv_layout: CsvLayoutSetting::default(),
             trace_metric: ColourMetric::default(),
             trace_tolerance: ColourMetric::default().default_tolerance(),
             trace_kind: TraceKind::Line,
@@ -215,7 +251,7 @@ mod tests {
         assert!(!s.loupe_always);
         assert_eq!(s.default_folder, None);
         assert_eq!(s.marker_size, MarkerSize::M);
-        assert!(!s.show_metadata);
+        assert_eq!(s.csv_layout, CsvLayoutSetting::Long);
         assert_eq!(
             s.new_dataset_trace(),
             (ColourMetric::DeltaE, 10.0),
@@ -327,7 +363,7 @@ mod tests {
             trace_kind: TraceKind::Markers,
             trace_n: 30,
             trace_sampling: LineSampling::EvenInX,
-            show_metadata: true,
+            csv_layout: CsvLayoutSetting::Wpd,
             recent: vec![p("x"), p("y")],
             open_tabs: vec![p("x"), p("z")],
             active_tab: Some(p("z")),
@@ -374,10 +410,51 @@ mod tests {
         assert!(s.loupe_always);
         assert_eq!(s.marker_size, MarkerSize::S);
         assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
-        // A file from before the Metadata toggle loads with the panel hidden.
-        assert!(!s.show_metadata);
+        // A file from before the CSV layout was kept loads with the default one.
+        assert_eq!(s.csv_layout, CsvLayoutSetting::Long);
         // A file from before the tabs loads with none to reopen.
         assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
+    }
+
+    #[test]
+    fn an_old_file_with_the_metadata_toggle_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"loupe_factor": 4, "show_metadata": true, "marker_size": "L"}"#,
+        )
+        .unwrap();
+        let s = Settings::load(dir.path());
+        assert_eq!(s.loupe_factor, 4);
+        assert_eq!(s.marker_size, MarkerSize::L);
+        assert_eq!(s.csv_layout, CsvLayoutSetting::Long);
+        // The next save no longer holds the toggle.
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(!text.contains("show_metadata"), "{text}");
+    }
+
+    #[test]
+    fn the_csv_layout_round_trips_and_maps_to_core() {
+        for (setting, layout, index) in [
+            (CsvLayoutSetting::Long, CsvLayout::Long, 0),
+            (CsvLayoutSetting::Wpd, CsvLayout::Wpd, 1),
+        ] {
+            assert_eq!(setting.layout(), layout);
+            assert_eq!(setting.index(), index);
+            assert_eq!(CsvLayoutSetting::from_index(index), Some(setting));
+            let dir = tempfile::tempdir().unwrap();
+            let s = Settings {
+                csv_layout: setting,
+                ..Settings::default()
+            };
+            s.save(dir.path()).unwrap();
+            assert_eq!(Settings::load(dir.path()).csv_layout, setting);
+        }
+        assert_eq!(CsvLayoutSetting::from_index(2), None);
+        assert_eq!(CsvLayoutSetting::from_index(-1), None);
+        let named: Settings = serde_json::from_str(r#"{"csv_layout": "Wpd"}"#).unwrap();
+        assert_eq!(named.csv_layout, CsvLayoutSetting::Wpd);
     }
 
     #[test]
