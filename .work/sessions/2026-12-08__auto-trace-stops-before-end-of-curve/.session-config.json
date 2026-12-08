@@ -99,6 +99,30 @@
         "ticket": "01-best-path-curve-search",
         "commit": "3da5efa"
       }
+    },
+    {
+      "at": "2026-12-08T11:44:26.729Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-line-sampling-core.md",
+        "03-implement/02-line-sampling-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-line-sampling-core"
+      }
+    },
+    {
+      "at": "2026-12-08T11:48:59.170Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-line-sampling-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-line-sampling-core",
+        "commit": "ba27f4a"
+      }
     }
   ],
   "kind": "issue",
