@@ -261,6 +261,30 @@
         "ticket": "08-figure-management-and-shared-metadata-ui",
         "commit": "3420961"
       }
+    },
+    {
+      "at": "2026-12-08T18:36:51.137Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/09-shared-origin.md",
+        "03-implement/09-shared-origin/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "09-shared-origin"
+      }
+    },
+    {
+      "at": "2026-12-08T18:49:43.191Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/09-shared-origin/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "09-shared-origin",
+        "commit": "fa29433"
+      }
     }
   ],
   "current_phase": "ship",
