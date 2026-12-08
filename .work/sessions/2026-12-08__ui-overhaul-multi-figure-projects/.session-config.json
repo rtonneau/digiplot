@@ -309,9 +309,33 @@
         "ticket": "10-drafts",
         "commit": "5ceb8f2"
       }
+    },
+    {
+      "at": "2026-12-08T19:39:16.440Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/11-mcp-multi-figure.md",
+        "03-implement/11-mcp-multi-figure/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "11-mcp-multi-figure"
+      }
+    },
+    {
+      "at": "2026-12-08T20:02:34.638Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/11-mcp-multi-figure/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "11-mcp-multi-figure",
+        "commit": "16ee3ec"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/multi-figure-projects-ui-overhaul",
     "base_branch": "main",
