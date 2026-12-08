@@ -90,6 +90,30 @@
         "ticket": "01-layout-metadata-toolbar",
         "commit": "9bbdde8"
       }
+    },
+    {
+      "at": "2026-12-08T08:36:02.619Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-colour-metric-core.md",
+        "03-implement/02-colour-metric-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-colour-metric-core"
+      }
+    },
+    {
+      "at": "2026-12-08T08:45:51.229Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-colour-metric-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-colour-metric-core",
+        "commit": "817bca4"
+      }
     }
   ],
   "current_phase": "ship",
