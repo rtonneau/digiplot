@@ -123,10 +123,34 @@
         "ticket": "02-line-sampling-core",
         "commit": "ba27f4a"
       }
+    },
+    {
+      "at": "2026-12-08T11:49:03.593Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-line-sampling-ui-and-mcp.md",
+        "03-implement/03-line-sampling-ui-and-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-line-sampling-ui-and-mcp"
+      }
+    },
+    {
+      "at": "2026-12-08T11:52:24.056Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/03-line-sampling-ui-and-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-line-sampling-ui-and-mcp",
+        "commit": "578c215"
+      }
     }
   ],
   "kind": "issue",
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "issue": {
     "number": 3,
     "url": "https://github.com/rtonneau/digiplot/issues/3",
