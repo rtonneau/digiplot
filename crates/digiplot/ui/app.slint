@@ -53,6 +53,16 @@ export struct TabItem {
     active: bool,
 }
 
+// One row of the Project panel's tree: kind (0 Project, 1 Figure, 2 Dataset), indent level, label,
+// the Point count of a Dataset (-1: none) and whether it is the shown Figure or active Dataset.
+export struct TreeItem {
+    kind: int,
+    depth: int,
+    label: string,
+    count: int,
+    active: bool,
+}
+
 // One Dataset in the side panel.
 export struct DatasetItem {
     name: string,
@@ -792,6 +802,9 @@ export component AppWindow inherits Window {
 
     // Datasets and point list.
     in property <[DatasetItem]> datasets;
+    in property <[TreeItem]> tree;
+    // The status line's name of the shown Figure, empty unless the Project has several.
+    in property <string> figure-status;
     in-out property <string> dataset-name;
     in property <bool> has-dataset;
     // Colour editor of the active Dataset.
@@ -898,6 +911,7 @@ export component AppWindow inherits Window {
     callback cal-scale(x-axis: bool, log: bool);
     callback cal-rotation(on: bool);
     callback dataset-select(index: int);
+    callback tree-select(row: int);
     callback dataset-add(name: string);
     callback dataset-rename(name: string);
     callback dataset-delete();
@@ -1302,6 +1316,33 @@ export component AppWindow inherits Window {
                                             title: "Project";
                                             VerticalLayout {
                                                 spacing: 4px;
+                                                ListView {
+                                                    height: 240px;
+                                                    for row[i] in root.tree: Rectangle {
+                                                        height: 24px;
+                                                        background: row.active ? Palette.selection-background.transparentize(40%) : transparent;
+                                                        HorizontalLayout {
+                                                            padding-left: 4px + row.depth * 14px;
+                                                            padding-right: 4px;
+                                                            spacing: 6px;
+                                                            Text {
+                                                                text: row.label;
+                                                                vertical-alignment: center;
+                                                                horizontal-stretch: 1;
+                                                                overflow: elide;
+                                                                font-weight: (row.kind == 0 || row.active) ? 700 : 400;
+                                                            }
+                                                            if row.count >= 0: Text {
+                                                                text: row.count;
+                                                                vertical-alignment: center;
+                                                                color: Palette.foreground.transparentize(35%);
+                                                            }
+                                                        }
+                                                        TouchArea {
+                                                            clicked => { root.tree-select(i); canvas.take-focus(); }
+                                                        }
+                                                    }
+                                                }
                                                 InfoRow {
                                                     label: "Folder";
                                                     value: root.has-project ? root.project-folder : "(no Project open)";
@@ -1310,7 +1351,6 @@ export component AppWindow inherits Window {
                                                     label: "Image";
                                                     value: root.has-project ? root.image-info + ", crop: " + root.crop-info : "";
                                                 }
-                                                Hint { text: "Figures and Project operations will be here."; }
                                             }
                                         }
                                     }
@@ -2018,6 +2058,11 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
+                }
+                Text {
+                    text: root.figure-status;
+                    vertical-alignment: center;
+                    color: Palette.foreground.transparentize(25%);
                 }
                 Text {
                     text: root.has-project ? "Zoom " + round(root.zoom * 1000) / 10 + " %" : "";

@@ -1172,6 +1172,100 @@ pub fn report_url(version: &str, os: &str, last_error: Option<&str>) -> String {
     format!("{REPORT_URL}?title=&body={}", url_encode(&body))
 }
 
+/// What a row of the Project panel's tree stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeKind {
+    Project,
+    Figure,
+    Dataset,
+}
+
+/// One row of the Project panel's tree: the Project, its Figures, and their Datasets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    pub kind: TreeKind,
+    /// 0 for the Project, 1 for a Figure, 2 for a Dataset.
+    pub depth: usize,
+    pub label: String,
+    /// The number of Points of a Dataset; none for the Project and a Figure.
+    pub count: Option<usize>,
+    /// The Figure the row is, or belongs to (none for the Project).
+    pub figure: Option<usize>,
+    /// The Dataset the row is (none for the Project and a Figure).
+    pub dataset: Option<usize>,
+    /// The row is the active Figure, or the active Dataset of the active Figure.
+    pub active: bool,
+}
+
+/// The name of a Figure in the window: its metadata `figure`, else its slug.
+pub fn figure_label(figure: &Figure) -> String {
+    figure
+        .metadata
+        .figure
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&figure.slug)
+        .to_string()
+}
+
+/// The rows of the Project panel's tree, in display order: the Project name, then each Figure
+/// (display name) with its Datasets (name and Point count) below it. `active_figure` is the
+/// Figure the tab shows, `active_dataset` the active Dataset of that Figure.
+pub fn tree_rows(
+    project: &digiplot_core::Project,
+    active_figure: usize,
+    active_dataset: Option<usize>,
+) -> Vec<TreeRow> {
+    let mut rows = vec![TreeRow {
+        kind: TreeKind::Project,
+        depth: 0,
+        label: project.name.clone(),
+        count: None,
+        figure: None,
+        dataset: None,
+        active: false,
+    }];
+    for (f, figure) in project.figures.iter().enumerate() {
+        let shown = f == active_figure;
+        rows.push(TreeRow {
+            kind: TreeKind::Figure,
+            depth: 1,
+            label: figure_label(figure),
+            count: None,
+            figure: Some(f),
+            dataset: None,
+            active: shown,
+        });
+        for (d, dataset) in figure.datasets.iter().enumerate() {
+            rows.push(TreeRow {
+                kind: TreeKind::Dataset,
+                depth: 2,
+                label: dataset.name.clone(),
+                count: Some(dataset.points.len()),
+                figure: Some(f),
+                dataset: Some(d),
+                active: shown && active_dataset == Some(d),
+            });
+        }
+    }
+    rows
+}
+
+/// What the status line says of the shown Figure: its name and place among the Figures when
+/// the Project has several, else nothing.
+pub fn status_figure(project: &digiplot_core::Project, active_figure: usize) -> String {
+    match project.figures.get(active_figure) {
+        Some(figure) if project.figures.len() > 1 => format!(
+            "Figure {} ({} of {})",
+            figure_label(figure),
+            active_figure + 1,
+            project.figures.len()
+        ),
+        _ => String::new(),
+    }
+}
+
 /// An item of the side toolbar, and so a panel of the side column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePanel {
@@ -2684,6 +2778,114 @@ mod tests {
         assert!(m.contains("b (no points)"), "{m}");
         let clean = export_all_message(&ExportAllReport::default(), out);
         assert!(!clean.contains("Skipped"), "{clean}");
+    }
+
+    /// A Project "paper" of two Figures: "fig-a" (one Dataset of 2 Points, one of none) and
+    /// "fig-b", named "Second" (one Dataset of 1 Point).
+    fn two_figure_project() -> digiplot_core::Project {
+        let mut project = digiplot_core::Project::new("paper");
+        project.figures[0].slug = "fig-a".into();
+        let a = &mut project.figures[0];
+        let oh = a.add_dataset("OH").unwrap();
+        a.add_point(oh, 1.0, 2.0).unwrap();
+        a.add_point(oh, 3.0, 4.0).unwrap();
+        a.add_dataset("H2O2").unwrap();
+        let b = project.add_figure(Figure::new("fig-b")).unwrap();
+        project.rename_figure(b, "Second").unwrap();
+        let e = project.figures[b].add_dataset("e-aq").unwrap();
+        project.figures[b].add_point(e, 5.0, 6.0).unwrap();
+        project
+    }
+
+    fn row(
+        kind: TreeKind,
+        depth: usize,
+        label: &str,
+        count: Option<usize>,
+    ) -> (TreeKind, usize, String, Option<usize>) {
+        (kind, depth, label.to_string(), count)
+    }
+
+    fn shape(rows: &[TreeRow]) -> Vec<(TreeKind, usize, String, Option<usize>)> {
+        rows.iter()
+            .map(|r| (r.kind, r.depth, r.label.clone(), r.count))
+            .collect()
+    }
+
+    #[test]
+    fn tree_rows_of_one_figure_are_the_project_the_figure_and_its_datasets() {
+        let mut project = digiplot_core::Project::new("solo");
+        let d = project.figures[0].add_dataset("OH").unwrap();
+        project.figures[0].add_point(d, 1.0, 1.0).unwrap();
+        let rows = tree_rows(&project, 0, Some(0));
+        assert_eq!(
+            shape(&rows),
+            vec![
+                row(TreeKind::Project, 0, "solo", None),
+                row(TreeKind::Figure, 1, "solo", None),
+                row(TreeKind::Dataset, 2, "OH", Some(1)),
+            ]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.active).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        // A Figure without Datasets, and none active.
+        let empty = digiplot_core::Project::new("empty");
+        let rows = tree_rows(&empty, 0, None);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].active);
+    }
+
+    #[test]
+    fn tree_rows_of_two_figures_list_each_figures_datasets_below_it() {
+        let project = two_figure_project();
+        let rows = tree_rows(&project, 1, Some(0));
+        assert_eq!(
+            shape(&rows),
+            vec![
+                row(TreeKind::Project, 0, "paper", None),
+                row(TreeKind::Figure, 1, "fig-a", None),
+                row(TreeKind::Dataset, 2, "OH", Some(2)),
+                row(TreeKind::Dataset, 2, "H2O2", Some(0)),
+                row(TreeKind::Figure, 1, "Second", None),
+                row(TreeKind::Dataset, 2, "e-aq", Some(1)),
+            ]
+        );
+        // Each row names what a click selects.
+        let at = |i: usize| (rows[i].figure, rows[i].dataset);
+        assert_eq!(at(0), (None, None));
+        assert_eq!(at(1), (Some(0), None));
+        assert_eq!(at(3), (Some(0), Some(1)));
+        assert_eq!(at(4), (Some(1), None));
+        assert_eq!(at(5), (Some(1), Some(0)));
+        // Only the shown Figure and its active Dataset are marked: the same Dataset index in the
+        // other Figure is not.
+        assert_eq!(
+            rows.iter().map(|r| r.active).collect::<Vec<_>>(),
+            [false, false, false, false, true, true]
+        );
+        let rows = tree_rows(&project, 0, Some(1));
+        assert_eq!(
+            rows.iter().map(|r| r.active).collect::<Vec<_>>(),
+            [false, true, false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn a_figure_is_named_by_its_metadata_then_its_slug() {
+        let project = two_figure_project();
+        assert_eq!(figure_label(&project.figures[0]), "fig-a");
+        assert_eq!(figure_label(&project.figures[1]), "Second");
+    }
+
+    #[test]
+    fn the_status_line_names_the_figure_only_when_there_are_several() {
+        let project = two_figure_project();
+        assert_eq!(status_figure(&project, 0), "Figure fig-a (1 of 2)");
+        assert_eq!(status_figure(&project, 1), "Figure Second (2 of 2)");
+        assert_eq!(status_figure(&digiplot_core::Project::new("solo"), 0), "");
+        assert_eq!(status_figure(&project, 7), "");
     }
 
     const ALL_PANELS: [SidePanel; 5] = [

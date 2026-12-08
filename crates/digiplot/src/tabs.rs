@@ -22,7 +22,8 @@ pub struct Session {
     pub file: ProjectFile,
     pub history: History,
     pub saved: Project,
-    /// Index of the Figure the tab shows and edits: always 0 until a Project can hold several.
+    /// Index of the Figure the tab shows and edits (see [`Session::set_active_figure`]). The
+    /// fields below, from `view` to `axes`, belong to that Figure.
     pub active_figure: usize,
     pub view: View,
     /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
@@ -37,6 +38,52 @@ pub struct Session {
     /// Axis detection of the image within the Crop region it was run for: computed at the first
     /// Calibration click, and again only when the Crop region changed (see `App::axes`).
     pub axes: Option<(Option<CropRegion>, DetectedAxes)>,
+    /// What identifies the Figure whose state the fields above hold (see [`FigureKey`]).
+    shown: FigureKey,
+    /// What the Figures that are not the shown one keep of the fields above (their view, so its
+    /// zoom and pan come back, and the image read for them). A Figure never shown has no entry.
+    /// An entry is reused only for a Figure with the same [`FigureKey`], and dropped by
+    /// [`Session::forget_figure`].
+    parked: Vec<(FigureKey, FigureState)>,
+}
+
+/// What a parked [`FigureState`] was read for: the Figure's slug and image (its file name and
+/// pixel size, and the length and modification time of the image copy on disk). A Figure that
+/// takes the slug of one removed has another key unless its image is the same file, so it never
+/// inherits that Figure's view and image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FigureKey {
+    slug: String,
+    image_file: String,
+    width: u32,
+    height: u32,
+    /// Length and modification time of the image copy; none if it cannot be read.
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+impl FigureKey {
+    fn of(figure: &Figure, folder: &Path) -> Self {
+        let stamp = std::fs::metadata(figure.image_path(folder))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        Self {
+            slug: figure.slug.clone(),
+            image_file: figure.image_file.clone(),
+            width: figure.image_width,
+            height: figure.image_height,
+            stamp,
+        }
+    }
+}
+
+/// The per-Figure state of a [`Session`] while its Figure is not the shown one.
+struct FigureState {
+    view: View,
+    auto_fit: bool,
+    image: digiplot_core::RgbaImage,
+    image_colours: Vec<[u8; 3]>,
+    colours_for: Option<Option<CropRegion>>,
+    axes: Option<(Option<CropRegion>, DetectedAxes)>,
 }
 
 impl Session {
@@ -44,7 +91,9 @@ impl Session {
     pub fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
         let active_figure = 0;
         let figure = &project.figures[active_figure];
-        let image = figure.load_image(&file.figure_folder(figure))?.to_rgba8();
+        let folder = file.figure_folder(figure);
+        let shown = FigureKey::of(figure, &folder);
+        let image = figure.load_image(&folder)?.to_rgba8();
         let (w, h) = image.dimensions();
         Ok(Self {
             file,
@@ -57,7 +106,72 @@ impl Session {
             image_colours: Vec::new(),
             colours_for: None,
             axes: None,
+            shown,
+            parked: Vec::new(),
         })
+    }
+
+    /// True if Figure `index` of the Project is the one shown.
+    pub fn shows_figure(&self, index: usize) -> bool {
+        self.active_figure == index && index < self.history.project().figures.len()
+    }
+
+    /// Drop what is kept for the Figure with `slug` while it is not shown (its view and image):
+    /// to call when that Figure is removed, or its add undone, so a Figure that later takes the
+    /// slug starts afresh. (A kept entry is checked against the Figure's image before it is
+    /// reused, so this is a release of memory and a second guard, not the only one.)
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Figure add and remove of ticket 08 call it")
+    )]
+    pub fn forget_figure(&mut self, slug: &str) {
+        self.parked.retain(|(key, _)| key.slug != slug);
+    }
+
+    /// Show and edit the Figure at `index`: the shown Figure's view (zoom, pan, framing) and
+    /// image are kept for when it is shown again, and the Figure's own come back (a Figure not
+    /// shown before is read from its folder and framed). True if the Figure changed; false for
+    /// the Figure already shown and for an index that names none. On an error (its image cannot
+    /// be read) nothing changes.
+    pub fn set_active_figure(&mut self, index: usize) -> Result<bool, IoError> {
+        let project = self.history.project();
+        if index == self.active_figure || index >= project.figures.len() {
+            return Ok(false);
+        }
+        let target = &project.figures[index];
+        let folder = self.file.figure_folder(target);
+        let target_key = FigureKey::of(target, &folder);
+        let incoming = match self.parked.iter().position(|(key, _)| *key == target_key) {
+            Some(i) => self.parked.remove(i).1,
+            None => {
+                let image = target.load_image(&folder)?.to_rgba8();
+                let (w, h) = image.dimensions();
+                FigureState {
+                    view: View::new(f64::from(w), f64::from(h)),
+                    auto_fit: true,
+                    image,
+                    image_colours: Vec::new(),
+                    colours_for: None,
+                    axes: None,
+                }
+            }
+        };
+        let outgoing = FigureState {
+            view: std::mem::replace(&mut self.view, incoming.view),
+            auto_fit: std::mem::replace(&mut self.auto_fit, incoming.auto_fit),
+            image: std::mem::replace(&mut self.image, incoming.image),
+            image_colours: std::mem::replace(&mut self.image_colours, incoming.image_colours),
+            colours_for: std::mem::replace(&mut self.colours_for, incoming.colours_for),
+            axes: std::mem::replace(&mut self.axes, incoming.axes),
+        };
+        // What was shown is kept under the key it was read for (not the Project's Figure at the
+        // old index, which an undo may have changed), replacing an older entry of that slug.
+        let left = std::mem::replace(&mut self.shown, target_key);
+        self.parked.retain(|(key, _)| key.slug != left.slug);
+        self.parked.push((left, outgoing));
+        self.active_figure = index;
+        self.history.end_run();
+        Ok(true)
     }
 
     pub fn folder(&self) -> &Path {
@@ -1033,5 +1147,168 @@ mod tests {
         session.active_figure = 1;
         assert_eq!(session.figure().slug, "other");
         assert_eq!(session.project().name, "a");
+    }
+
+    /// A session of two Figures: the Project "a" with its image, and a second image added
+    /// through core's operation (a 20 x 10 image, so the two views differ).
+    fn two_figures(parent: &Path) -> Session {
+        let mut session = project(parent, "a");
+        let image = parent.join("second.png");
+        RgbaImage::from_raw(20, 10, vec![200u8; 20 * 10 * 4])
+            .unwrap()
+            .save(&image)
+            .unwrap();
+        let figure = session
+            .file
+            .new_figure_from_file(session.history.project(), &image)
+            .unwrap();
+        digiplot_core::add_figure(&mut session.history, figure).unwrap();
+        session
+    }
+
+    #[test]
+    fn switching_figure_keeps_each_figures_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = two_figures(dir.path());
+        assert_eq!(session.project().figures.len(), 2);
+        assert_eq!(session.image.dimensions(), (8, 6));
+
+        // Zoom and pan the first Figure; the user has moved the view (no more auto-fit).
+        session.view.set_viewport(400.0, 300.0);
+        session.view.fit();
+        session.view.zoom_at(10.0, 10.0, 2.0);
+        session.view.pan(15.0, -7.0);
+        session.auto_fit = false;
+        let first = (session.view.zoom(), session.view.offset());
+
+        // The second Figure shows its own image, framed afresh, and is not auto-fit-locked.
+        assert!(session.set_active_figure(1).unwrap());
+        assert_eq!(session.active_figure, 1);
+        assert_eq!(session.figure().slug, "second");
+        assert_eq!(session.image.dimensions(), (20, 10));
+        assert_eq!(session.view.image().width, 20.0);
+        assert!(session.auto_fit);
+        session.view.set_viewport(400.0, 300.0);
+        session.view.fit();
+        session.view.zoom_at(50.0, 50.0, 3.0);
+        session.auto_fit = false;
+        let second = (session.view.zoom(), session.view.offset());
+        assert_ne!(first, second);
+
+        // Back to the first: its image, zoom and pan are as it was left.
+        assert!(session.set_active_figure(0).unwrap());
+        assert_eq!(session.image.dimensions(), (8, 6));
+        assert_eq!((session.view.zoom(), session.view.offset()), first);
+        assert!(!session.auto_fit);
+        // And the second is as it was left too.
+        assert!(session.set_active_figure(1).unwrap());
+        assert_eq!((session.view.zoom(), session.view.offset()), second);
+        assert_eq!(session.image.dimensions(), (20, 10));
+
+        // The Project is the same one throughout: the tab keeps the Project's name.
+        let mut tabs = Tabs::from_sessions(vec![session], None);
+        assert_eq!(titles(&tabs), ["a"]);
+        assert_eq!(tabs.session().unwrap().figure().slug, "second");
+        assert!(tabs.session_mut().unwrap().set_active_figure(0).unwrap());
+        assert_eq!(titles(&tabs), ["a"]);
+    }
+
+    #[test]
+    fn switching_to_the_shown_figure_or_to_none_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = two_figures(dir.path());
+        assert!(!session.set_active_figure(0).unwrap());
+        assert!(!session.set_active_figure(2).unwrap());
+        assert_eq!(session.active_figure, 0);
+        assert_eq!(session.image.dimensions(), (8, 6));
+    }
+
+    #[test]
+    fn a_figure_whose_image_is_gone_is_not_shown_and_nothing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = two_figures(dir.path());
+        let second = session.project().figures[1].clone();
+        std::fs::remove_file(session.file.figure_folder(&second).join(&second.image_file)).unwrap();
+        assert!(session.set_active_figure(1).is_err());
+        // The Figure asked for is not shown: a caller that goes on to select a Dataset of it
+        // (the tree) checks this, and must not select one of the Figure still shown.
+        assert!(!session.shows_figure(1));
+        assert!(session.shows_figure(0));
+        assert_eq!(session.active_figure, 0);
+        assert_eq!(session.image.dimensions(), (8, 6));
+    }
+
+    #[test]
+    fn edits_and_exports_follow_the_active_figure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = two_figures(dir.path());
+        session.set_active_figure(1).unwrap();
+        let index = session.active_figure;
+        session
+            .history
+            .edit_figure(index, |f| f.add_dataset("OH").map(|_| ()))
+            .unwrap();
+        assert!(session.project().figures[0].datasets.is_empty());
+        assert_eq!(session.figure().datasets.len(), 1);
+        assert_eq!(
+            session.figure_folder(),
+            session.file.folder().join("figures").join("second")
+        );
+    }
+
+    #[test]
+    fn a_figure_that_takes_the_slug_of_a_removed_one_does_not_inherit_its_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = two_figures(dir.path());
+        // Show the second Figure (8 x 6 -> 20 x 10), zoom it, and go back: it is parked.
+        session.set_active_figure(1).unwrap();
+        session.view.set_viewport(400.0, 300.0);
+        session.view.zoom_at(50.0, 50.0, 3.0);
+        session.auto_fit = false;
+        let stale_zoom = session.view.zoom();
+        session.set_active_figure(0).unwrap();
+
+        // Remove it and add another Figure that takes its slug, with an image of another size.
+        let removed = digiplot_core::remove_figure(&mut session.history, 1).unwrap();
+        assert_eq!(removed.slug, "second");
+        let other = dir.path().join("third.png");
+        RgbaImage::from_raw(30, 12, vec![10u8; 30 * 12 * 4])
+            .unwrap()
+            .save(&other)
+            .unwrap();
+        let mut figure = session
+            .file
+            .new_figure_from_file(session.history.project(), &other)
+            .unwrap();
+        figure.slug = "second".into();
+        std::fs::create_dir_all(session.file.figure_folder(&figure)).unwrap();
+        std::fs::copy(
+            &other,
+            session.file.figure_folder(&figure).join(&figure.image_file),
+        )
+        .unwrap();
+        digiplot_core::add_figure(&mut session.history, figure).unwrap();
+
+        // Its own image and a fresh frame, not the removed Figure's.
+        assert!(session.set_active_figure(1).unwrap());
+        assert_eq!(session.image.dimensions(), (30, 12));
+        assert!(session.auto_fit);
+        assert_ne!(session.view.zoom(), stale_zoom);
+    }
+
+    #[test]
+    fn forgetting_a_figure_drops_what_is_kept_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = two_figures(dir.path());
+        session.set_active_figure(1).unwrap();
+        session.auto_fit = false;
+        session.set_active_figure(0).unwrap();
+        session.forget_figure("second");
+        // Shown again, it is read afresh: framed, not as it was left.
+        session.set_active_figure(1).unwrap();
+        assert!(session.auto_fit);
+        // The Figure shown is not forgotten by this: it stays where it is.
+        session.forget_figure("second");
+        assert_eq!(session.image.dimensions(), (20, 10));
     }
 }

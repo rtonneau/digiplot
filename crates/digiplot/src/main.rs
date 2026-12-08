@@ -64,6 +64,7 @@ struct Models {
     crosses: Rc<VecModel<CalCross>>,
     slots: Rc<VecModel<SlotItem>>,
     datasets: Rc<VecModel<DatasetItem>>,
+    tree: Rc<VecModel<TreeItem>>,
     points: Rc<VecModel<PointItem>>,
     image_colours: Rc<VecModel<Color>>,
 }
@@ -76,6 +77,7 @@ impl Models {
             crosses: Rc::new(VecModel::default()),
             slots: Rc::new(VecModel::default()),
             datasets: Rc::new(VecModel::default()),
+            tree: Rc::new(VecModel::default()),
             points: Rc::new(VecModel::default()),
             image_colours: Rc::new(VecModel::default()),
         }
@@ -87,6 +89,7 @@ impl Models {
         ui.set_crosses(ModelRc::from(self.crosses.clone()));
         ui.set_cal_slots(ModelRc::from(self.slots.clone()));
         ui.set_datasets(ModelRc::from(self.datasets.clone()));
+        ui.set_tree(ModelRc::from(self.tree.clone()));
         ui.set_points(ModelRc::from(self.points.clone()));
         ui.set_image_colours(ModelRc::from(self.image_colours.clone()));
     }
@@ -1028,6 +1031,63 @@ impl App {
         };
         self.tab_mut().selection.select_dataset(index);
         self.info(format!("Active Dataset: {name}."));
+    }
+
+    /// A click on row `row` of the Project panel's tree: a Figure row shows that Figure, a
+    /// Dataset row shows its Figure and makes the Dataset the active one, the Project row does
+    /// nothing.
+    fn select_tree_row(&mut self, ui: &AppWindow, row: usize) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let rows = state::tree_rows(s.project(), s.active_figure, self.tab().selection.active);
+        let Some(row) = rows.get(row) else {
+            return;
+        };
+        let (Some(figure), dataset) = (row.figure, row.dataset) else {
+            return;
+        };
+        // The Dataset is selected only on the Figure that was asked for: when that Figure could
+        // not be shown, its error stays on the status line and nothing else changes.
+        if self.select_figure(ui, figure)
+            && let Some(dataset) = dataset
+        {
+            self.select_dataset(dataset);
+        }
+    }
+
+    /// Show Figure `index` of the active tab: its image, with the zoom and pan it was left at.
+    /// The selection and the Calibration run belong to the Figure that was shown, so they start
+    /// afresh. A Figure whose image cannot be read stays unshown, with the reason in the status
+    /// line. True if Figure `index` is the one shown when it returns.
+    fn select_figure(&mut self, ui: &AppWindow, index: usize) -> bool {
+        self.end_nudge_run();
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_mut() else {
+            return false;
+        };
+        match s.set_active_figure(index) {
+            Ok(false) => return s.shows_figure(index),
+            Ok(true) => {}
+            Err(e) => {
+                self.error(format!("Cannot show that Figure: {e}"));
+                return false;
+            }
+        }
+        tab.drag = Drag::None;
+        tab.eyedropper = false;
+        tab.calibrate = if tab.mode == state::Mode::Calibrate {
+            Calibrate::start(&s.figure().calibration)
+        } else {
+            Calibrate::default()
+        };
+        tab.selection = Selection::default();
+        tab.selection.normalise(s.figure());
+        let message = format!("Figure: {}.", state::figure_label(s.figure()),);
+        self.show_active(ui);
+        self.focus_canvas = true;
+        self.info(message);
+        true
     }
 
     /// The Trace control: Auto-trace the Dataset `dataset` (the active one when the button was
@@ -2061,6 +2121,8 @@ fn push(ui: &AppWindow, app: &mut App) {
         sync(&app.models.crosses, Vec::new());
         sync(&app.models.slots, Vec::new());
         sync(&app.models.datasets, Vec::new());
+        sync(&app.models.tree, Vec::new());
+        ui.set_figure_status("".into());
         sync(&app.models.points, Vec::new());
         sync(&app.models.image_colours, Vec::new());
         ui.set_dataset_colour(Color::from_rgb_u8(0, 0, 0));
@@ -2200,6 +2262,22 @@ fn push(ui: &AppWindow, app: &mut App) {
         })
         .collect();
     sync(&app.models.datasets, datasets);
+    let tree = state::tree_rows(project, s.active_figure, tab.selection.active)
+        .into_iter()
+        .map(|r| TreeItem {
+            kind: match r.kind {
+                state::TreeKind::Project => 0,
+                state::TreeKind::Figure => 1,
+                state::TreeKind::Dataset => 2,
+            },
+            depth: r.depth as i32,
+            label: r.label.into(),
+            count: r.count.map_or(-1, |n| n as i32),
+            active: r.active,
+        })
+        .collect();
+    sync(&app.models.tree, tree);
+    ui.set_figure_status(state::status_figure(project, s.active_figure).into());
     sync(
         &app.models.image_colours,
         s.image_colours.iter().copied().map(rgb_color).collect(),
@@ -2733,6 +2811,13 @@ impl Ctx {
         self.update(move |ui, app| app.select_tab(ui, index));
     }
 
+    /// A click on row `row` of the Project panel's tree. A field typed in is committed first, to
+    /// the Figure it was typed under, not the one the click shows.
+    fn select_tree_row(&self, row: usize) {
+        self.commit_fields();
+        self.update(move |ui, app| app.select_tree_row(ui, row));
+    }
+
     /// Close tab `index`; one with unsaved changes asks first, and stays open on No.
     fn close_tab(&self, index: usize) {
         self.commit_fields();
@@ -3220,6 +3305,12 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_dataset_select(move |i| {
         if let Ok(i) = usize::try_from(i) {
             c.update(move |_, app| app.select_dataset(i));
+        }
+    });
+    let c = ctx.clone();
+    ui.on_tree_select(move |row| {
+        if let Ok(row) = usize::try_from(row) {
+            c.select_tree_row(row);
         }
     });
     let c = ctx.clone();
