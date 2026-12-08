@@ -614,6 +614,8 @@ export component AppWindow inherits Window {
     in property <int> settings-loupe-factor;
     in-out property <bool> settings-loupe-always;
     in property <string> default-folder;
+    // Metadata panel shown (View menu); a saved setting.
+    in property <bool> show-metadata;
     in property <int> marker-size: 1;
     in property <float> marker-scale: 1;
 
@@ -734,6 +736,7 @@ export component AppWindow inherits Window {
     callback canvas-nudge(dx: int, dy: int, shift: bool);
     callback loupe-set-factor(factor: int);
     callback loupe-set-always(on: bool);
+    callback set-show-metadata(on: bool);
 
     callback cal-apply(x1: string, x2: string, y1: string, y2: string);
     callback cal-recalibrate();
@@ -823,6 +826,13 @@ export component AppWindow inherits Window {
             }
         }
         Menu {
+            title: "View";
+            MenuItem {
+                title: root.show-metadata ? "✓ Metadata" : "Metadata";
+                activated => { root.set-show-metadata(!root.show-metadata); canvas.take-focus(); }
+            }
+        }
+        Menu {
             title: "Help";
             MenuItem {
                 title: "About";
@@ -832,6 +842,31 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
+        // View toolbar under the menu bar: view controls that stay within reach (the Loupe for now).
+        Rectangle {
+            height: 30px;
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 4px;
+                alignment: start;
+                Text {
+                    text: "Loupe";
+                    vertical-alignment: center;
+                }
+                for f in [0, 2, 4, 8]: Button {
+                    text: f == 0 ? "Off" : f + "×";
+                    primary: root.loupe-factor == f;
+                    clicked => { root.loupe-set-factor(f); canvas.take-focus(); }
+                }
+                CheckBox {
+                    text: "always on";
+                    checked <=> root.loupe-always;
+                    toggled => { root.loupe-set-always(self.checked); canvas.take-focus(); }
+                }
+            }
+        }
         HorizontalBox {
             alignment: start;
             Button {
@@ -1229,7 +1264,7 @@ export component AppWindow inherits Window {
             VerticalBox {
                 width: 310px;
                 alignment: start;
-                GroupBox {
+                if root.show-metadata: GroupBox {
                     title: "Metadata (literarthur digitise)";
                     enabled: root.has-project;
                     VerticalLayout {
@@ -1338,28 +1373,6 @@ export component AppWindow inherits Window {
                                 command-edit.clear-selection();
                                 root.command-copied();
                             }
-                        }
-                    }
-                }
-                GroupBox {
-                    title: "Loupe";
-                    VerticalLayout {
-                        spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 4px;
-                            for f in [0, 2, 4, 8]: Button {
-                                text: f == 0 ? "off" : f + "×";
-                                primary: root.loupe-factor == f;
-                                clicked => { root.loupe-set-factor(f); canvas.take-focus(); }
-                            }
-                        }
-                        CheckBox {
-                            text: "Always show";
-                            checked <=> root.loupe-always;
-                            toggled => { root.loupe-set-always(self.checked); canvas.take-focus(); }
-                        }
-                        Hint {
-                            text: "Follows the cursor in Calibrate and Pick modes; every mode with Always show. Magnifies the current zoom.";
                         }
                     }
                 }

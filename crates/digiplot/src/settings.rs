@@ -60,6 +60,8 @@ pub struct Settings {
     /// Folder where Open image… creates new Projects (none: ask each time).
     pub default_folder: Option<PathBuf>,
     pub marker_size: MarkerSize,
+    /// Metadata panel shown in the side panel (View menu).
+    pub show_metadata: bool,
     /// Recent Project folders, newest first.
     pub recent: Vec<PathBuf>,
 }
@@ -71,6 +73,7 @@ impl Default for Settings {
             loupe_always: false,
             default_folder: None,
             marker_size: MarkerSize::default(),
+            show_metadata: false,
             recent: Vec::new(),
         }
     }
@@ -160,6 +163,7 @@ mod tests {
         assert!(!s.loupe_always);
         assert_eq!(s.default_folder, None);
         assert_eq!(s.marker_size, MarkerSize::M);
+        assert!(!s.show_metadata);
         assert!(s.recent.is_empty());
     }
 
@@ -222,6 +226,7 @@ mod tests {
             loupe_always: true,
             default_folder: Some(p("data")),
             marker_size: MarkerSize::L,
+            show_metadata: true,
             recent: vec![p("x"), p("y")],
         };
         let nested = dir.path().join("new").join("digiplot");
@@ -266,5 +271,7 @@ mod tests {
         assert!(s.loupe_always);
         assert_eq!(s.marker_size, MarkerSize::S);
         assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
+        // A file from before the Metadata toggle loads with the panel hidden.
+        assert!(!s.show_metadata);
     }
 }

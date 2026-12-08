@@ -258,6 +258,12 @@ impl App {
         self.save_settings();
     }
 
+    /// View menu: show or hide the Metadata panel. Saved.
+    fn set_show_metadata(&mut self, on: bool) {
+        self.settings.show_metadata = on;
+        self.save_settings();
+    }
+
     fn set_default_folder(&mut self, folder: Option<PathBuf>) {
         self.settings.default_folder = folder;
         self.save_settings();
@@ -1422,6 +1428,7 @@ fn push(ui: &AppWindow, app: &mut App) {
             .unwrap_or_default()
             .into(),
     );
+    ui.set_show_metadata(app.settings.show_metadata);
     ui.set_marker_size(app.settings.marker_size.index());
     ui.set_marker_scale(app.settings.marker_size.scale() as f32);
     ui.set_panning(app.drag.is_panning());
@@ -2115,6 +2122,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
             c.update(move |_, app| app.loupe_factor = factor);
         }
     });
+    let c = ctx.clone();
+    ui.on_set_show_metadata(move |on| c.update(move |_, app| app.set_show_metadata(on)));
     let c = ctx.clone();
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
 
