@@ -8,7 +8,11 @@ license.workspace = true
 [dependencies]
 digiplot-core.workspace = true
 # raw-window-handle-06: parents the rfd dialogs to the window, so they are modal.
-slint = { workspace = true, features = ["raw-window-handle-06"] }
+# unstable-winit-030: Slint 1.19 does not hand the OS's file drops to the window (its DropArea is
+# for drags inside the app), so the dropped files are read from winit's window events.
+slint = { workspace = true, features = ["raw-window-handle-06", "unstable-winit-030"] }
+# The clipboard's image (Slint's clipboard is text only).
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 rfd.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

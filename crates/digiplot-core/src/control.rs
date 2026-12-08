@@ -19,6 +19,9 @@
 //! {"error": "nothing to undo"}
 //! ```
 //!
+//! A request that acts on a Project names it with an optional `project` folder (none: the active
+//! tab), and [`Request::ListTabs`] lists what is open ([`TabInfo`]).
+//!
 //! The results shared by both modes of `digiplot-mcp` ([`ProjectInfo`], [`View`], [`Step`],
 //! [`Saved`], [`Exported`]) are defined here, so the window and the server read the same shapes.
 
@@ -32,11 +35,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_view::{AgentViewInfo, render_agent_view};
+use crate::agent_view::{AgentViewInfo, render_agent_view_with_zones};
 use crate::axes::DetectedAxes;
 use crate::export::{digitise_command, save_export};
 use crate::history::History;
-use crate::ops::{OpOutcome, Operation, ProjectState};
+use crate::ops::{DatasetRef, OpOutcome, Operation, ProjectState, resolve};
 use crate::overlay::save_overlay;
 use crate::project::{CropRegion, Project};
 
@@ -98,13 +101,21 @@ impl ProjectInfo {
 
 /// What the Agent view should show: `region` in full-image pixels (default: the Crop region,
 /// else the whole image), `zoom` in output pixels per image pixel, `max_size` the cap on the
-/// output's long side.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// output's long side, `zones_of` a Dataset whose Trace zones are tinted on the picture.
+///
+/// `project` is not part of the picture: it names the Project (folder) a window should render, as
+/// on every request that acts on a Project; none means the active tab. It is left out of the
+/// wire when none, so a window older than the field still understands the request.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewRequest {
     pub region: Option<CropRegion>,
     pub zoom: Option<f64>,
     pub max_size: Option<u32>,
+    #[serde(default)]
+    pub zones_of: Option<DatasetRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<PathBuf>,
 }
 
 /// A rendered Agent view: PNG bytes (base64 text in JSON) and what they show.
@@ -122,12 +133,19 @@ impl View {
         image: &image::RgbaImage,
         request: ViewRequest,
     ) -> Result<Self, String> {
-        let (view, info) = render_agent_view(
+        let zones_of = request
+            .zones_of
+            .as_ref()
+            .map(|d| resolve(project, d))
+            .transpose()
+            .map_err(|e| format!("no view: {e}"))?;
+        let (view, info) = render_agent_view_with_zones(
             project,
             image,
             request.region,
             request.zoom,
             request.max_size,
+            zones_of,
         )
         .map_err(|e| format!("no view: {e}"))?;
         let mut png = Vec::new();
@@ -199,12 +217,57 @@ impl Hello {
     }
 }
 
+/// One open Project of the window, as [`Request::ListTabs`] lists it. A tab without a Project
+/// (the Start page) is not listed: there is nothing in it to act on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabInfo {
+    /// The Project folder: what the `project` of a request names.
+    pub folder: PathBuf,
+    /// The Project's name.
+    pub name: String,
+    /// The tab the user is on; requests without a `project` act on it.
+    pub active: bool,
+    /// The Project has changes that are not in `project.json` yet.
+    pub dirty: bool,
+}
+
+/// The error for a request whose `project` is not open: it lists the open tabs.
+pub fn unknown_project(folder: &Path, tabs: &[TabInfo]) -> String {
+    let open = if tabs.is_empty() {
+        "no Project is open".to_string()
+    } else {
+        let list: Vec<String> = tabs
+            .iter()
+            .map(|t| {
+                format!(
+                    "`{}` ({}{}{})",
+                    t.name,
+                    t.folder.display(),
+                    if t.active { ", active" } else { "" },
+                    if t.dirty { ", unsaved" } else { "" },
+                )
+            })
+            .collect();
+        format!("the open tabs are {}", list.join("; "))
+    };
+    format!(
+        "no open tab holds the Project `{}`: {open}. Name one of these folders as `project`, \
+         leave `project` out to act on the active tab, or open it first with open_project",
+        folder.display()
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
 // The protocol.
 // ---------------------------------------------------------------------------------------------
 
 /// One request to the window. Paths should be absolute: the window's working directory is not
 /// the client's.
+///
+/// A request that acts on a Project carries an optional `project`, the folder of the tab to act
+/// on: none means the active tab (so a client that never heard of the field keeps working), and a
+/// request on a background tab applies to that tab's History without showing it. A folder that no
+/// tab holds is an error that lists the open tabs. The field is left out of the wire when none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -214,25 +277,54 @@ pub enum Request {
     OpenProject { folder: PathBuf },
     /// Create a Project folder from an image inside `parent` and open it ([`Reply::Project`]).
     NewProject { image: PathBuf, parent: PathBuf },
-    /// The open Project ([`Reply::Project`]).
-    State,
+    /// The tabs that hold a Project ([`Reply::Tabs`]).
+    ListTabs,
+    /// A tab's Project ([`Reply::Project`]).
+    State {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
     /// Apply one Operation as one undo step ([`Reply::Outcome`]).
-    Apply { op: Operation },
-    /// Render the Agent view ([`Reply::View`]).
+    Apply {
+        op: Operation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
+    /// Render the Agent view ([`Reply::View`]); the tab is the request's `project`.
     View(ViewRequest),
     /// Axis detection in `region`, else the Crop region, else the whole image ([`Reply::Axes`]).
-    DetectAxes { region: Option<CropRegion> },
+    DetectAxes {
+        region: Option<CropRegion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
     /// The saturated colours in `region`, else the Crop region, else the whole image
     /// ([`Reply::Colours`]).
-    ImageColours { region: Option<CropRegion> },
+    ImageColours {
+        region: Option<CropRegion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
     /// One undo step ([`Reply::Step`]).
-    Undo,
+    Undo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
     /// One redo step ([`Reply::Step`]).
-    Redo,
+    Redo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
     /// Write `project.json` ([`Reply::Saved`]), refused when it changed on disk.
-    Save,
+    Save {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
     /// Write the Export and the Overlay ([`Reply::Exported`]).
-    Export,
+    Export {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
 }
 
 /// The window's answer to one [`Request`]: the result its request names, or an error message
@@ -243,6 +335,7 @@ pub enum Reply {
     Hello(Hello),
     /// Boxed: by far the largest result.
     Project(Box<ProjectInfo>),
+    Tabs(Vec<TabInfo>),
     Outcome(OpOutcome),
     View(View),
     Axes(DetectedAxes),
@@ -259,6 +352,7 @@ impl Reply {
         match self {
             Self::Hello(_) => "hello",
             Self::Project(_) => "project",
+            Self::Tabs(_) => "tabs",
             Self::Outcome(_) => "outcome",
             Self::View(_) => "view",
             Self::Axes(_) => "axes",
@@ -523,6 +617,7 @@ impl Remote {
         let (port, timeout) = (self.port, self.timeout);
         let connection = self.connect()?;
         match connection.exchange(request) {
+            Ok(Reply::Error(message)) => Ok(Reply::Error(older_window_hint(message))),
             Ok(reply) => Ok(reply),
             Err(failure) => {
                 self.connection = None;
@@ -584,42 +679,86 @@ impl Remote {
         expect!(self.call(&Request::NewProject { image, parent })?, Project).map(|p| *p)
     }
 
-    /// The window's Project.
-    pub fn state(&mut self) -> Result<ProjectInfo, String> {
-        expect!(self.call(&Request::State)?, Project).map(|p| *p)
+    /// The tabs of the window that hold a Project.
+    pub fn list_tabs(&mut self) -> Result<Vec<TabInfo>, String> {
+        expect!(self.call(&Request::ListTabs)?, Tabs)
     }
 
-    /// Apply one Operation in the window, as one undo step.
-    pub fn apply(&mut self, op: Operation) -> Result<OpOutcome, String> {
-        expect!(self.call(&Request::Apply { op })?, Outcome)
+    /// The Project of the tab holding `project`, else of the active tab.
+    pub fn state(&mut self, project: Option<&Path>) -> Result<ProjectInfo, String> {
+        let project = project.map(absolute);
+        expect!(self.call(&Request::State { project })?, Project).map(|p| *p)
     }
 
-    pub fn view(&mut self, request: ViewRequest) -> Result<View, String> {
+    /// Apply one Operation in the window, as one undo step of the tab holding `project`, else of
+    /// the active tab.
+    pub fn apply(&mut self, project: Option<&Path>, op: Operation) -> Result<OpOutcome, String> {
+        let project = project.map(absolute);
+        expect!(self.call(&Request::Apply { op, project })?, Outcome)
+    }
+
+    /// Render the Agent view of the tab named by `request.project`, else of the active tab.
+    pub fn view(&mut self, mut request: ViewRequest) -> Result<View, String> {
+        request.project = request.project.as_deref().map(absolute);
         expect!(self.call(&Request::View(request))?, View)
     }
 
-    pub fn detect_axes(&mut self, region: Option<CropRegion>) -> Result<DetectedAxes, String> {
-        expect!(self.call(&Request::DetectAxes { region })?, Axes)
+    pub fn detect_axes(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> Result<DetectedAxes, String> {
+        let project = project.map(absolute);
+        expect!(self.call(&Request::DetectAxes { region, project })?, Axes)
     }
 
-    pub fn image_colours(&mut self, region: Option<CropRegion>) -> Result<Vec<[u8; 3]>, String> {
-        expect!(self.call(&Request::ImageColours { region })?, Colours)
+    pub fn image_colours(
+        &mut self,
+        project: Option<&Path>,
+        region: Option<CropRegion>,
+    ) -> Result<Vec<[u8; 3]>, String> {
+        let project = project.map(absolute);
+        expect!(
+            self.call(&Request::ImageColours { region, project })?,
+            Colours
+        )
     }
 
-    pub fn undo(&mut self) -> Result<Step, String> {
-        expect!(self.call(&Request::Undo)?, Step)
+    pub fn undo(&mut self, project: Option<&Path>) -> Result<Step, String> {
+        let project = project.map(absolute);
+        expect!(self.call(&Request::Undo { project })?, Step)
     }
 
-    pub fn redo(&mut self) -> Result<Step, String> {
-        expect!(self.call(&Request::Redo)?, Step)
+    pub fn redo(&mut self, project: Option<&Path>) -> Result<Step, String> {
+        let project = project.map(absolute);
+        expect!(self.call(&Request::Redo { project })?, Step)
     }
 
-    pub fn save(&mut self) -> Result<Saved, String> {
-        expect!(self.call(&Request::Save)?, Saved)
+    pub fn save(&mut self, project: Option<&Path>) -> Result<Saved, String> {
+        let project = project.map(absolute);
+        expect!(self.call(&Request::Save { project })?, Saved)
     }
 
-    pub fn export(&mut self) -> Result<Exported, String> {
-        expect!(self.call(&Request::Export)?, Exported)
+    pub fn export(&mut self, project: Option<&Path>) -> Result<Exported, String> {
+        let project = project.map(absolute);
+        expect!(self.call(&Request::Export { project })?, Exported)
+    }
+}
+
+/// A window that does not know a request or field of this client (`list_tabs`, `project`)
+/// refuses it as "not a digiplot control request"; say that the window is older, not the request
+/// wrong. Any other message is returned as it is.
+fn older_window_hint(message: String) -> String {
+    if message.starts_with("not a digiplot control request")
+        && (message.contains("list_tabs") || message.contains("`project`"))
+    {
+        format!(
+            "{message}. The digiplot window is probably older than this digiplot-mcp (it does not \
+             know list_tabs or the `project` argument): restart the window from the same build \
+             as digiplot-mcp"
+        )
+    } else {
+        message
     }
 }
 
@@ -689,6 +828,7 @@ mod tests {
                 name: "OH".into(),
                 colour: Some(ColourSpec::Hex("#e6194b".into())),
             },
+            project: None,
         })
         .unwrap();
         assert!(!line.contains('\n'));
@@ -696,7 +836,10 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&line).unwrap(),
             json!({"request": "apply", "op": {"op": "add_dataset", "name": "OH", "colour": "#e6194b"}})
         );
-        assert_eq!(request(json!({"request": "state"})), Ok(Request::State));
+        assert_eq!(
+            request(json!({"request": "state"})),
+            Ok(Request::State { project: None })
+        );
         assert_eq!(
             request(json!({"request": "view", "zoom": 4})),
             Ok(Request::View(ViewRequest {
@@ -706,7 +849,10 @@ mod tests {
         );
         assert_eq!(
             request(json!({"request": "detect_axes"})),
-            Ok(Request::DetectAxes { region: None })
+            Ok(Request::DetectAxes {
+                region: None,
+                project: None
+            })
         );
         let every = [
             Request::Hello,
@@ -717,34 +863,172 @@ mod tests {
                 image: "a.png".into(),
                 parent: ".".into(),
             },
-            Request::State,
+            Request::ListTabs,
+            Request::State { project: None },
+            Request::State {
+                project: Some("a.digiplot".into()),
+            },
             Request::Apply {
                 op: Operation::AutoTrace {
                     dataset: 0.into(),
                     kind: TraceKind::Line,
                     n: Some(12),
+                    metric: None,
                     tolerance: None,
                     replace: true,
                 },
+                project: Some("b.digiplot".into()),
             },
             Request::View(ViewRequest::default()),
+            Request::View(ViewRequest {
+                project: Some("b.digiplot".into()),
+                ..ViewRequest::default()
+            }),
             Request::DetectAxes {
                 region: Some(CropRegion::new(1.0, 2.0, 3.0, 4.0).unwrap()),
+                project: None,
             },
-            Request::ImageColours { region: None },
-            Request::Undo,
-            Request::Redo,
-            Request::Save,
-            Request::Export,
+            Request::ImageColours {
+                region: None,
+                project: Some("b.digiplot".into()),
+            },
+            Request::Undo { project: None },
+            Request::Redo { project: None },
+            Request::Save { project: None },
+            Request::Export {
+                project: Some("b.digiplot".into()),
+            },
         ];
         for r in every {
             let line = serde_json::to_string(&r).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), r, "{line}");
         }
+        // `project` is left out when none, so a window older than the field reads the request;
+        // and a request without it (an old client) acts on the active tab.
+        for (r, wire) in [
+            (
+                Request::State { project: None },
+                json!({"request": "state"}),
+            ),
+            (Request::Undo { project: None }, json!({"request": "undo"})),
+            (
+                Request::View(ViewRequest::default()),
+                json!({"request": "view", "region": null, "zoom": null, "max_size": null,
+                       "zones_of": null}),
+            ),
+            (
+                Request::Save {
+                    project: Some("a.digiplot".into()),
+                },
+                json!({"request": "save", "project": "a.digiplot"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&r).unwrap(), wire);
+            assert_eq!(request(wire), Ok(r));
+        }
+        assert_eq!(
+            request(json!({"request": "apply", "op": {"op": "clear_crop"}})),
+            Ok(Request::Apply {
+                op: Operation::ClearCrop,
+                project: None
+            })
+        );
         let err = request(json!({"request": "fly"})).unwrap_err();
         assert!(err.contains("unknown variant `fly`"), "{err}");
         let err = request(json!({"request": "detect_axes", "regoin": null})).unwrap_err();
         assert!(err.contains("regoin"), "{err}");
+    }
+
+    #[test]
+    fn a_remote_lists_tabs_and_sends_each_project_as_an_absolute_path() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let port = listen(move |request| {
+            log.lock().unwrap().push(request.clone());
+            echo_state(request)
+        });
+        let mut remote = Remote::new(port);
+        let tabs = remote.list_tabs().unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].active && !tabs[0].dirty && tabs[0].name == "a");
+        // A named Project is made absolute (the window's working directory is not ours).
+        remote.state(Some(Path::new("rel.digiplot"))).unwrap_err();
+        remote
+            .view(ViewRequest {
+                project: Some("rel.digiplot".into()),
+                ..ViewRequest::default()
+            })
+            .unwrap_err();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[1], Request::ListTabs);
+        match (&seen[2], &seen[3]) {
+            (
+                Request::State {
+                    project: Some(state),
+                },
+                Request::View(ViewRequest {
+                    project: Some(view),
+                    ..
+                }),
+            ) => {
+                assert!(state.is_absolute() && state.ends_with("rel.digiplot"));
+                assert!(view.is_absolute() && view.ends_with("rel.digiplot"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_older_window_refusing_list_tabs_or_project_is_named_as_older() {
+        // What a window without the field says (it denies unknown fields and closes).
+        let port = listen(|request| {
+            match request {
+            Request::Hello => Reply::Hello(Hello::this()),
+            _ => Reply::Error(
+                "not a digiplot control request (unknown variant `list_tabs`); the connection is closed"
+                    .into(),
+            ),
+        }
+        });
+        let err = Remote::new(port).list_tabs().unwrap_err();
+        assert!(
+            err.contains("unknown variant `list_tabs`")
+                && err.contains("older than this digiplot-mcp")
+                && err.contains("same build"),
+            "{err}"
+        );
+        // Another refusal, or another message, is passed on as it is.
+        assert_eq!(
+            older_window_hint("not a digiplot control request (unknown variant `fly`)".into()),
+            "not a digiplot control request (unknown variant `fly`)"
+        );
+        assert_eq!(
+            older_window_hint("nothing to undo".into()),
+            "nothing to undo"
+        );
+    }
+
+    #[test]
+    fn an_unknown_project_error_lists_the_open_tabs() {
+        let tab = |name: &str, active, dirty| TabInfo {
+            folder: format!("/w/{name}.digiplot").into(),
+            name: name.into(),
+            active,
+            dirty,
+        };
+        let err = unknown_project(
+            Path::new("/w/c.digiplot"),
+            &[tab("a", false, true), tab("b", true, false)],
+        );
+        assert!(
+            err.contains("`/w/c.digiplot`")
+                && err.contains("`a` (/w/a.digiplot, unsaved)")
+                && err.contains("`b` (/w/b.digiplot, active)")
+                && err.contains("open_project"),
+            "{err}"
+        );
+        let err = unknown_project(Path::new("/w/c.digiplot"), &[]);
+        assert!(err.contains("no Project is open"), "{err}");
     }
 
     #[test]
@@ -807,8 +1091,14 @@ mod tests {
     fn echo_state(request: Request) -> Reply {
         match request {
             Request::Hello => Reply::Hello(Hello::this()),
-            Request::State => Reply::Error("no Project open".into()),
-            Request::Undo => Reply::Step(Step {
+            Request::State { .. } => Reply::Error("no Project open".into()),
+            Request::ListTabs => Reply::Tabs(vec![TabInfo {
+                folder: "/w/a.digiplot".into(),
+                name: "a".into(),
+                active: true,
+                dirty: false,
+            }]),
+            Request::Undo { .. } => Reply::Step(Step {
                 message: "undid".into(),
                 can_undo: false,
                 can_redo: true,
@@ -820,7 +1110,7 @@ mod tests {
     #[test]
     fn nothing_listening_says_how_to_start_the_window() {
         let port = free_port();
-        let err = Remote::new(port).state().unwrap_err();
+        let err = Remote::new(port).state(None).unwrap_err();
         assert!(
             err.contains(&format!("digiplot --control {port}")) && err.contains("no digiplot"),
             "{err}"
@@ -831,11 +1121,11 @@ mod tests {
     fn a_remote_gets_typed_results_and_the_windows_errors() {
         let port = listen(echo_state);
         let mut remote = Remote::new(port);
-        assert_eq!(remote.state().unwrap_err(), "no Project open");
-        let step = remote.undo().unwrap();
+        assert_eq!(remote.state(None).unwrap_err(), "no Project open");
+        let step = remote.undo(None).unwrap();
         assert!(step.can_redo);
         // A reply of the wrong kind is named, not misread.
-        let err = remote.redo().unwrap_err();
+        let err = remote.redo(None).unwrap_err();
         assert!(err.contains("unexpected"), "{err}");
     }
 
@@ -905,9 +1195,9 @@ mod tests {
     fn a_second_client_is_refused_until_the_first_leaves() {
         let port = listen(echo_state);
         let mut first = Remote::new(port);
-        first.undo().unwrap();
+        first.undo(None).unwrap();
         let mut second = Remote::new(port);
-        let err = second.undo().unwrap_err();
+        let err = second.undo(None).unwrap_err();
         assert!(
             err.contains("busy") && err.contains("another client"),
             "{err}"
@@ -915,7 +1205,7 @@ mod tests {
         drop(first);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match second.undo() {
+            match second.undo(None) {
                 Ok(_) => break,
                 Err(e) if Instant::now() < deadline && e.contains("busy") => {
                     thread::sleep(Duration::from_millis(20));
@@ -930,13 +1220,15 @@ mod tests {
         let slow = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&slow);
         let port = listen(move |request| {
-            if request == Request::Undo && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if request == (Request::Undo { project: None })
+                && calls.fetch_add(1, Ordering::SeqCst) == 0
+            {
                 thread::sleep(Duration::from_millis(800));
             }
             echo_state(request)
         });
         let mut remote = Remote::with_timeout(port, Duration::from_millis(200));
-        let err = remote.undo().unwrap_err();
+        let err = remote.undo(None).unwrap_err();
         assert!(
             err.contains("no reply") && err.contains("may still be applied"),
             "{err}"
@@ -944,7 +1236,7 @@ mod tests {
         // The window finishes the slow request, finds the client gone and serves the next one.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match remote.undo() {
+            match remote.undo(None) {
                 Ok(step) => {
                     assert_eq!(step.message, "undid");
                     break;
@@ -981,12 +1273,17 @@ mod tests {
             }
         });
         let mut remote = Remote::new(port);
-        remote.undo().unwrap();
+        remote.undo(None).unwrap();
         thread::sleep(Duration::from_millis(200));
-        remote.undo().unwrap();
+        remote.undo(None).unwrap();
         assert_eq!(
             *served.lock().unwrap(),
-            [Request::Hello, Request::Undo, Request::Hello, Request::Undo]
+            [
+                Request::Hello,
+                Request::Undo { project: None },
+                Request::Hello,
+                Request::Undo { project: None }
+            ]
         );
     }
 
@@ -1001,7 +1298,7 @@ mod tests {
             BufReader::new(stream).read_line(&mut line).unwrap();
             out.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
         });
-        let err = Remote::new(port).state().unwrap_err();
+        let err = Remote::new(port).state(None).unwrap_err();
         assert!(err.contains("not a digiplot window"), "{err}");
     }
 
@@ -1012,7 +1309,7 @@ mod tests {
             echo_state(request)
         });
         let err = Remote::with_timeout(port, Duration::from_millis(150))
-            .state()
+            .state(None)
             .unwrap_err();
         assert!(
             err.contains("did not answer") && err.contains("nothing was sent"),

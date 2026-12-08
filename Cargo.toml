@@ -10,6 +10,10 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 digiplot-core = { path = "crates/digiplot-core" }
 # The UI only (ADR 0001): Slint under its Royalty-free licence; digiplot-core never depends on it.
-slint = "1.19"
-slint-build = "1.19"
+# Pinned to the 1.19 line (`~`): the `unstable-winit-030` feature, which carries the OS file drops
+# (crates/digiplot/src/main.rs, `accept_drops`), may change in any minor release. On each Slint
+# upgrade, recheck that drops still arrive (paste-and-drop, ticket 08), or whether Slint now
+# delivers them itself.
+slint = "~1.19"
+slint-build = "~1.19"
 rfd = "0.18"

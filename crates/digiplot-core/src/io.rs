@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use image::RgbaImage;
 use serde::Serialize;
 
 use crate::project::Project;
@@ -16,6 +17,9 @@ pub const FORMAT_VERSION: u32 = 1;
 
 const PROJECT_FILE: &str = "project.json";
 const FOLDER_SUFFIX: &str = "digiplot";
+/// How many Projects of one name get their own folder (`-2` ... `-99`) before the next one fails
+/// with [`IoError::FolderExists`]: pastes within one second, images of the same name.
+const MAX_PASTED_SUFFIX: u32 = 99;
 
 /// Why reading or writing a Project folder failed.
 #[derive(Debug)]
@@ -114,11 +118,115 @@ fn image_name_for(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Run `create` with `base`, then `base-2`, `base-3`... until one does not fail with
+/// [`IoError::FolderExists`] (at most [`MAX_PASTED_SUFFIX`] names; then that error is returned).
+/// Any other error stops at once.
+fn first_free_name<T>(
+    base: &str,
+    mut create: impl FnMut(&str) -> Result<T, IoError>,
+) -> Result<T, IoError> {
+    let mut result = create(base);
+    for n in 2..=MAX_PASTED_SUFFIX {
+        if !matches!(result, Err(IoError::FolderExists(_))) {
+            break;
+        }
+        result = create(&format!("{base}-{n}"));
+    }
+    result
+}
+
+/// The name of a Project made from an image pasted at `unix_secs` (seconds since 1970-01-01 UTC):
+/// `pasted-YYYYMMDD-HHMMSS`, in UTC (the standard library has no local time).
+pub fn pasted_name(unix_secs: u64) -> String {
+    let days = unix_secs / 86_400;
+    let rest = unix_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "pasted-{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// The (year, month, day) of the day number `days` since 1970-01-01 (proleptic Gregorian;
+/// Howard Hinnant's `civil_from_days`).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+/// What a path dropped on the window is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dropped {
+    /// A PNG or JPEG file (by extension): it becomes a Project.
+    Image(PathBuf),
+    /// A Project folder (`<name>.digiplot`, or any folder holding a `project.json`), also when it
+    /// was its `project.json` that was dropped.
+    Project(PathBuf),
+    /// Anything else.
+    Unsupported(PathBuf),
+}
+
+/// Classify a dropped path (see [`Dropped`]). The path is looked at on disk but nothing is read:
+/// an image that is not really a PNG or JPEG, or a folder that is not a Project, is refused when
+/// it is opened.
+pub fn classify_dropped(path: &Path) -> Dropped {
+    if path.is_dir() {
+        let is_project_folder = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case(FOLDER_SUFFIX));
+        return if is_project_folder || path.join(PROJECT_FILE).is_file() {
+            Dropped::Project(path.to_path_buf())
+        } else {
+            Dropped::Unsupported(path.to_path_buf())
+        };
+    }
+    let is_project_file = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case(PROJECT_FILE));
+    if is_project_file && let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+        return Dropped::Project(folder.to_path_buf());
+    }
+    if path.is_file() && image_name_for(path).is_some() {
+        return Dropped::Image(path.to_path_buf());
+    }
+    Dropped::Unsupported(path.to_path_buf())
+}
+
 impl Project {
     /// Create `<name>.digiplot/` inside `parent` (name = the image's file stem), copy the image
     /// into it as `image.png` / `image.jpg`, read its pixel size and write `project.json`.
     /// Returns the Project and its folder. Fails if the folder exists or the image is not PNG/JPEG.
     pub fn create(image_path: &Path, parent: &Path) -> Result<(Project, PathBuf), IoError> {
+        Self::create_from_file(image_path, parent, false)
+    }
+
+    /// [`Project::create`], but when `<stem>.digiplot` is taken the Project is `<stem>-2`,
+    /// `<stem>-3`... (as for a paste), so an image dropped twice, or two images of the same name,
+    /// each get a Project.
+    pub fn create_available(
+        image_path: &Path,
+        parent: &Path,
+    ) -> Result<(Project, PathBuf), IoError> {
+        Self::create_from_file(image_path, parent, true)
+    }
+
+    fn create_from_file(
+        image_path: &Path,
+        parent: &Path,
+        numbered: bool,
+    ) -> Result<(Project, PathBuf), IoError> {
         let image_file = image_name_for(image_path)
             .ok_or_else(|| IoError::UnsupportedImage(image_path.to_path_buf()))?;
         let (width, height) = image::image_dimensions(image_path)
@@ -138,20 +246,74 @@ impl Project {
             .and_then(OsStr::to_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("project");
-        let folder = parent.join(format!("{name}.{FOLDER_SUFFIX}"));
-        if folder.exists() {
-            return Err(IoError::FolderExists(folder));
+        let create = |name: &str| {
+            Self::create_folder(name, parent, image_file, (width, height), |target| {
+                fs::copy(image_path, target)
+                    .map(|_| ())
+                    .map_err(IoError::from)
+            })
+        };
+        if numbered {
+            first_free_name(name, create)
+        } else {
+            create(name)
         }
-        fs::create_dir_all(&folder)?;
+    }
+
+    /// Create `<name>.digiplot/` inside `parent` from an image in memory (a pasted one): it is
+    /// written as `image.png`, and the Project is named `name`. Fails if the folder exists.
+    pub fn create_from_image(
+        image: &RgbaImage,
+        name: &str,
+        parent: &Path,
+    ) -> Result<(Project, PathBuf), IoError> {
+        Self::create_folder(name, parent, "image.png", image.dimensions(), |target| {
+            image
+                .save_with_format(target, image::ImageFormat::Png)
+                .map_err(|e| IoError::BadImage(target.to_path_buf(), e.to_string()))
+        })
+    }
+
+    /// [`Project::create_from_image`] for an image just pasted: the Project is named
+    /// `pasted-<timestamp>` (see [`pasted_name`]; `unix_secs` is the time of the paste), with a
+    /// `-2`, `-3`... suffix if that folder is already there (two pastes within one second).
+    pub fn create_pasted(
+        image: &RgbaImage,
+        parent: &Path,
+        unix_secs: u64,
+    ) -> Result<(Project, PathBuf), IoError> {
+        first_free_name(&pasted_name(unix_secs), |name| {
+            Self::create_from_image(image, name, parent)
+        })
+    }
+
+    /// The folder, the copy of the image (written by `write_image` to the path it is given) and
+    /// `project.json` of a new Project; the folder is removed again if anything fails.
+    fn create_folder(
+        name: &str,
+        parent: &Path,
+        image_file: &str,
+        (width, height): (u32, u32),
+        write_image: impl FnOnce(&Path) -> Result<(), IoError>,
+    ) -> Result<(Project, PathBuf), IoError> {
+        let folder = parent.join(format!("{name}.{FOLDER_SUFFIX}"));
+        fs::create_dir_all(parent)?;
+        // One step, so a folder that is there already (or made meanwhile) is never taken over,
+        // nor removed again if a later step fails.
+        match fs::create_dir(&folder) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(IoError::FolderExists(folder));
+            }
+            Err(e) => return Err(e.into()),
+        }
 
         let mut project = Project::new(name);
         project.image_file = image_file.to_string();
         project.image_width = width;
         project.image_height = height;
 
-        let result = fs::copy(image_path, folder.join(image_file))
-            .map_err(IoError::from)
-            .and_then(|_| project.save(&folder));
+        let result = write_image(&folder.join(image_file)).and_then(|()| project.save(&folder));
         if let Err(e) = result {
             let _ = fs::remove_dir_all(&folder);
             return Err(e);
@@ -285,6 +447,28 @@ impl ProjectFile {
     /// Create a Project folder like [`Project::create`] and record the stamp of what was written.
     pub fn create(image_path: &Path, parent: &Path) -> Result<(Self, Project), IoError> {
         let (project, folder) = Project::create(image_path, parent)?;
+        let stamp = ProjectStamp::read(&folder)?
+            .ok_or_else(|| IoError::MissingProjectFile(folder.clone()))?;
+        Ok((Self { folder, stamp }, project))
+    }
+
+    /// Create a Project folder like [`Project::create_available`] and record the stamp of what was
+    /// written.
+    pub fn create_available(image_path: &Path, parent: &Path) -> Result<(Self, Project), IoError> {
+        let (project, folder) = Project::create_available(image_path, parent)?;
+        let stamp = ProjectStamp::read(&folder)?
+            .ok_or_else(|| IoError::MissingProjectFile(folder.clone()))?;
+        Ok((Self { folder, stamp }, project))
+    }
+
+    /// Create a Project folder like [`Project::create_pasted`] and record the stamp of what was
+    /// written.
+    pub fn create_pasted(
+        image: &RgbaImage,
+        parent: &Path,
+        unix_secs: u64,
+    ) -> Result<(Self, Project), IoError> {
+        let (project, folder) = Project::create_pasted(image, parent, unix_secs)?;
         let stamp = ProjectStamp::read(&folder)?
             .ok_or_else(|| IoError::MissingProjectFile(folder.clone()))?;
         Ok((Self { folder, stamp }, project))
@@ -623,5 +807,212 @@ mod tests {
         assert!(stale.save_checked(&p).is_err());
         let (mut again, p2) = ProjectFile::open(&folder).unwrap();
         again.save_checked(&p2).unwrap();
+    }
+
+    /// A 5x3 image whose pixels are all different, so a round trip shows any change.
+    fn pasted_image() -> RgbaImage {
+        RgbaImage::from_fn(5, 3, |x, y| {
+            image::Rgba([x as u8 * 40, y as u8 * 80, 7, 255 - x as u8])
+        })
+    }
+
+    #[test]
+    fn pasted_name_is_the_utc_time() {
+        assert_eq!(pasted_name(0), "pasted-19700101-000000");
+        // 2026-12-08 11:45:32 UTC.
+        assert_eq!(pasted_name(1_796_730_332), "pasted-20261208-114532");
+        // A leap day, and the last second of a day.
+        assert_eq!(pasted_name(1_709_251_199), "pasted-20240229-235959");
+        assert_eq!(pasted_name(951_782_400), "pasted-20000229-000000");
+    }
+
+    #[test]
+    fn a_pasted_image_becomes_a_project_with_a_png() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = pasted_image();
+        let (p, folder) = Project::create_pasted(&image, tmp.path(), 1_796_730_332).unwrap();
+        assert_eq!(folder, tmp.path().join("pasted-20261208-114532.digiplot"));
+        assert_eq!(p.name, "pasted-20261208-114532");
+        assert_eq!(
+            (p.image_file.as_str(), p.image_width, p.image_height),
+            ("image.png", 5, 3)
+        );
+        assert_eq!(Project::open(&folder).unwrap(), p);
+        // The PNG holds exactly the pasted pixels.
+        let png = image::open(folder.join("image.png")).unwrap().to_rgba8();
+        assert_eq!(png, image);
+        assert_eq!(
+            image::ImageReader::open(folder.join("image.png"))
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .format(),
+            Some(image::ImageFormat::Png)
+        );
+        assert!(!folder.join("project.json.tmp").exists());
+    }
+
+    #[test]
+    fn two_pastes_in_one_second_get_their_own_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = pasted_image();
+        let (a, fa) = Project::create_pasted(&image, tmp.path(), 100).unwrap();
+        let (b, fb) = Project::create_pasted(&image, tmp.path(), 100).unwrap();
+        let (c, fc) = Project::create_pasted(&image, tmp.path(), 100).unwrap();
+        assert_eq!(a.name, "pasted-19700101-000140");
+        assert_eq!(b.name, "pasted-19700101-000140-2");
+        assert_eq!(c.name, "pasted-19700101-000140-3");
+        assert!(fa != fb && fb != fc && fa.is_dir() && fb.is_dir() && fc.is_dir());
+        assert_eq!(Project::open(&fb).unwrap(), b);
+    }
+
+    #[test]
+    fn a_failed_paste_leaves_no_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A 0x0 image cannot be encoded as a PNG.
+        let empty = RgbaImage::new(0, 0);
+        assert!(Project::create_pasted(&empty, tmp.path(), 5).is_err());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        // The folder of a named paste is never overwritten.
+        let (_, folder) = Project::create_from_image(&pasted_image(), "mine", tmp.path()).unwrap();
+        assert!(matches!(
+            Project::create_from_image(&pasted_image(), "mine", tmp.path()),
+            Err(IoError::FolderExists(_))
+        ));
+        assert!(folder.join("image.png").is_file());
+    }
+
+    #[test]
+    fn a_pasted_project_file_has_a_fresh_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, project) = ProjectFile::create_pasted(&pasted_image(), tmp.path(), 9).unwrap();
+        assert!(!file.changed_on_disk().unwrap());
+        let (again, reopened) = ProjectFile::open(file.folder()).unwrap();
+        assert_eq!(reopened, project);
+        assert_eq!(again.stamp(), file.stamp());
+    }
+
+    #[test]
+    fn dropped_paths_are_classified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let touch = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, b"x").unwrap();
+            path
+        };
+        for name in ["a.png", "b.PNG", "c.jpg", "d.JPEG"] {
+            let path = touch(name);
+            assert_eq!(
+                classify_dropped(&path),
+                Dropped::Image(path.clone()),
+                "{name}"
+            );
+        }
+        for name in ["e.gif", "f.txt", "g", "h.json"] {
+            let path = touch(name);
+            assert_eq!(
+                classify_dropped(&path),
+                Dropped::Unsupported(path.clone()),
+                "{name}"
+            );
+        }
+        // A folder named like a Project (even without project.json: opening says what is wrong),
+        // or holding a project.json, is a Project; another folder is not.
+        let named = dir.join("fig.digiplot");
+        fs::create_dir(&named).unwrap();
+        assert_eq!(classify_dropped(&named), Dropped::Project(named.clone()));
+        let upper = dir.join("FIG2.DIGIPLOT");
+        fs::create_dir(&upper).unwrap();
+        assert_eq!(classify_dropped(&upper), Dropped::Project(upper.clone()));
+        let renamed = dir.join("renamed");
+        fs::create_dir(&renamed).unwrap();
+        assert_eq!(
+            classify_dropped(&renamed),
+            Dropped::Unsupported(renamed.clone())
+        );
+        fs::write(renamed.join("project.json"), b"{}").unwrap();
+        assert_eq!(
+            classify_dropped(&renamed),
+            Dropped::Project(renamed.clone())
+        );
+        // Its project.json stands for the folder.
+        assert_eq!(
+            classify_dropped(&named.join("project.json")),
+            Dropped::Project(named.clone())
+        );
+        assert_eq!(
+            classify_dropped(&renamed.join("PROJECT.JSON")),
+            Dropped::Project(renamed.clone())
+        );
+        // A folder named like an image is not one; a missing path is nothing.
+        let odd = dir.join("odd.png");
+        fs::create_dir(&odd).unwrap();
+        assert_eq!(classify_dropped(&odd), Dropped::Unsupported(odd.clone()));
+        let gone = dir.join("gone.png");
+        assert_eq!(classify_dropped(&gone), Dropped::Unsupported(gone.clone()));
+    }
+
+    #[test]
+    fn a_dropped_image_and_its_project_agree_with_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("fig.png");
+        write_png(&src, 6, 4);
+        assert_eq!(classify_dropped(&src), Dropped::Image(src.clone()));
+        let (_, folder) = Project::create(&src, tmp.path()).unwrap();
+        assert_eq!(classify_dropped(&folder), Dropped::Project(folder.clone()));
+        assert_eq!(
+            classify_dropped(&folder.join("project.json")),
+            Dropped::Project(folder.clone())
+        );
+    }
+
+    #[test]
+    fn an_image_of_a_taken_name_gets_a_numbered_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("fig.png");
+        write_png(&src, 6, 4);
+        let (a, fa) = Project::create_available(&src, tmp.path()).unwrap();
+        let (b, fb) = Project::create_available(&src, tmp.path()).unwrap();
+        let (fc, c) = ProjectFile::create_available(&src, tmp.path()).unwrap();
+        assert_eq!(fa, tmp.path().join("fig.digiplot"));
+        assert_eq!(fb, tmp.path().join("fig-2.digiplot"));
+        assert_eq!(c.name, "fig-3");
+        assert_eq!((a.name.as_str(), b.name.as_str()), ("fig", "fig-2"));
+        assert_eq!(fc.folder(), tmp.path().join("fig-3.digiplot"));
+        assert_eq!(Project::open(&fb).unwrap(), b);
+        // The exact create still refuses, and a bad image is no reason to count on.
+        assert!(matches!(
+            Project::create(&src, tmp.path()),
+            Err(IoError::FolderExists(_))
+        ));
+        let fake = tmp.path().join("bad.png");
+        fs::write(&fake, b"not an image").unwrap();
+        assert!(Project::create_available(&fake, tmp.path()).is_err());
+        assert!(!tmp.path().join("bad.digiplot").exists());
+        assert!(!tmp.path().join("bad-2.digiplot").exists());
+    }
+
+    #[test]
+    fn a_taken_folder_is_never_removed_by_a_failed_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let taken = tmp.path().join("mine.digiplot");
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("keep.txt"), b"x").unwrap();
+        let result = Project::create_from_image(&pasted_image(), "mine", tmp.path());
+        assert!(matches!(result, Err(IoError::FolderExists(_))));
+        assert!(taken.join("keep.txt").is_file());
+        // Used up all the suffixes: the error is the last folder's, and nothing is removed.
+        for n in 2..=MAX_PASTED_SUFFIX {
+            fs::create_dir(tmp.path().join(format!("mine-{n}.digiplot"))).unwrap();
+        }
+        let src = tmp.path().join("mine.png");
+        write_png(&src, 3, 3);
+        assert!(matches!(
+            Project::create_available(&src, tmp.path()),
+            Err(IoError::FolderExists(_))
+        ));
+        assert!(taken.join("keep.txt").is_file());
+        assert!(tmp.path().join("mine-99.digiplot").is_dir());
     }
 }

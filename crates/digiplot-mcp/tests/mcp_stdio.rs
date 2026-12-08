@@ -259,10 +259,13 @@ fn digitises_a_synthetic_plot_over_stdio() {
         [
             "add_dataset",
             "add_points",
+            "add_zone",
             "auto_trace",
+            "clear_zones",
             "detect_axes",
             "export",
             "image_colours",
+            "list_tabs",
             "move_point",
             "new_project",
             "open_project",
@@ -277,6 +280,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "set_crop",
             "set_metadata",
             "set_rotation_correction",
+            "set_trace_settings",
             "undo",
             "view",
         ]
@@ -287,6 +291,22 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "{t}"
         );
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+        // Every tool that works on a Project takes the optional `project`; none requires it.
+        let name = t["name"].as_str().unwrap();
+        let takes_project = t["inputSchema"]["properties"].get("project").is_some();
+        let on_a_project = !matches!(name, "list_tabs" | "new_project" | "open_project");
+        assert_eq!(takes_project, on_a_project, "{t}");
+        let required = t["inputSchema"]["required"].as_array();
+        assert!(
+            required.is_none_or(|r| !r.iter().any(|n| n == "project")),
+            "{t}"
+        );
+        // The descriptions are one line of single-spaced text (no continuation indent).
+        assert!(
+            !t["description"].as_str().unwrap().contains("  "),
+            "{name}: {}",
+            t["description"]
+        );
     }
 
     // Nothing open yet.
@@ -386,6 +406,206 @@ fn digitises_a_synthetic_plot_over_stdio() {
     assert_eq!(o["new_points"].as_array().map(Vec::len), Some(12), "{o}");
     let err = c.call("auto_trace", json!({"dataset": 0, "kind": "line"}));
     assert!(err.error().contains("replace"), "{}", err.text());
+
+    // The colour metric: ΔE unless said otherwise, stored per dataset by set_trace_settings
+    // (saved at once), and taken by auto_trace as `metric`. The Export does not carry it.
+    assert!(
+        read_json(&folder.join("project.json"))["datasets"][0]
+            .get("metric")
+            .is_none(),
+        "a dataset without settings stores none"
+    );
+    let o = c
+        .call(
+            "set_trace_settings",
+            json!({"dataset": "OH", "metric": "rgb"}),
+        )
+        .json();
+    assert!(
+        o["message"].as_str().unwrap().contains("metric `rgb`"),
+        "{o}"
+    );
+    let on_disk = read_json(&folder.join("project.json"));
+    assert_eq!(on_disk["datasets"][0]["metric"], "rgb");
+    assert_eq!(on_disk["datasets"][0]["tolerance"], 60.0);
+    let err = c.call("set_trace_settings", json!({"dataset": "OH"}));
+    assert!(err.error().contains("metric"), "{}", err.text());
+    let err = c.call(
+        "set_trace_settings",
+        json!({"dataset": "OH", "metric": "lab"}),
+    );
+    assert!(
+        err.error().contains("delta_e") || err.error().contains("lab"),
+        "{}",
+        err.text()
+    );
+    let o = c
+        .call(
+            "auto_trace",
+            json!({"dataset": "OH", "kind": "line", "n": 12, "metric": "delta_e", "tolerance": 12, "replace": true}),
+        )
+        .json();
+    assert_eq!(o["new_points"].as_array().map(Vec::len), Some(12), "{o}");
+    assert!(
+        o["message"]
+            .as_str()
+            .unwrap()
+            .contains("colour metric delta_e, tolerance 12"),
+        "{o}"
+    );
+    c.call(
+        "set_trace_settings",
+        json!({"dataset": "OH", "metric": "delta_e"}),
+    )
+    .json();
+    assert_eq!(
+        read_json(&folder.join("project.json"))["datasets"][0]["tolerance"],
+        10.0
+    );
+
+    // Trace zones: stamps stored per dataset (saved at once), limiting auto_trace, drawn by view.
+    assert!(
+        read_json(&folder.join("project.json"))["datasets"][0]
+            .get("zones")
+            .is_none(),
+        "a dataset without zones stores none"
+    );
+    let max_px = |c: &mut Client| -> f64 {
+        let state = c.call("project_state", json!({})).json();
+        let xs: Vec<f64> = state["datasets"][0]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["px"].as_f64().unwrap())
+            .collect();
+        assert!(!xs.is_empty(), "{state}");
+        xs.into_iter().fold(f64::MIN, f64::max)
+    };
+    assert!(
+        max_px(&mut c) > 350.0,
+        "the unzoned trace reaches the right end"
+    );
+    let o = c
+        .call(
+            "add_zone",
+            json!({"dataset": "OH", "mode": "include", "shape": "rect",
+                   "x": 0, "y": 0, "width": 200, "height": 300}),
+        )
+        .json();
+    assert!(
+        o["message"].as_str().unwrap().contains("1 zone stamps"),
+        "{o}"
+    );
+    let zones = read_json(&folder.join("project.json"))["datasets"][0]["zones"].clone();
+    assert_eq!(
+        zones,
+        json!([{"mode": "include",
+                "shape": {"kind": "rect", "x": 0.0, "y": 0.0, "width": 200.0, "height": 300.0}}])
+    );
+    let o = c
+        .call(
+            "auto_trace",
+            json!({"dataset": "OH", "kind": "line", "n": 12, "replace": true}),
+        )
+        .json();
+    assert!(
+        o["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 trace zone stamps"),
+        "{o}"
+    );
+    assert!(max_px(&mut c) <= 200.5, "only the included part is traced");
+    c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "exclude", "shape": "circle",
+               "cx": 150, "cy": 190, "radius": 80}),
+    )
+    .json();
+    c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "erase", "shape": "stroke", "radius": 5,
+               "points": [{"px": 150, "py": 190}, {"px": 160, "py": 190}]}),
+    )
+    .json();
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(state["datasets"][0]["zone_stamps"], 3, "{state}");
+    // The view tints the zones of the dataset it is asked for, and only those.
+    let tinted = |c: &mut Client, args: Value| {
+        let view = c.call("view", args);
+        assert!(!view.is_error, "{}", view.text());
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(view.content[0]["data"].as_str().expect("image data"))
+            .expect("base64");
+        image::load_from_memory(&png).expect("PNG").to_rgba8()
+    };
+    let plain = tinted(&mut c, json!({"zoom": 1}));
+    let with_zones = tinted(&mut c, json!({"zoom": 1, "zones_of": "OH"}));
+    // Pixel (110, 110): included by the rectangle (green tint); (155, 191): erased, so open.
+    assert_ne!(plain.get_pixel(110, 110), with_zones.get_pixel(110, 110));
+    assert_eq!(plain.get_pixel(155, 191), with_zones.get_pixel(155, 191));
+    let p = with_zones.get_pixel(110, 110).0;
+    assert!(
+        p[1] > p[0] && p[1] > p[2],
+        "included pixels tint green: {p:?}"
+    );
+    let p = with_zones.get_pixel(130, 150).0;
+    assert!(
+        p[0] > p[1] && p[0] > p[2],
+        "excluded pixels tint red: {p:?}"
+    );
+    let err = c.call("view", json!({"zones_of": "nope"}));
+    assert!(err.error().contains("nope"), "{}", err.text());
+    // Refusals say what is wrong.
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "include", "shape": "circle", "cx": 1, "cy": 2}),
+    );
+    assert!(err.error().contains("radius"), "{}", err.text());
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "include", "shape": "rect",
+               "x": 1, "y": 2, "width": 3, "height": 4, "radius": 5}),
+    );
+    assert!(err.error().contains("not radius"), "{}", err.text());
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "include", "shape": "rect",
+               "x": 1, "y": 2, "width": 0, "height": 4}),
+    );
+    assert!(err.error().contains("positive width"), "{}", err.text());
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "paint", "shape": "rect"}),
+    );
+    assert!(err.error().contains("paint"), "{}", err.text());
+    // clear_zones is one undo step: the trace reaches the end again, undo brings the zones back.
+    let o = c.call("clear_zones", json!({"dataset": "OH"})).json();
+    assert!(
+        o["message"].as_str().unwrap().contains("3 zone stamps"),
+        "{o}"
+    );
+    assert!(
+        read_json(&folder.join("project.json"))["datasets"][0]
+            .get("zones")
+            .is_none()
+    );
+    c.call(
+        "auto_trace",
+        json!({"dataset": "OH", "kind": "line", "n": 12, "replace": true}),
+    )
+    .json();
+    assert!(max_px(&mut c) > 350.0, "no zones: the whole curve again");
+    c.call("undo", json!({})).json();
+    c.call("undo", json!({})).json();
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(state["datasets"][0]["zone_stamps"], 3, "{state}");
+    c.call("clear_zones", json!({"dataset": "OH"})).json();
+    c.call(
+        "auto_trace",
+        json!({"dataset": "OH", "kind": "line", "n": 12, "replace": true}),
+    )
+    .json();
 
     // Metadata, then the export.
     c.call(
@@ -524,8 +744,70 @@ fn opens_the_project_given_at_start() {
 }
 
 #[test]
+fn headless_lists_the_opened_projects_and_acts_on_a_named_one() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("fig2.png");
+    write_plot(&image);
+    let other_image = dir.path().join("fig3.png");
+    write_plot(&other_image);
+
+    let mut c = Client::start();
+    c.handshake();
+    assert!(
+        c.call("list_tabs", json!({})).json()["tabs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let first = c
+        .call(
+            "new_project",
+            json!({"image": image.to_str().unwrap(), "parent": dir.path().to_str().unwrap()}),
+        )
+        .json();
+    let second = c
+        .call(
+            "new_project",
+            json!({"image": other_image.to_str().unwrap(), "parent": dir.path().to_str().unwrap()}),
+        )
+        .json();
+    let (first, second) = (
+        first["folder"].as_str().unwrap().to_string(),
+        second["folder"].as_str().unwrap().to_string(),
+    );
+    let tabs = c.call("list_tabs", json!({})).json();
+    let names: Vec<&str> = tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["fig2", "fig3"], "{tabs}");
+    assert_eq!(tabs["tabs"][1]["active"], true, "{tabs}");
+
+    // An Operation with `project` lands there; the current Project does not change.
+    c.call("add_dataset", json!({"name": "OH", "project": first}))
+        .json();
+    let state = c.call("project_state", json!({"project": first})).json();
+    assert_eq!(state["datasets"][0]["name"], "OH");
+    let current = c.call("project_state", json!({})).json();
+    assert_eq!(current["name"], "fig3");
+    assert!(current["datasets"].as_array().unwrap().is_empty());
+    let err = c.call(
+        "project_state",
+        json!({"project": dir.path().join("x.digiplot").to_str().unwrap()}),
+    );
+    assert!(
+        err.error().contains("no open tab holds") && err.text().contains(&second),
+        "{}",
+        err.text()
+    );
+    c.shutdown();
+}
+
+#[test]
 fn live_mode_forwards_the_tools_to_the_window() {
-    use digiplot_core::control::{Hello, ProjectInfo, Reply, Request, View, bind, serve};
+    use digiplot_core::control::{Hello, ProjectInfo, Reply, Request, TabInfo, View, bind, serve};
 
     // A stand-in window on an in-process Control port, with a Project that has unsaved changes.
     let mut history = digiplot_core::History::new(digiplot_core::Project::new("fig2"));
@@ -540,15 +822,40 @@ fn live_mode_forwards_the_tools_to_the_window() {
     let port = listener.local_addr().unwrap().port();
     serve(listener, move |request| match request {
         Request::Hello => Reply::Hello(Hello::this()),
-        Request::State => Reply::Project(Box::new(ProjectInfo {
-            unsaved: true,
-            ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history)
-        })),
+        Request::ListTabs => Reply::Tabs(vec![
+            TabInfo {
+                folder: "/w/fig2.digiplot".into(),
+                name: "fig2".into(),
+                active: true,
+                dirty: true,
+            },
+            TabInfo {
+                folder: "/w/other.digiplot".into(),
+                name: "other".into(),
+                active: false,
+                dirty: false,
+            },
+        ]),
+        // `project` is passed on to the window as it was given (made absolute); this stand-in
+        // knows one of the two tabs.
+        Request::State { project } => match project {
+            Some(p) if !p.ends_with("other.digiplot") && !p.ends_with("fig2.digiplot") => {
+                Reply::Error("no open tab holds that Project".into())
+            }
+            Some(p) if p.ends_with("other.digiplot") => {
+                let other = digiplot_core::History::new(digiplot_core::Project::new("other"));
+                Reply::Project(Box::new(ProjectInfo::new(&p, &other)))
+            }
+            _ => Reply::Project(Box::new(ProjectInfo {
+                unsaved: true,
+                ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history)
+            })),
+        },
         Request::View(view) => match View::render(history.project(), &image, view) {
             Ok(view) => Reply::View(view),
             Err(e) => Reply::Error(e),
         },
-        Request::Undo => Reply::Error("nothing to undo".into()),
+        Request::Undo { .. } => Reply::Error("nothing to undo".into()),
         other => Reply::Error(format!("not in this stand-in: {other:?}")),
     });
 
@@ -575,6 +882,20 @@ fn live_mode_forwards_the_tools_to_the_window() {
     assert_eq!(info["output_width"], 80);
     let err = c.call("undo", json!({}));
     assert_eq!(err.error(), "nothing to undo");
+
+    // list_tabs, and `project` reaching the window as an absolute folder.
+    let tabs = c.call("list_tabs", json!({})).json();
+    assert_eq!(tabs["tabs"][0]["name"], "fig2", "{tabs}");
+    assert_eq!(
+        (&tabs["tabs"][0]["active"], &tabs["tabs"][1]["dirty"]),
+        (&json!(true), &json!(false))
+    );
+    let other = c
+        .call("project_state", json!({"project": "/w/other.digiplot"}))
+        .json();
+    assert_eq!(other["name"], "other", "{other}");
+    let err = c.call("project_state", json!({"project": "/w/nowhere.digiplot"}));
+    assert_eq!(err.error(), "no open tab holds that Project");
     c.shutdown();
 }
 

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::calibration::{Calibration, CalibrationError};
 use crate::metadata::Metadata;
 use crate::overlay::PALETTE;
+use crate::trace::ColourMetric;
 
 /// A rectangle in full-image pixels, limiting the view and the Overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -48,6 +49,98 @@ pub struct Point {
     pub py: f64,
 }
 
+/// What a [`ZoneStamp`] does where it lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneMode {
+    /// Auto-trace searches only the included pixels, once any is included.
+    Include,
+    /// Auto-trace never searches these pixels, even where included.
+    Exclude,
+    /// Clears what earlier stamps did here: neither included nor excluded.
+    Erase,
+}
+
+impl ZoneMode {
+    /// The serialised name, as an agent writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Include => "include",
+            Self::Exclude => "exclude",
+            Self::Erase => "erase",
+        }
+    }
+}
+
+/// The shape of a [`ZoneStamp`], in full-image pixels (y down).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ZoneShape {
+    /// A rectangle: `x`, `y` is its top-left corner.
+    Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    /// A disc around (`cx`, `cy`).
+    Circle { cx: f64, cy: f64, radius: f64 },
+    /// A brush stroke: the union of discs of `radius` along the polyline through `points` (a
+    /// single point is a disc).
+    Stroke { points: Vec<Point>, radius: f64 },
+}
+
+/// One stamp of a Dataset's Trace zones (ADR 0006): a shape and what it does. Stamps apply in
+/// order, a later one replacing an earlier one where they overlap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoneStamp {
+    pub mode: ZoneMode,
+    pub shape: ZoneShape,
+}
+
+impl ZoneStamp {
+    /// Check the numbers: all finite, a rectangle with a positive width and height, a positive
+    /// radius, and at least one point in a stroke.
+    pub fn check(&self) -> Result<(), ProjectError> {
+        let bad = |what: &str| Err(ProjectError::BadZone(what.to_string()));
+        match &self.shape {
+            ZoneShape::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if ![x, y, width, height].iter().all(|n| n.is_finite()) {
+                    return bad("a rectangle needs finite x, y, width and height");
+                }
+                if *width <= 0.0 || *height <= 0.0 {
+                    return bad("a rectangle needs a positive width and height");
+                }
+            }
+            ZoneShape::Circle { cx, cy, radius } => {
+                if ![cx, cy, radius].iter().all(|n| n.is_finite()) {
+                    return bad("a circle needs a finite cx, cy and radius");
+                }
+                if *radius <= 0.0 {
+                    return bad("a circle needs a positive radius");
+                }
+            }
+            ZoneShape::Stroke { points, radius } => {
+                if points.is_empty() {
+                    return bad("a stroke needs at least one point");
+                }
+                if !points.iter().all(|p| p.px.is_finite() && p.py.is_finite()) {
+                    return bad("the points of a stroke must be finite numbers");
+                }
+                if !radius.is_finite() || *radius <= 0.0 {
+                    return bad("a stroke needs a positive, finite radius");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The picked Points of one curve, under one name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dataset {
@@ -57,9 +150,51 @@ pub struct Dataset {
     /// fills it in.
     #[serde(default)]
     pub colour: Option<[u8; 3]>,
+    /// How Auto-trace compares colours for this Dataset (ADR 0007). `None`, as in a Project saved
+    /// before it existed, means CIELAB ΔE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<ColourMetric>,
+    /// Auto-trace tolerance, in the unit of the effective metric. `None` means that metric's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<f64>,
+    /// Trace zones (ADR 0006): stamps applied in order, a later one replacing an earlier one
+    /// where they overlap. None in a Project saved before they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<ZoneStamp>,
 }
 
 impl Dataset {
+    /// The colour metric Auto-trace uses for this Dataset.
+    pub fn effective_metric(&self) -> ColourMetric {
+        self.metric.unwrap_or_default()
+    }
+
+    /// The Auto-trace tolerance for this Dataset, in its effective metric.
+    pub fn effective_tolerance(&self) -> f64 {
+        self.tolerance
+            .unwrap_or_else(|| self.effective_metric().default_tolerance())
+    }
+
+    /// The metric and tolerance an Auto-trace uses: an explicit `metric` or `tolerance` first,
+    /// else the Dataset's own, else the defaults. A `tolerance` is read in the metric it ends up
+    /// with, so when `metric` differs from the Dataset's own and no `tolerance` is given, the
+    /// tolerance is that metric's default (the Dataset's was counted in another unit).
+    pub fn trace_settings(
+        &self,
+        metric: Option<ColourMetric>,
+        tolerance: Option<f64>,
+    ) -> (ColourMetric, f64) {
+        let metric = metric.unwrap_or_else(|| self.effective_metric());
+        let tolerance = tolerance.unwrap_or_else(|| {
+            if metric == self.effective_metric() {
+                self.effective_tolerance()
+            } else {
+                metric.default_tolerance()
+            }
+        });
+        (metric, tolerance)
+    }
+
     /// Data values (x, y) of every Point, in pick order.
     pub fn values(&self, calibration: &Calibration) -> Result<Vec<(f64, f64)>, CalibrationError> {
         self.points
@@ -70,14 +205,21 @@ impl Dataset {
 }
 
 /// Why a Project edit was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProjectError {
     BlankName,
     DuplicateName(String),
     NoSuchDataset(usize),
-    NoSuchPoint { dataset: usize, point: usize },
+    NoSuchPoint {
+        dataset: usize,
+        point: usize,
+    },
     InvalidCrop,
     NotFinite,
+    /// A trace tolerance that is not a finite number of at least 0.
+    BadTolerance(f64),
+    /// A Trace zone stamp with unusable numbers.
+    BadZone(String),
     Calibration(CalibrationError),
 }
 
@@ -94,6 +236,10 @@ impl fmt::Display for ProjectError {
                 f.write_str("the crop region needs finite numbers and a positive width and height")
             }
             Self::NotFinite => f.write_str("pixel positions must be finite numbers"),
+            Self::BadTolerance(t) => {
+                write!(f, "the tolerance {t} must be a finite number of at least 0")
+            }
+            Self::BadZone(what) => write!(f, "bad trace zone: {what}"),
             Self::Calibration(e) => e.fmt(f),
         }
     }
@@ -165,6 +311,9 @@ impl Project {
             name,
             points: Vec::new(),
             colour: Some(colour),
+            metric: None,
+            tolerance: None,
+            zones: Vec::new(),
         });
         Ok(self.datasets.len() - 1)
     }
@@ -202,6 +351,41 @@ impl Project {
     ) -> Result<(), ProjectError> {
         self.dataset_mut(index)?.colour = Some(colour);
         Ok(())
+    }
+
+    /// Store a Dataset's Auto-trace metric and tolerance. Changing the metric resets the
+    /// tolerance to the new metric's default unless `tolerance` is given; with the metric
+    /// unchanged, a missing `tolerance` keeps the current one. Both are then stored explicitly.
+    /// A tolerance must be a finite number of at least 0.
+    pub fn set_trace_settings(
+        &mut self,
+        index: usize,
+        metric: Option<ColourMetric>,
+        tolerance: Option<f64>,
+    ) -> Result<(ColourMetric, f64), ProjectError> {
+        if let Some(t) = tolerance
+            && (!t.is_finite() || t < 0.0)
+        {
+            return Err(ProjectError::BadTolerance(t));
+        }
+        let d = self.dataset_mut(index)?;
+        let (metric, tolerance) = d.trace_settings(metric, tolerance);
+        d.metric = Some(metric);
+        d.tolerance = Some(tolerance);
+        Ok((metric, tolerance))
+    }
+
+    /// Append a Trace zone stamp to a Dataset; returns the number of stamps it now has.
+    pub fn add_zone(&mut self, index: usize, stamp: ZoneStamp) -> Result<usize, ProjectError> {
+        stamp.check()?;
+        let d = self.dataset_mut(index)?;
+        d.zones.push(stamp);
+        Ok(d.zones.len())
+    }
+
+    /// Remove all Trace zone stamps of a Dataset; returns how many there were.
+    pub fn clear_zones(&mut self, index: usize) -> Result<usize, ProjectError> {
+        Ok(std::mem::take(&mut self.dataset_mut(index)?.zones).len())
     }
 
     pub fn rename_dataset(&mut self, index: usize, name: &str) -> Result<(), ProjectError> {
@@ -316,6 +500,224 @@ mod tests {
         c.set_point(X2, cp(300.0, 400.0, 10.0)).unwrap();
         c.set_point(Y1, cp(100.0, 400.0, 0.0)).unwrap();
         c.set_point(Y2, cp(100.0, 200.0, 100.0)).unwrap();
+    }
+
+    #[test]
+    fn trace_settings_default_to_delta_e_10_and_resolve_per_metric() {
+        let mut p = Project::new("fig");
+        let a = p.add_dataset("OH").unwrap();
+        let d = p.dataset(a).unwrap();
+        assert_eq!(d.metric, None);
+        assert_eq!(d.trace_settings(None, None), (ColourMetric::DeltaE, 10.0));
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::Rgb), None),
+            (ColourMetric::Rgb, 60.0)
+        );
+        assert_eq!(
+            d.trace_settings(None, Some(7.0)),
+            (ColourMetric::DeltaE, 7.0)
+        );
+
+        p.set_trace_settings(a, None, Some(14.0)).unwrap();
+        let d = p.dataset(a).unwrap();
+        assert_eq!(
+            (d.metric, d.tolerance),
+            (Some(ColourMetric::DeltaE), Some(14.0))
+        );
+        // An explicit metric of the Dataset's own keeps its tolerance; another one does not.
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::DeltaE), None),
+            (ColourMetric::DeltaE, 14.0)
+        );
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::Rgb), None),
+            (ColourMetric::Rgb, 60.0)
+        );
+        assert_eq!(
+            d.trace_settings(Some(ColourMetric::Rgb), Some(80.0)),
+            (ColourMetric::Rgb, 80.0)
+        );
+
+        // Switching the stored metric resets the tolerance to the new default.
+        assert_eq!(
+            p.set_trace_settings(a, Some(ColourMetric::Rgb), None)
+                .unwrap(),
+            (ColourMetric::Rgb, 60.0)
+        );
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 60.0);
+        p.set_trace_settings(a, Some(ColourMetric::Rgb), Some(75.0))
+            .unwrap();
+        // The same metric again keeps the tolerance.
+        p.set_trace_settings(a, Some(ColourMetric::Rgb), None)
+            .unwrap();
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 75.0);
+        p.set_trace_settings(a, Some(ColourMetric::DeltaE), None)
+            .unwrap();
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 10.0);
+
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                p.set_trace_settings(a, None, Some(bad)),
+                Err(ProjectError::BadTolerance(_))
+            ));
+        }
+        assert_eq!(p.dataset(a).unwrap().effective_tolerance(), 10.0);
+        assert_eq!(
+            p.set_trace_settings(5, None, Some(1.0)),
+            Err(ProjectError::NoSuchDataset(5))
+        );
+    }
+
+    #[test]
+    fn a_dataset_saved_without_a_metric_reads_as_delta_e_and_stores_nothing_new() {
+        let old = r#"{"name": "OH", "points": [{"px": 1.0, "py": 2.0}], "colour": [1, 2, 3]}"#;
+        let d: Dataset = serde_json::from_str(old).unwrap();
+        assert_eq!((d.metric, d.tolerance), (None, None));
+        assert_eq!(d.effective_metric(), ColourMetric::DeltaE);
+        assert_eq!(d.effective_tolerance(), 10.0);
+        // Nothing is written for the unset fields, so an old Project reads back byte for byte.
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(
+            !text.contains("metric") && !text.contains("tolerance"),
+            "{text}"
+        );
+
+        let mut set = d.clone();
+        set.metric = Some(ColourMetric::Rgb);
+        set.tolerance = Some(55.0);
+        let text = serde_json::to_string(&set).unwrap();
+        assert!(text.contains(r#""metric":"rgb""#) && text.contains(r#""tolerance":55.0"#));
+        assert_eq!(serde_json::from_str::<Dataset>(&text).unwrap(), set);
+    }
+
+    fn rect_stamp(mode: ZoneMode) -> ZoneStamp {
+        ZoneStamp {
+            mode,
+            shape: ZoneShape::Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+            },
+        }
+    }
+
+    #[test]
+    fn a_dataset_saved_without_zones_has_none_and_stores_none() {
+        let old = r#"{"name": "OH", "points": [], "colour": [1, 2, 3], "metric": "rgb"}"#;
+        let d: Dataset = serde_json::from_str(old).unwrap();
+        assert!(d.zones.is_empty());
+        assert!(!serde_json::to_string(&d).unwrap().contains("zones"));
+
+        // A whole Project from before zones loads too, and its Datasets stay as they were.
+        let project = r#"{"name": "fig", "datasets": [{"name": "OH", "points": []}]}"#;
+        let p: Project = serde_json::from_str(project).unwrap();
+        assert!(p.datasets[0].zones.is_empty());
+    }
+
+    #[test]
+    fn zone_stamps_round_trip_in_order_with_their_documented_json() {
+        let mut p = Project::new("fig");
+        let a = p.add_dataset("OH").unwrap();
+        let stamps = [
+            rect_stamp(ZoneMode::Include),
+            ZoneStamp {
+                mode: ZoneMode::Exclude,
+                shape: ZoneShape::Circle {
+                    cx: 5.0,
+                    cy: 6.0,
+                    radius: 7.0,
+                },
+            },
+            ZoneStamp {
+                mode: ZoneMode::Erase,
+                shape: ZoneShape::Stroke {
+                    points: vec![Point { px: 1.0, py: 2.0 }, Point { px: 3.0, py: 4.0 }],
+                    radius: 2.5,
+                },
+            },
+        ];
+        for (i, s) in stamps.iter().enumerate() {
+            assert_eq!(p.add_zone(a, s.clone()).unwrap(), i + 1);
+        }
+        let json = serde_json::to_value(&p.datasets[0]).unwrap();
+        assert_eq!(
+            json["zones"],
+            serde_json::json!([
+                {"mode": "include",
+                 "shape": {"kind": "rect", "x": 10.0, "y": 20.0, "width": 30.0, "height": 40.0}},
+                {"mode": "exclude", "shape": {"kind": "circle", "cx": 5.0, "cy": 6.0, "radius": 7.0}},
+                {"mode": "erase",
+                 "shape": {"kind": "stroke", "radius": 2.5,
+                           "points": [{"px": 1.0, "py": 2.0}, {"px": 3.0, "py": 4.0}]}}
+            ])
+        );
+        let back: Dataset = serde_json::from_value(json).unwrap();
+        assert_eq!(back.zones, stamps);
+        // Whole numbers written without a decimal point (as an agent writes them) read as well.
+        let text =
+            r#"{"mode": "include", "shape": {"kind": "circle", "cx": 5, "cy": 6, "radius": 7}}"#;
+        assert!(serde_json::from_str::<ZoneStamp>(text).is_ok());
+
+        assert_eq!(p.clear_zones(a).unwrap(), 3);
+        assert!(p.datasets[0].zones.is_empty());
+        assert_eq!(p.clear_zones(a).unwrap(), 0);
+        assert_eq!(p.clear_zones(4), Err(ProjectError::NoSuchDataset(4)));
+        assert_eq!(
+            p.add_zone(4, rect_stamp(ZoneMode::Include)),
+            Err(ProjectError::NoSuchDataset(4))
+        );
+    }
+
+    #[test]
+    fn unusable_zone_numbers_are_refused() {
+        let mut p = Project::new("fig");
+        let a = p.add_dataset("OH").unwrap();
+        let rect = |x: f64, width: f64| ZoneShape::Rect {
+            x,
+            y: 0.0,
+            width,
+            height: 5.0,
+        };
+        let circle = |radius: f64| ZoneShape::Circle {
+            cx: 0.0,
+            cy: 0.0,
+            radius,
+        };
+        let stroke = |points: Vec<Point>, radius: f64| ZoneShape::Stroke { points, radius };
+        let at = Point { px: 1.0, py: 1.0 };
+        let nan = Point {
+            px: f64::NAN,
+            py: 1.0,
+        };
+        for shape in [
+            rect(f64::NAN, 5.0),
+            rect(0.0, 0.0),
+            rect(0.0, -3.0),
+            circle(0.0),
+            circle(-1.0),
+            circle(f64::INFINITY),
+            stroke(vec![], 2.0),
+            stroke(vec![nan], 2.0),
+            stroke(vec![at], 0.0),
+            stroke(vec![at], f64::NAN),
+        ] {
+            let stamp = ZoneStamp {
+                mode: ZoneMode::Include,
+                shape,
+            };
+            assert!(
+                matches!(p.add_zone(a, stamp.clone()), Err(ProjectError::BadZone(_))),
+                "{stamp:?}"
+            );
+        }
+        assert!(p.datasets[0].zones.is_empty());
+        // A one-point stroke is a disc, and is fine.
+        let stamp = ZoneStamp {
+            mode: ZoneMode::Erase,
+            shape: stroke(vec![at], 2.0),
+        };
+        assert!(p.add_zone(a, stamp).is_ok());
     }
 
     #[test]

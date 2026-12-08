@@ -469,6 +469,27 @@ mod tests {
     }
 
     #[test]
+    fn trace_zones_and_trace_settings_do_not_reach_the_export() {
+        use crate::project::{ZoneMode, ZoneShape, ZoneStamp};
+        let plain = export_wpd(&project()).unwrap();
+        let mut p = project();
+        p.add_zone(
+            0,
+            ZoneStamp {
+                mode: ZoneMode::Include,
+                shape: ZoneShape::Circle {
+                    cx: 300.0,
+                    cy: 200.0,
+                    radius: 20.0,
+                },
+            },
+        )
+        .unwrap();
+        p.set_trace_settings(0, None, Some(15.0)).unwrap();
+        assert_eq!(export_wpd(&p).unwrap(), plain);
+    }
+
+    #[test]
     fn export_has_the_wpd_shape() {
         let text = export_wpd(&project()).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();

@@ -5,10 +5,10 @@
 // image sits at screen (offset-x + ix * zoom, offset-y + iy * zoom), in logical pixels from the
 // canvas's top-left corner.
 
-import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView } from "std-widgets.slint";
+import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, LineEdit, TextEdit, ComboBox, CheckBox, ListView, Slider } from "std-widgets.slint";
 
 // What a primary (left-button) press on the canvas does.
-export enum Mode { navigate, crop, calibrate, pick }
+export enum Mode { navigate, crop, calibrate, pick, zone }
 
 // A rectangle in image pixels.
 export struct ImageRect {
@@ -44,6 +44,13 @@ export struct SlotItem {
     name: string,
     text: string,
     current: bool,
+}
+
+// One tab of the tab strip: the Project's name, unsaved changes, and whether it is the shown one.
+export struct TabItem {
+    title: string,
+    dirty: bool,
+    active: bool,
 }
 
 // One Dataset in the side panel.
@@ -163,6 +170,18 @@ component ImageCanvas inherits Rectangle {
     in property <bool> panning;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // The Trace zones of the active Dataset: a translucent picture (green include, red exclude)
+    // covering `zone-rect` (image pixels).
+    in property <bool> zone-visible;
+    in property <image> zone-image;
+    in property <ImageRect> zone-rect;
+    // Zone mode: a ring of the brush's size under the pointer, in the colour of its mode
+    // (0 include, 1 exclude, 2 eraser); position and diameter in screen pixels.
+    in property <bool> brush-ring-visible;
+    in property <int> brush-index;
+    in property <length> brush-ring-x;
+    in property <length> brush-ring-y;
+    in property <length> brush-ring-size;
     // Marker size factor (Settings): scales the Points and Calibration crosses.
     in property <float> marker-scale: 1;
     // The Loupe: a square of loupe-size at (loupe-x, loupe-y) on the canvas, showing the image at
@@ -248,6 +267,15 @@ component ImageCanvas inherits Rectangle {
             image-fit: fill;
             image-rendering: root.zoom >= 3 ? pixelated : smooth;
         }
+        if root.zone-visible: Image {
+            x: root.len(root.zone-rect.x - root.region.x);
+            y: root.len(root.zone-rect.y - root.region.y);
+            width: root.len(root.zone-rect.width);
+            height: root.len(root.zone-rect.height);
+            source: root.zone-image;
+            image-fit: fill;
+            image-rendering: root.zoom >= 3 ? pixelated : smooth;
+        }
     }
 
     // Crop mode: dim the image outside the Crop region (top, bottom, left, right) and outline it.
@@ -313,6 +341,17 @@ component ImageCanvas inherits Rectangle {
         border-width: 1px;
         border-color: #00a2ff;
         background: #00a2ff30;
+    }
+
+    // The brush: a ring of its size under the pointer.
+    if root.has-image && root.brush-ring-visible: Rectangle {
+        x: root.brush-ring-x - root.brush-ring-size / 2;
+        y: root.brush-ring-y - root.brush-ring-size / 2;
+        width: root.brush-ring-size;
+        height: root.brush-ring-size;
+        border-radius: root.brush-ring-size / 2;
+        border-width: 2px;
+        border-color: root.brush-index == 0 ? #00d040 : root.brush-index == 1 ? #ff3030 : #ffffff;
     }
 
     keys := FocusScope {
@@ -424,6 +463,15 @@ component ImageCanvas inherits Rectangle {
                 image-fit: fill;
                 image-rendering: root.loupe-zoom >= 3 ? pixelated : smooth;
             }
+            if root.zone-visible: Image {
+                x: root.llen(root.zone-rect.x - root.region.x);
+                y: root.llen(root.zone-rect.y - root.region.y);
+                width: root.llen(root.zone-rect.width);
+                height: root.llen(root.zone-rect.height);
+                source: root.zone-image;
+                image-fit: fill;
+                image-rendering: root.loupe-zoom >= 3 ? pixelated : smooth;
+            }
         }
         for m in root.markers: PointMark {
             m: m;
@@ -491,6 +539,7 @@ component CalRow inherits HorizontalLayout {
     in property <bool> editable;
     in-out property <string> value;
     callback accepted(text: string);
+    callback edited();
     callback escape();
     public function focus-edit() {
         edit.focus();
@@ -524,6 +573,7 @@ component CalRow inherits HorizontalLayout {
             enabled: root.editable;
             width: 84px;
             accepted(t) => { root.accepted(t); }
+            edited(t) => { root.edited(); }
         }
     }
     Text {
@@ -607,6 +657,19 @@ export component AppWindow inherits Window {
     in property <bool> has-crop;
     in property <bool> can-undo;
     in property <bool> can-redo;
+    // The tab strip: the tabs, their width, the first one shown and how many are shown (the rest
+    // are listed by the ▾ button, shown when `tab-overflow`). The Rust side lays them out
+    // (view.rs) from `tab-strip-width`.
+    in property <[TabItem]> tabs;
+    in property <length> tab-width: 160px;
+    in property <int> tab-first;
+    in property <int> tab-visible;
+    in property <bool> tab-overflow;
+    in property <length> tab-button-width: 32px;
+    out property <float> tab-strip-width: tab-strip.width / 1px;
+    // Files are held over the window (being dragged in from the file manager): the Start page's
+    // drop zone lights up. A drop is received anywhere on the window (the Rust side).
+    in property <bool> drop-hover;
     // Recent Projects, newest first, one display line each.
     in property <[string]> recent-titles;
     // Settings dialog values (saved defaults; the Loupe ones differ from loupe-factor and
@@ -614,6 +677,8 @@ export component AppWindow inherits Window {
     in property <int> settings-loupe-factor;
     in-out property <bool> settings-loupe-always;
     in property <string> default-folder;
+    // Metadata panel shown (View menu); a saved setting.
+    in property <bool> show-metadata;
     in property <int> marker-size: 1;
     in property <float> marker-scale: 1;
 
@@ -630,6 +695,17 @@ export component AppWindow inherits Window {
     in property <ImageRect> crop;
     in property <bool> rubber-visible;
     in property <ImageRect> rubber;
+    in property <bool> zone-visible;
+    in property <image> zone-image;
+    in property <ImageRect> zone-rect;
+    in property <bool> brush-ring-visible;
+    in property <length> brush-ring-x;
+    in property <length> brush-ring-y;
+    in property <length> brush-ring-size;
+    in property <int> brush-index;
+    in-out property <float> brush-radius: 10;
+    in property <bool> has-zones;
+    in property <string> zone-info;
     in property <bool> panning;
     in property <string> cursor-info;
     in property <[PointMarker]> markers;
@@ -677,6 +753,18 @@ export component AppWindow inherits Window {
     in-out property <int> trace-kind;
     in-out property <string> trace-n: "20";
     in property <[string]> trace-kinds: ["Line", "Markers"];
+    // Colour metric of the active Dataset (0 ΔE, 1 RGB) and its tolerance, whose slider range
+    // follows the metric. Stored on the Dataset.
+    in-out property <int> trace-metric;
+    in-out property <float> trace-tolerance: 10;
+    in property <float> trace-tolerance-max: 100;
+    in property <[string]> trace-metrics: ["ΔE", "RGB"];
+    // Settings ▸ Auto-trace: the defaults for new Datasets.
+    in-out property <int> settings-trace-metric;
+    in-out property <float> settings-trace-tolerance: 10;
+    in property <float> settings-trace-max: 100;
+    in-out property <int> settings-trace-kind;
+    in-out property <string> settings-trace-n;
     in property <string> points-title;
     in property <[PointItem]> points;
     in property <bool> has-selection;
@@ -708,6 +796,12 @@ export component AppWindow inherits Window {
 
     callback open-image();
     callback open-project();
+    callback paste-image();
+    callback tab-select(index: int);
+    callback tab-close(index: int);
+    callback tab-new();
+    callback tab-close-active();
+    callback tab-strip-resized();
     callback open-recent(index: int);
     callback clear-recent();
     callback save-project();
@@ -721,6 +815,9 @@ export component AppWindow inherits Window {
     callback redo();
     callback set-mode(Mode);
     callback clear-crop();
+    callback brush-choose(index: int);
+    callback brush-radius-set(value: float);
+    callback clear-zones();
     callback fit-view();
     callback canvas-resized();
     callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
@@ -734,8 +831,11 @@ export component AppWindow inherits Window {
     callback canvas-nudge(dx: int, dy: int, shift: bool);
     callback loupe-set-factor(factor: int);
     callback loupe-set-always(on: bool);
+    callback set-show-metadata(on: bool);
 
     callback cal-apply(x1: string, x2: string, y1: string, y2: string);
+    // The user typed in a value field: the four texts as they are now (kept per tab).
+    callback cal-values-edited(x1: string, x2: string, y1: string, y2: string);
     callback cal-recalibrate();
     callback cal-scale(x-axis: bool, log: bool);
     callback cal-rotation(on: bool);
@@ -748,6 +848,12 @@ export component AppWindow inherits Window {
     callback colour-hex-commit(text: string);
     callback eyedropper();
     callback trace(kind: int, n: string);
+    callback trace-metric-set(index: int);
+    callback trace-tolerance-set(value: float);
+    callback settings-set-trace-metric(index: int);
+    callback settings-set-trace-tolerance(value: float);
+    callback settings-set-trace-kind(index: int);
+    callback settings-set-trace-n(text: string);
     callback point-select(pick: int);
     callback point-delete();
     callback meta-commit(field: string, text: string);
@@ -761,21 +867,50 @@ export component AppWindow inherits Window {
         cal-row-0.focus-edit();
     }
 
-    // Give the keyboard back to the canvas (after Apply), so Esc and the arrow keys work.
+    // Commit, with the text each holds now, every field that commits when it loses the keyboard
+    // focus: the Metadata text fields and the Dataset colour. The Rust side calls this before it
+    // reads or changes anything a field being typed in belongs to (another tab shown, a Project
+    // opened, Save, quit), because the field's own commit only runs after that, when the tab has
+    // changed. A field with no change commits nothing. Keep it in step with the FieldRows below.
+    public function commit-fields() {
+        root.meta-commit("paper", root.meta-paper);
+        root.meta-commit("page", root.meta-page);
+        root.meta-commit("figure", root.meta-figure);
+        root.meta-commit("x-unit", root.meta-x-unit);
+        root.meta-commit("y-unit", root.meta-y-unit);
+        root.meta-commit("note", root.meta-note);
+        root.meta-commit("snap-x", root.meta-snap-x);
+        root.colour-hex-commit(root.colour-hex);
+    }
+
+    // The canvas, or the Start page while the active tab is empty (the canvas is hidden then).
     public function focus-canvas() {
-        canvas.take-focus();
+        if root.has-project {
+            canvas.take-focus();
+        } else {
+            start-keys.focus();
+        }
     }
 
     MenuBar {
         Menu {
             title: "File";
             MenuItem {
+                title: "New tab";
+                activated => { root.tab-new(); root.focus-canvas(); }
+            }
+            MenuItem {
+                title: "Close tab";
+                activated => { root.tab-close-active(); root.focus-canvas(); }
+            }
+            MenuSeparator { }
+            MenuItem {
                 title: "Open image…";
-                activated => { root.open-image(); canvas.take-focus(); }
+                activated => { root.open-image(); root.focus-canvas(); }
             }
             MenuItem {
                 title: "Open Project…";
-                activated => { root.open-project(); canvas.take-focus(); }
+                activated => { root.open-project(); root.focus-canvas(); }
             }
             Menu {
                 title: "Open Recent";
@@ -785,18 +920,18 @@ export component AppWindow inherits Window {
                 }
                 for recent[index] in root.recent-titles : MenuItem {
                     title: recent;
-                    activated => { root.open-recent(index); canvas.take-focus(); }
+                    activated => { root.open-recent(index); root.focus-canvas(); }
                 }
                 if root.recent-titles.length > 0 : MenuSeparator { }
                 if root.recent-titles.length > 0 : MenuItem {
                     title: "Clear list";
-                    activated => { root.clear-recent(); canvas.take-focus(); }
+                    activated => { root.clear-recent(); root.focus-canvas(); }
                 }
             }
             MenuItem {
                 title: "Save";
                 enabled: root.has-project;
-                activated => { root.save-project(); canvas.take-focus(); }
+                activated => { root.save-project(); root.focus-canvas(); }
             }
             MenuSeparator { }
             MenuItem {
@@ -814,12 +949,19 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Undo";
                 enabled: root.can-undo;
-                activated => { root.undo(); canvas.take-focus(); }
+                activated => { root.undo(); root.focus-canvas(); }
             }
             MenuItem {
                 title: "Redo";
                 enabled: root.can-redo;
-                activated => { root.redo(); canvas.take-focus(); }
+                activated => { root.redo(); root.focus-canvas(); }
+            }
+        }
+        Menu {
+            title: "View";
+            MenuItem {
+                title: root.show-metadata ? "✓ Metadata" : "Metadata";
+                activated => { root.set-show-metadata(!root.show-metadata); root.focus-canvas(); }
             }
         }
         Menu {
@@ -832,539 +974,855 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
-        HorizontalBox {
-            alignment: start;
-            Button {
-                text: "Undo";
-                enabled: root.can-undo;
-                clicked => { root.undo(); canvas.take-focus(); }
+        // View toolbar under the menu bar: view controls that stay within reach (the Loupe for now).
+        Rectangle {
+            height: 30px;
+            background: Palette.alternate-background;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 4px;
+                alignment: start;
+                Text {
+                    text: "Loupe";
+                    vertical-alignment: center;
+                }
+                for f in [0, 2, 4, 8]: Button {
+                    text: f == 0 ? "Off" : f + "×";
+                    primary: root.loupe-factor == f;
+                    clicked => { root.loupe-set-factor(f); root.focus-canvas(); }
+                }
+                CheckBox {
+                    text: "always on";
+                    checked <=> root.loupe-always;
+                    toggled => { root.loupe-set-always(self.checked); root.focus-canvas(); }
+                }
             }
-            Button {
-                text: "Redo";
-                enabled: root.can-redo;
-                clicked => { root.redo(); canvas.take-focus(); }
+        }
+        // The tab strip: one tab per open Project (a Start page tab is empty), `+` after the last
+        // shown tab, and the ▾ button listing every tab once they no longer fit.
+        tab-strip := Rectangle {
+            height: 32px;
+            background: Palette.alternate-background;
+            changed width => { root.tab-strip-resized(); }
+            Rectangle {
+                width: parent.width - (root.tab-overflow ? root.tab-button-width : 0px);
+                clip: true;
+                for tab[i] in root.tabs: Rectangle {
+                    visible: i >= root.tab-first && i < root.tab-first + root.tab-visible;
+                    x: (i - root.tab-first) * root.tab-width;
+                    y: 3px;
+                    width: root.tab-width;
+                    height: parent.height - 3px;
+                    border-radius: 4px;
+                    background: tab.active ? Palette.background : Palette.alternate-background.darker(0.08);
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    TouchArea {
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.up && e.button == PointerEventButton.middle {
+                                root.tab-close(i);
+                            }
+                        }
+                        clicked => { root.tab-select(i); root.focus-canvas(); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 2px;
+                        spacing: 2px;
+                        Text {
+                            text: tab.dirty ? tab.title + " *" : tab.title;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            font-weight: tab.active ? 700 : 400;
+                        }
+                        Rectangle {
+                            width: 22px;
+                            Text {
+                                text: "×";
+                                font-size: 16px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: Palette.foreground.transparentize(25%);
+                            }
+                            TouchArea {
+                                clicked => { root.tab-close(i); root.focus-canvas(); }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    x: root.tab-visible * root.tab-width;
+                    width: root.tab-button-width;
+                    Text {
+                        text: "+";
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => { root.tab-new(); root.focus-canvas(); }
+                    }
+                }
             }
-            Rectangle { width: 8px; }
-            Button {
-                text: "Navigate";
-                primary: root.mode == Mode.navigate;
-                enabled: root.has-project;
-                clicked => { root.set-mode(Mode.navigate); canvas.take-focus(); }
+            if root.tab-overflow: Rectangle {
+                x: parent.width - root.tab-button-width;
+                width: root.tab-button-width;
+                Text {
+                    text: "▾";
+                    font-size: 16px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    clicked => { tab-menu.show(); }
+                }
             }
-            Button {
-                text: "Crop";
-                primary: root.mode == Mode.crop;
-                enabled: root.has-project;
-                clicked => { root.set-mode(Mode.crop); canvas.take-focus(); }
-            }
-            Button {
-                text: "Calibrate";
-                primary: root.mode == Mode.calibrate;
-                enabled: root.has-project;
-                clicked => { root.set-mode(Mode.calibrate); canvas.take-focus(); }
-            }
-            Button {
-                text: "Pick";
-                primary: root.mode == Mode.pick;
-                enabled: root.has-project;
-                clicked => { root.set-mode(Mode.pick); canvas.take-focus(); }
-            }
-            Rectangle { width: 8px; }
-            Button {
-                text: "Clear crop";
-                enabled: root.has-project && root.has-crop;
-                clicked => { root.clear-crop(); canvas.take-focus(); }
-            }
-            Button {
-                text: "Fit";
-                enabled: root.has-project;
-                clicked => { root.fit-view(); canvas.take-focus(); }
+            // Every tab, shown or not.
+            tab-menu := PopupWindow {
+                x: parent.width - self.width;
+                y: parent.height;
+                width: 300px;
+                height: Math.min(root.tabs.length * 28px, 360px) + 2px;
+                Rectangle {
+                    background: Palette.background;
+                    border-width: 1px;
+                    border-color: Palette.border;
+                    ListView {
+                        for tab[i] in root.tabs: Rectangle {
+                            height: 28px;
+                            background: tab.active ? Palette.selection-background.transparentize(40%) : transparent;
+                            Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                text: tab.dirty ? tab.title + " *" : tab.title;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                font-weight: tab.active ? 700 : 400;
+                            }
+                            TouchArea {
+                                clicked => { tab-menu.close(); root.tab-select(i); root.focus-canvas(); }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        HorizontalLayout {
+        // The shown tab: its Project, or the Start page when the tab is empty.
+        Rectangle {
             vertical-stretch: 1;
-            canvas := ImageCanvas {
-                horizontal-stretch: 1;
-                source: root.source;
-                has-image: root.has-project;
-                image-width: root.image-width;
-                image-height: root.image-height;
-                zoom: root.zoom;
-                offset-x: root.offset-x;
-                offset-y: root.offset-y;
-                region: root.region;
-                mode: root.mode;
-                show-crop: root.show-crop;
-                crop: root.crop;
-                rubber-visible: root.rubber-visible;
-                rubber: root.rubber;
-                panning: root.panning;
-                markers: root.markers;
-                crosses: root.crosses;
-                marker-scale: root.marker-scale;
-                loupe-visible: root.loupe-visible;
-                loupe-size: root.loupe-size;
-                loupe-x: root.loupe-x;
-                loupe-y: root.loupe-y;
-                loupe-zoom: root.loupe-zoom;
-                loupe-ix: root.loupe-ix;
-                loupe-iy: root.loupe-iy;
-                resized => { root.canvas-resized(); }
-                drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
-                drag-end(button, x, y, alt) => { root.canvas-drag-end(button, x, y, alt); }
-                drag-cancel => { root.canvas-drag-cancel(); }
-                moved(x, y) => { root.canvas-moved(x, y); }
-                left => { root.canvas-left(); }
-                wheel(x, y, d) => { root.canvas-wheel(x, y, d); }
-                escape => { root.canvas-escape(); }
-                key(text, ctrl, shift) => { return root.canvas-key(text, ctrl, shift); }
-                nudge(dx, dy, shift) => { root.canvas-nudge(dx, dy, shift); }
-            }
-
-            // Digitise panel: Calibration, Datasets, point list.
-            VerticalBox {
-                width: 300px;
-                GroupBox {
-                    title: "Calibration";
-                    vertical-stretch: 0;
-                    enabled: root.has-project;
-                    VerticalLayout {
-                        spacing: 4px;
-                        Hint {
-                            text: root.cal-prompt;
-                        }
-                        cal-row-0 := CalRow {
-                            label: root.cal-slots[0].name;
-                            position: root.cal-slots[0].text;
-                            current: root.cal-slots[0].current;
-                            editable: root.cal-can-apply;
-                            value <=> root.cal-value-0;
-                            escape => { root.canvas-escape(); canvas.take-focus(); }
-                            accepted => { cal-row-1.focus-edit(); }
-                        }
-                        cal-row-1 := CalRow {
-                            label: root.cal-slots[1].name;
-                            position: root.cal-slots[1].text;
-                            current: root.cal-slots[1].current;
-                            editable: root.cal-can-apply;
-                            value <=> root.cal-value-1;
-                            escape => { root.canvas-escape(); canvas.take-focus(); }
-                            accepted => { cal-row-2.focus-edit(); }
-                        }
-                        cal-row-2 := CalRow {
-                            label: root.cal-slots[2].name;
-                            position: root.cal-slots[2].text;
-                            current: root.cal-slots[2].current;
-                            editable: root.cal-can-apply;
-                            value <=> root.cal-value-2;
-                            escape => { root.canvas-escape(); canvas.take-focus(); }
-                            accepted => { cal-row-3.focus-edit(); }
-                        }
-                        cal-row-3 := CalRow {
-                            label: root.cal-slots[3].name;
-                            position: root.cal-slots[3].text;
-                            current: root.cal-slots[3].current;
-                            editable: root.cal-can-apply;
-                            value <=> root.cal-value-3;
-                            escape => { root.canvas-escape(); canvas.take-focus(); }
-                            accepted => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
-                        }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: "Apply";
-                                primary: true;
-                                enabled: root.cal-can-apply;
-                                clicked => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
-                            }
-                            Button {
-                                text: "Recalibrate";
-                                enabled: root.cal-can-recalibrate && root.has-project;
-                                clicked => { root.cal-recalibrate(); canvas.take-focus(); }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            CheckBox {
-                                text: "x log10";
-                                enabled: root.has-project;
-                                checked <=> root.x-log;
-                                toggled => { root.cal-scale(true, self.checked); }
-                            }
-                            CheckBox {
-                                text: "y log10";
-                                enabled: root.has-project;
-                                checked <=> root.y-log;
-                                toggled => { root.cal-scale(false, self.checked); }
-                            }
-                        }
-                        CheckBox {
-                            text: "Correct rotation";
-                            enabled: root.has-project;
-                            checked <=> root.rotation-correction;
-                            toggled => { root.cal-rotation(self.checked); }
-                        }
-                        Text {
-                            text: root.cal-status;
-                            wrap: word-wrap;
-                        }
+            VerticalLayout {
+                visible: root.has-project;
+                HorizontalBox {
+                    alignment: start;
+                    Button {
+                        text: "Undo";
+                        enabled: root.can-undo;
+                        clicked => { root.undo(); canvas.take-focus(); }
+                    }
+                    Button {
+                        text: "Redo";
+                        enabled: root.can-redo;
+                        clicked => { root.redo(); canvas.take-focus(); }
+                    }
+                    Rectangle { width: 8px; }
+                    Button {
+                        text: "Navigate";
+                        primary: root.mode == Mode.navigate;
+                        enabled: root.has-project;
+                        clicked => { root.set-mode(Mode.navigate); canvas.take-focus(); }
+                    }
+                    Button {
+                        text: "Crop";
+                        primary: root.mode == Mode.crop;
+                        enabled: root.has-project;
+                        clicked => { root.set-mode(Mode.crop); canvas.take-focus(); }
+                    }
+                    Button {
+                        text: "Calibrate";
+                        primary: root.mode == Mode.calibrate;
+                        enabled: root.has-project;
+                        clicked => { root.set-mode(Mode.calibrate); canvas.take-focus(); }
+                    }
+                    Button {
+                        text: "Pick";
+                        primary: root.mode == Mode.pick;
+                        enabled: root.has-project;
+                        clicked => { root.set-mode(Mode.pick); canvas.take-focus(); }
+                    }
+                    Button {
+                        text: "Zone";
+                        primary: root.mode == Mode.zone;
+                        enabled: root.has-project;
+                        clicked => { root.set-mode(Mode.zone); canvas.take-focus(); }
+                    }
+                    Rectangle { width: 8px; }
+                    Button {
+                        text: "Clear crop";
+                        enabled: root.has-project && root.has-crop;
+                        clicked => { root.clear-crop(); canvas.take-focus(); }
+                    }
+                    Button {
+                        text: "Fit";
+                        enabled: root.has-project;
+                        clicked => { root.fit-view(); canvas.take-focus(); }
                     }
                 }
-                GroupBox {
-                    title: "Datasets";
-                    vertical-stretch: 0;
-                    VerticalLayout {
-                        spacing: 4px;
-                        ListView {
-                            height: 96px;
-                            for d[i] in root.datasets: Rectangle {
-                                height: 24px;
-                                background: d.active ? Palette.selection-background.transparentize(40%) : transparent;
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    canvas := ImageCanvas {
+                        horizontal-stretch: 1;
+                        source: root.source;
+                        has-image: root.has-project;
+                        image-width: root.image-width;
+                        image-height: root.image-height;
+                        zoom: root.zoom;
+                        offset-x: root.offset-x;
+                        offset-y: root.offset-y;
+                        region: root.region;
+                        mode: root.mode;
+                        show-crop: root.show-crop;
+                        crop: root.crop;
+                        rubber-visible: root.rubber-visible;
+                        rubber: root.rubber;
+                        zone-visible: root.zone-visible;
+                        zone-image: root.zone-image;
+                        zone-rect: root.zone-rect;
+                        brush-ring-visible: root.brush-ring-visible;
+                        brush-index: root.brush-index;
+                        brush-ring-x: root.brush-ring-x;
+                        brush-ring-y: root.brush-ring-y;
+                        brush-ring-size: root.brush-ring-size;
+                        panning: root.panning;
+                        markers: root.markers;
+                        crosses: root.crosses;
+                        marker-scale: root.marker-scale;
+                        loupe-visible: root.loupe-visible;
+                        loupe-size: root.loupe-size;
+                        loupe-x: root.loupe-x;
+                        loupe-y: root.loupe-y;
+                        loupe-zoom: root.loupe-zoom;
+                        loupe-ix: root.loupe-ix;
+                        loupe-iy: root.loupe-iy;
+                        resized => { root.canvas-resized(); }
+                        drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
+                        drag-end(button, x, y, alt) => { root.canvas-drag-end(button, x, y, alt); }
+                        drag-cancel => { root.canvas-drag-cancel(); }
+                        moved(x, y) => { root.canvas-moved(x, y); }
+                        left => { root.canvas-left(); }
+                        wheel(x, y, d) => { root.canvas-wheel(x, y, d); }
+                        escape => { root.canvas-escape(); }
+                        key(text, ctrl, shift) => { return root.canvas-key(text, ctrl, shift); }
+                        nudge(dx, dy, shift) => { root.canvas-nudge(dx, dy, shift); }
+                    }
+
+                    // Digitise panel: Calibration, Datasets, point list.
+                    VerticalBox {
+                        width: 300px;
+                        GroupBox {
+                            title: "Calibration";
+                            vertical-stretch: 0;
+                            enabled: root.has-project;
+                            VerticalLayout {
+                                spacing: 4px;
+                                Hint {
+                                    text: root.cal-prompt;
+                                }
+                                cal-row-0 := CalRow {
+                                    label: root.cal-slots[0].name;
+                                    position: root.cal-slots[0].text;
+                                    current: root.cal-slots[0].current;
+                                    editable: root.cal-can-apply;
+                                    value <=> root.cal-value-0;
+                                    edited => { root.cal-values-edited(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                                    escape => { root.canvas-escape(); canvas.take-focus(); }
+                                    accepted => { cal-row-1.focus-edit(); }
+                                }
+                                cal-row-1 := CalRow {
+                                    label: root.cal-slots[1].name;
+                                    position: root.cal-slots[1].text;
+                                    current: root.cal-slots[1].current;
+                                    editable: root.cal-can-apply;
+                                    value <=> root.cal-value-1;
+                                    edited => { root.cal-values-edited(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                                    escape => { root.canvas-escape(); canvas.take-focus(); }
+                                    accepted => { cal-row-2.focus-edit(); }
+                                }
+                                cal-row-2 := CalRow {
+                                    label: root.cal-slots[2].name;
+                                    position: root.cal-slots[2].text;
+                                    current: root.cal-slots[2].current;
+                                    editable: root.cal-can-apply;
+                                    value <=> root.cal-value-2;
+                                    edited => { root.cal-values-edited(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                                    escape => { root.canvas-escape(); canvas.take-focus(); }
+                                    accepted => { cal-row-3.focus-edit(); }
+                                }
+                                cal-row-3 := CalRow {
+                                    label: root.cal-slots[3].name;
+                                    position: root.cal-slots[3].text;
+                                    current: root.cal-slots[3].current;
+                                    editable: root.cal-can-apply;
+                                    value <=> root.cal-value-3;
+                                    edited => { root.cal-values-edited(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                                    escape => { root.canvas-escape(); canvas.take-focus(); }
+                                    accepted => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                                }
                                 HorizontalLayout {
-                                    padding-left: 4px;
-                                    padding-right: 4px;
-                                    spacing: 6px;
-                                    Rectangle {
-                                        width: 12px;
-                                        Rectangle {
-                                            width: 12px;
-                                            height: 12px;
-                                            border-radius: 6px;
-                                            background: d.color;
+                                    spacing: 4px;
+                                    Button {
+                                        text: "Apply";
+                                        primary: true;
+                                        enabled: root.cal-can-apply;
+                                        clicked => { root.cal-apply(root.cal-value-0, root.cal-value-1, root.cal-value-2, root.cal-value-3); }
+                                    }
+                                    Button {
+                                        text: "Recalibrate";
+                                        enabled: root.cal-can-recalibrate && root.has-project;
+                                        clicked => { root.cal-recalibrate(); canvas.take-focus(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    CheckBox {
+                                        text: "x log10";
+                                        enabled: root.has-project;
+                                        checked <=> root.x-log;
+                                        toggled => { root.cal-scale(true, self.checked); }
+                                    }
+                                    CheckBox {
+                                        text: "y log10";
+                                        enabled: root.has-project;
+                                        checked <=> root.y-log;
+                                        toggled => { root.cal-scale(false, self.checked); }
+                                    }
+                                }
+                                CheckBox {
+                                    text: "Correct rotation";
+                                    enabled: root.has-project;
+                                    checked <=> root.rotation-correction;
+                                    toggled => { root.cal-rotation(self.checked); }
+                                }
+                                Text {
+                                    text: root.cal-status;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        GroupBox {
+                            title: "Datasets";
+                            vertical-stretch: 0;
+                            VerticalLayout {
+                                spacing: 4px;
+                                ListView {
+                                    height: 96px;
+                                    for d[i] in root.datasets: Rectangle {
+                                        height: 24px;
+                                        background: d.active ? Palette.selection-background.transparentize(40%) : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 4px;
+                                            spacing: 6px;
+                                            Rectangle {
+                                                width: 12px;
+                                                Rectangle {
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    border-radius: 6px;
+                                                    background: d.color;
+                                                }
+                                            }
+                                            Text {
+                                                text: d.name;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                font-weight: d.active ? 700 : 400;
+                                            }
+                                            Text {
+                                                text: d.count;
+                                                vertical-alignment: center;
+                                                color: Palette.foreground.transparentize(35%);
+                                            }
+                                        }
+                                        TouchArea {
+                                            clicked => { root.dataset-select(i); canvas.take-focus(); }
                                         }
                                     }
-                                    Text {
-                                        text: d.name;
-                                        vertical-alignment: center;
+                                }
+                                LineEdit {
+                                    text <=> root.dataset-name;
+                                    placeholder-text: "name (species, reaction or particle)";
+                                    enabled: root.has-project;
+                                    accepted(t) => { root.dataset-add(t); }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Button {
+                                        text: "Add";
+                                        enabled: root.has-project;
+                                        clicked => { root.dataset-add(root.dataset-name); canvas.take-focus(); }
+                                    }
+                                    Button {
+                                        text: "Rename";
+                                        enabled: root.has-dataset;
+                                        clicked => { root.dataset-rename(root.dataset-name); canvas.take-focus(); }
+                                    }
+                                    Button {
+                                        text: "Delete";
+                                        enabled: root.has-dataset;
+                                        clicked => { root.dataset-delete(); canvas.take-focus(); }
+                                    }
+                                }
+                                Hint { text: "Auto-trace the active Dataset in its colour"; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    ComboBox {
                                         horizontal-stretch: 1;
-                                        overflow: elide;
-                                        font-weight: d.active ? 700 : 400;
+                                        model: root.trace-kinds;
+                                        current-index <=> root.trace-kind;
+                                        enabled: root.has-dataset;
+                                    }
+                                    LineEdit {
+                                        width: 56px;
+                                        text <=> root.trace-n;
+                                        placeholder-text: "N";
+                                        enabled: root.has-dataset;
+                                        accepted(t) => { root.trace(root.trace-kind, t); canvas.take-focus(); }
+                                    }
+                                    Button {
+                                        text: "Trace";
+                                        enabled: root.has-dataset;
+                                        clicked => { root.trace(root.trace-kind, root.trace-n); canvas.take-focus(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    ComboBox {
+                                        width: 72px;
+                                        model: root.trace-metrics;
+                                        current-index <=> root.trace-metric;
+                                        enabled: root.has-dataset;
+                                        selected => { root.trace-metric-set(self.current-index); }
+                                    }
+                                    Slider {
+                                        horizontal-stretch: 1;
+                                        minimum: 0;
+                                        maximum: root.trace-tolerance-max;
+                                        value <=> root.trace-tolerance;
+                                        enabled: root.has-dataset;
+                                        released(v) => { root.trace-tolerance-set(v); canvas.take-focus(); }
                                     }
                                     Text {
-                                        text: d.count;
+                                        width: 34px;
+                                        text: Math.round(root.trace-tolerance);
+                                        horizontal-alignment: right;
                                         vertical-alignment: center;
-                                        color: Palette.foreground.transparentize(35%);
                                     }
                                 }
-                                TouchArea {
-                                    clicked => { root.dataset-select(i); canvas.take-focus(); }
+                                Hint { text: "Trace zone of the active Dataset (paint on the image)"; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Button {
+                                        text: "Include";
+                                        primary: root.mode == Mode.zone && root.brush-index == 0;
+                                        enabled: root.has-dataset;
+                                        clicked => { root.brush-choose(0); canvas.take-focus(); }
+                                    }
+                                    Button {
+                                        text: "Exclude";
+                                        primary: root.mode == Mode.zone && root.brush-index == 1;
+                                        enabled: root.has-dataset;
+                                        clicked => { root.brush-choose(1); canvas.take-focus(); }
+                                    }
+                                    Button {
+                                        text: "Eraser";
+                                        primary: root.mode == Mode.zone && root.brush-index == 2;
+                                        enabled: root.has-dataset;
+                                        clicked => { root.brush-choose(2); canvas.take-focus(); }
+                                    }
                                 }
-                            }
-                        }
-                        LineEdit {
-                            text <=> root.dataset-name;
-                            placeholder-text: "name (species, reaction or particle)";
-                            enabled: root.has-project;
-                            accepted(t) => { root.dataset-add(t); }
-                        }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: "Add";
-                                enabled: root.has-project;
-                                clicked => { root.dataset-add(root.dataset-name); canvas.take-focus(); }
-                            }
-                            Button {
-                                text: "Rename";
-                                enabled: root.has-dataset;
-                                clicked => { root.dataset-rename(root.dataset-name); canvas.take-focus(); }
-                            }
-                            Button {
-                                text: "Delete";
-                                enabled: root.has-dataset;
-                                clicked => { root.dataset-delete(); canvas.take-focus(); }
-                            }
-                        }
-                        Hint { text: "Auto-trace the active Dataset in its colour"; }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.trace-kinds;
-                                current-index <=> root.trace-kind;
-                                enabled: root.has-dataset;
-                            }
-                            LineEdit {
-                                width: 56px;
-                                text <=> root.trace-n;
-                                placeholder-text: "N";
-                                enabled: root.has-dataset;
-                                accepted(t) => { root.trace(root.trace-kind, t); canvas.take-focus(); }
-                            }
-                            Button {
-                                text: "Trace";
-                                enabled: root.has-dataset;
-                                clicked => { root.trace(root.trace-kind, root.trace-n); canvas.take-focus(); }
-                            }
-                        }
-                        Hint { text: "Colour of the active Dataset"; }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            Rectangle {
-                                width: 24px;
-                                height: 24px;
-                                background: root.has-dataset ? root.dataset-colour : transparent;
-                                border-width: 1px;
-                                border-color: Palette.foreground.transparentize(50%);
-                            }
-                            LineEdit {
-                                text <=> root.colour-hex;
-                                placeholder-text: "#rrggbb";
-                                enabled: root.has-dataset;
-                                accepted(t) => { root.colour-hex-commit(t); }
-                                changed has-focus => {
-                                    if !self.has-focus {
-                                        root.colour-hex-commit(self.text);
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "Radius";
+                                        vertical-alignment: center;
+                                    }
+                                    Slider {
+                                        horizontal-stretch: 1;
+                                        minimum: 1;
+                                        maximum: 100;
+                                        value <=> root.brush-radius;
+                                        enabled: root.has-dataset;
+                                        changed value => { root.brush-radius-set(self.value); }
+                                        released(v) => { canvas.take-focus(); }
+                                    }
+                                    Text {
+                                        width: 34px;
+                                        text: Math.round(root.brush-radius);
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Hint {
+                                        horizontal-stretch: 1;
+                                        text: root.zone-info;
+                                    }
+                                    Button {
+                                        text: "Clear zones";
+                                        enabled: root.has-dataset && root.has-zones;
+                                        clicked => { root.clear-zones(); canvas.take-focus(); }
+                                    }
+                                }
+                                Hint { text: "Colour of the active Dataset"; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        background: root.has-dataset ? root.dataset-colour : transparent;
+                                        border-width: 1px;
+                                        border-color: Palette.foreground.transparentize(50%);
+                                    }
+                                    LineEdit {
+                                        text <=> root.colour-hex;
+                                        placeholder-text: "#rrggbb";
+                                        enabled: root.has-dataset;
+                                        accepted(t) => { root.colour-hex-commit(t); }
+                                        changed has-focus => {
+                                            if !self.has-focus {
+                                                root.colour-hex-commit(self.text);
+                                            }
+                                        }
+                                    }
+                                    Button {
+                                        text: root.eyedropper-armed ? "Cancel pick" : "Eyedropper";
+                                        primary: root.eyedropper-armed;
+                                        enabled: root.has-dataset;
+                                        clicked => { root.eyedropper(); canvas.take-focus(); }
+                                    }
+                                }
+                                // Preset swatches, 8 per row.
+                                Rectangle {
+                                    height: 48px;
+                                    for c[i] in root.colour-presets: Rectangle {
+                                        x: Math.mod(i, 8) * 24px;
+                                        y: Math.floor(i / 8) * 24px;
+                                        width: 20px;
+                                        height: 20px;
+                                        background: c;
+                                        border-width: 1px;
+                                        border-color: Palette.foreground.transparentize(50%);
+                                        TouchArea {
+                                            enabled: root.has-dataset;
+                                            clicked => { root.colour-preset(i); canvas.take-focus(); }
+                                        }
+                                    }
+                                }
+                                Hint { text: root.image-colours.length > 0 ? "Colours of the image" : "Colours of the image (none yet)"; }
+                                Rectangle {
+                                    height: 24px;
+                                    for c[i] in root.image-colours: Rectangle {
+                                        x: i * 24px;
+                                        width: 20px;
+                                        height: 20px;
+                                        background: c;
+                                        border-width: 1px;
+                                        border-color: Palette.foreground.transparentize(50%);
+                                        TouchArea {
+                                            enabled: root.has-dataset;
+                                            clicked => { root.colour-image(i); canvas.take-focus(); }
+                                        }
                                     }
                                 }
                             }
-                            Button {
-                                text: root.eyedropper-armed ? "Cancel pick" : "Eyedropper";
-                                primary: root.eyedropper-armed;
-                                enabled: root.has-dataset;
-                                clicked => { root.eyedropper(); canvas.take-focus(); }
-                            }
                         }
-                        // Preset swatches, 8 per row.
-                        Rectangle {
-                            height: 48px;
-                            for c[i] in root.colour-presets: Rectangle {
-                                x: Math.mod(i, 8) * 24px;
-                                y: Math.floor(i / 8) * 24px;
-                                width: 20px;
-                                height: 20px;
-                                background: c;
-                                border-width: 1px;
-                                border-color: Palette.foreground.transparentize(50%);
-                                TouchArea {
-                                    enabled: root.has-dataset;
-                                    clicked => { root.colour-preset(i); canvas.take-focus(); }
-                                }
-                            }
-                        }
-                        Hint { text: root.image-colours.length > 0 ? "Colours of the image" : "Colours of the image (none yet)"; }
-                        Rectangle {
-                            height: 24px;
-                            for c[i] in root.image-colours: Rectangle {
-                                x: i * 24px;
-                                width: 20px;
-                                height: 20px;
-                                background: c;
-                                border-width: 1px;
-                                border-color: Palette.foreground.transparentize(50%);
-                                TouchArea {
-                                    enabled: root.has-dataset;
-                                    clicked => { root.colour-image(i); canvas.take-focus(); }
-                                }
-                            }
-                        }
-                    }
-                }
-                GroupBox {
-                    title: root.points-title;
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        spacing: 2px;
-                        HorizontalLayout {
-                            padding-left: 4px;
-                            spacing: 6px;
-                            Text {
-                                text: "#";
-                                width: 32px;
-                                color: Palette.foreground.transparentize(35%);
-                            }
-                            Text {
-                                text: "x";
-                                horizontal-stretch: 1;
-                                color: Palette.foreground.transparentize(35%);
-                            }
-                            Text {
-                                text: "y";
-                                horizontal-stretch: 1;
-                                color: Palette.foreground.transparentize(35%);
-                            }
-                        }
-                        ListView {
-                            min-height: 80px;
+                        GroupBox {
+                            title: root.points-title;
                             vertical-stretch: 1;
-                            for p in root.points: Rectangle {
-                                height: 22px;
-                                background: p.selected ? Palette.selection-background.transparentize(40%) : transparent;
+                            VerticalLayout {
+                                spacing: 2px;
                                 HorizontalLayout {
                                     padding-left: 4px;
                                     spacing: 6px;
                                     Text {
-                                        text: p.pick + 1;
+                                        text: "#";
                                         width: 32px;
-                                        vertical-alignment: center;
                                         color: Palette.foreground.transparentize(35%);
                                     }
                                     Text {
-                                        text: p.x;
+                                        text: "x";
                                         horizontal-stretch: 1;
-                                        vertical-alignment: center;
+                                        color: Palette.foreground.transparentize(35%);
                                     }
                                     Text {
-                                        text: p.y;
+                                        text: "y";
                                         horizontal-stretch: 1;
-                                        vertical-alignment: center;
+                                        color: Palette.foreground.transparentize(35%);
                                     }
                                 }
-                                TouchArea {
-                                    clicked => { root.point-select(p.pick); canvas.take-focus(); }
+                                ListView {
+                                    min-height: 80px;
+                                    vertical-stretch: 1;
+                                    for p in root.points: Rectangle {
+                                        height: 22px;
+                                        background: p.selected ? Palette.selection-background.transparentize(40%) : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 4px;
+                                            spacing: 6px;
+                                            Text {
+                                                text: p.pick + 1;
+                                                width: 32px;
+                                                vertical-alignment: center;
+                                                color: Palette.foreground.transparentize(35%);
+                                            }
+                                            Text {
+                                                text: p.x;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: p.y;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        TouchArea {
+                                            clicked => { root.point-select(p.pick); canvas.take-focus(); }
+                                        }
+                                    }
+                                }
+                                Button {
+                                    text: "Delete selected Point";
+                                    enabled: root.has-selection;
+                                    clicked => { root.point-delete(); canvas.take-focus(); }
                                 }
                             }
                         }
-                        Button {
-                            text: "Delete selected Point";
-                            enabled: root.has-selection;
-                            clicked => { root.point-delete(); canvas.take-focus(); }
+                    }
+
+                    // Hand-off panel: metadata, export, Project and view.
+                    VerticalBox {
+                        width: 310px;
+                        alignment: start;
+                        if root.show-metadata: GroupBox {
+                            title: "Metadata (literarthur digitise)";
+                            enabled: root.has-project;
+                            VerticalLayout {
+                                spacing: 4px;
+                                FieldRow {
+                                    label: "Paper";
+                                    placeholder: "key or folder";
+                                    text <=> root.meta-paper;
+                                    commit(t) => { root.meta-commit("paper", t); }
+                                }
+                                FieldRow {
+                                    label: "Page";
+                                    placeholder: "PDF page index";
+                                    text <=> root.meta-page;
+                                    commit(t) => { root.meta-commit("page", t); }
+                                }
+                                ChoiceRow {
+                                    label: "Source";
+                                    choices: root.source-choices;
+                                    index <=> root.meta-source;
+                                    chosen(v) => { root.meta-commit("source", v); }
+                                }
+                                FieldRow {
+                                    label: "Figure";
+                                    placeholder: "e.g. Fig. 35";
+                                    text <=> root.meta-figure;
+                                    commit(t) => { root.meta-commit("figure", t); }
+                                }
+                                ChoiceRow {
+                                    label: "Type";
+                                    choices: root.type-choices;
+                                    index <=> root.meta-type;
+                                    chosen(v) => { root.meta-commit("type", v); }
+                                }
+                                ChoiceRow {
+                                    label: "x is";
+                                    choices: root.x-choices;
+                                    index <=> root.meta-x;
+                                    chosen(v) => { root.meta-commit("x", v); }
+                                }
+                                FieldRow {
+                                    label: "x unit";
+                                    text <=> root.meta-x-unit;
+                                    commit(t) => { root.meta-commit("x-unit", t); }
+                                }
+                                FieldRow {
+                                    label: "y unit";
+                                    text <=> root.meta-y-unit;
+                                    commit(t) => { root.meta-commit("y-unit", t); }
+                                }
+                                FieldRow {
+                                    label: "Note";
+                                    placeholder: "read-off uncertainty";
+                                    text <=> root.meta-note;
+                                    commit(t) => { root.meta-commit("note", t); }
+                                }
+                                FieldRow {
+                                    label: "Snap x";
+                                    placeholder: "e.g. 1, 10, 100";
+                                    text <=> root.meta-snap-x;
+                                    commit(t) => { root.meta-commit("snap-x", t); }
+                                }
+                            }
+                        }
+                        GroupBox {
+                            title: "Project and export";
+                            VerticalLayout {
+                                spacing: 4px;
+                                InfoRow {
+                                    label: "Folder";
+                                    value: root.has-project ? root.project-folder : "(no Project open)";
+                                }
+                                InfoRow {
+                                    label: "Image";
+                                    value: root.has-project ? root.image-info + ", crop: " + root.crop-info : "";
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Button {
+                                        text: "Export JSON";
+                                        enabled: root.has-project;
+                                        clicked => { root.export-json(); canvas.take-focus(); }
+                                    }
+                                    Button {
+                                        text: "Export Overlay";
+                                        enabled: root.has-project;
+                                        clicked => { root.export-overlay(); canvas.take-focus(); }
+                                    }
+                                }
+                                Hint {
+                                    text: root.export-names;
+                                }
+                                command-edit := TextEdit {
+                                    height: 84px;
+                                    read-only: true;
+                                    wrap: word-wrap;
+                                    font-size: 11px;
+                                    text: root.digitise-command;
+                                }
+                                Button {
+                                    text: "Copy command";
+                                    enabled: root.has-project;
+                                    clicked => {
+                                        command-edit.select-all();
+                                        command-edit.copy();
+                                        command-edit.clear-selection();
+                                        root.command-copied();
+                                    }
+                                }
+                            }
+                        }
+                        Hint {
+                            text: root.mode-hint;
                         }
                     }
                 }
             }
 
-            // Hand-off panel: metadata, export, Project and view.
-            VerticalBox {
-                width: 310px;
-                alignment: start;
-                GroupBox {
-                    title: "Metadata (literarthur digitise)";
-                    enabled: root.has-project;
-                    VerticalLayout {
-                        spacing: 4px;
-                        FieldRow {
-                            label: "Paper";
-                            placeholder: "key or folder";
-                            text <=> root.meta-paper;
-                            commit(t) => { root.meta-commit("paper", t); }
-                        }
-                        FieldRow {
-                            label: "Page";
-                            placeholder: "PDF page index";
-                            text <=> root.meta-page;
-                            commit(t) => { root.meta-commit("page", t); }
-                        }
-                        ChoiceRow {
-                            label: "Source";
-                            choices: root.source-choices;
-                            index <=> root.meta-source;
-                            chosen(v) => { root.meta-commit("source", v); }
-                        }
-                        FieldRow {
-                            label: "Figure";
-                            placeholder: "e.g. Fig. 35";
-                            text <=> root.meta-figure;
-                            commit(t) => { root.meta-commit("figure", t); }
-                        }
-                        ChoiceRow {
-                            label: "Type";
-                            choices: root.type-choices;
-                            index <=> root.meta-type;
-                            chosen(v) => { root.meta-commit("type", v); }
-                        }
-                        ChoiceRow {
-                            label: "x is";
-                            choices: root.x-choices;
-                            index <=> root.meta-x;
-                            chosen(v) => { root.meta-commit("x", v); }
-                        }
-                        FieldRow {
-                            label: "x unit";
-                            text <=> root.meta-x-unit;
-                            commit(t) => { root.meta-commit("x-unit", t); }
-                        }
-                        FieldRow {
-                            label: "y unit";
-                            text <=> root.meta-y-unit;
-                            commit(t) => { root.meta-commit("y-unit", t); }
-                        }
-                        FieldRow {
-                            label: "Note";
-                            placeholder: "read-off uncertainty";
-                            text <=> root.meta-note;
-                            commit(t) => { root.meta-commit("note", t); }
-                        }
-                        FieldRow {
-                            label: "Snap x";
-                            placeholder: "e.g. 1, 10, 100";
-                            text <=> root.meta-snap-x;
-                            commit(t) => { root.meta-commit("snap-x", t); }
-                        }
+            // The Start page also takes the keyboard (Ctrl+T, Ctrl+W...) while it is shown: it has
+            // its own focus scope, since the canvas is hidden then (see focus-canvas).
+            start-keys := FocusScope {
+                visible: !root.has-project;
+                key-pressed(event) => {
+                    if event.modifiers.control && root.canvas-key(event.text, true, event.modifiers.shift) {
+                        return accept;
                     }
+                    reject
                 }
-                GroupBox {
-                    title: "Project and export";
-                    VerticalLayout {
-                        spacing: 4px;
-                        InfoRow {
-                            label: "Folder";
-                            value: root.has-project ? root.project-folder : "(no Project open)";
-                        }
-                        InfoRow {
-                            label: "Image";
-                            value: root.has-project ? root.image-info + ", crop: " + root.crop-info : "";
-                        }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: "Export JSON";
-                                enabled: root.has-project;
-                                clicked => { root.export-json(); canvas.take-focus(); }
-                            }
-                            Button {
-                                text: "Export Overlay";
-                                enabled: root.has-project;
-                                clicked => { root.export-overlay(); canvas.take-focus(); }
-                            }
-                        }
-                        Hint {
-                            text: root.export-names;
-                        }
-                        command-edit := TextEdit {
-                            height: 84px;
-                            read-only: true;
-                            wrap: word-wrap;
-                            font-size: 11px;
-                            text: root.digitise-command;
-                        }
-                        Button {
-                            text: "Copy command";
-                            enabled: root.has-project;
-                            clicked => {
-                                command-edit.select-all();
-                                command-edit.copy();
-                                command-edit.clear-selection();
-                                root.command-copied();
+                Rectangle {
+                    background: Palette.background;
+                    // Keeps the clicks from reaching what is hidden below.
+                    TouchArea {
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.down {
+                                start-keys.focus();
                             }
                         }
                     }
-                }
-                GroupBox {
-                    title: "Loupe";
-                    VerticalLayout {
-                        spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 4px;
-                            for f in [0, 2, 4, 8]: Button {
-                                text: f == 0 ? "off" : f + "×";
-                                primary: root.loupe-factor == f;
-                                clicked => { root.loupe-set-factor(f); canvas.take-focus(); }
+                    HorizontalLayout {
+                        alignment: center;
+                        VerticalLayout {
+                            width: 560px;
+                            alignment: center;
+                            spacing: 12px;
+                            Text {
+                                text: "digiplot";
+                                font-size: 24px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Open a figure image or a Project in this tab.";
+                                horizontal-alignment: center;
+                                color: Palette.foreground.transparentize(35%);
+                            }
+                            // Drop zone: a dropped image or Project folder lands here (and, in
+                            // fact, anywhere on the window).
+                            Rectangle {
+                                height: 110px;
+                                border-width: 2px;
+                                border-radius: 8px;
+                                border-color: root.drop-hover ? Palette.accent-background : Palette.foreground.transparentize(40%);
+                                background: root.drop-hover ? Palette.selection-background.transparentize(70%) : transparent;
+                                Text {
+                                    text: root.drop-hover ? "Release to open" : "Drop a figure image (PNG, JPEG) or a Project folder here";
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    color: Palette.foreground.transparentize(20%);
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 8px;
+                                Button {
+                                    text: "Open image…";
+                                    primary: true;
+                                    clicked => { root.open-image(); root.focus-canvas(); }
+                                }
+                                Button {
+                                    text: "Paste (Ctrl+V)";
+                                    clicked => { root.paste-image(); root.focus-canvas(); }
+                                }
+                                Button {
+                                    text: "Open Project…";
+                                    clicked => { root.open-project(); root.focus-canvas(); }
+                                }
+                            }
+                            Text {
+                                text: "Recent Projects";
+                                font-weight: 600;
+                            }
+                            if root.recent-titles.length == 0: Text {
+                                text: "(none yet)";
+                                color: Palette.foreground.transparentize(40%);
+                            }
+                            for recent[index] in root.recent-titles: Rectangle {
+                                height: 26px;
+                                background: recent-touch.has-hover ? Palette.selection-background.transparentize(60%) : transparent;
+                                border-radius: 4px;
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    text: recent;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                recent-touch := TouchArea {
+                                    clicked => { root.open-recent(index); root.focus-canvas(); }
+                                }
                             }
                         }
-                        CheckBox {
-                            text: "Always show";
-                            checked <=> root.loupe-always;
-                            toggled => { root.loupe-set-always(self.checked); canvas.take-focus(); }
-                        }
-                        Hint {
-                            text: "Follows the cursor in Calibrate and Pick modes; every mode with Always show. Magnifies the current zoom.";
-                        }
                     }
-                }
-                Hint {
-                    text: root.mode-hint;
                 }
             }
         }
@@ -1485,6 +1943,49 @@ export component AppWindow inherits Window {
                     }
                 }
                 Text {
+                    text: "Auto-trace defaults (new Datasets)";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in ["ΔE", "RGB"]: Button {
+                        text: label;
+                        primary: root.settings-trace-metric == index;
+                        clicked => { root.settings-set-trace-metric(index); }
+                    }
+                    Slider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: root.settings-trace-max;
+                        value <=> root.settings-trace-tolerance;
+                        released(v) => { root.settings-set-trace-tolerance(v); }
+                    }
+                    Text {
+                        width: 34px;
+                        text: Math.round(root.settings-trace-tolerance);
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    for label[index] in root.trace-kinds: Button {
+                        text: label;
+                        primary: root.settings-trace-kind == index;
+                        clicked => { root.settings-set-trace-kind(index); }
+                    }
+                    Text {
+                        text: "N";
+                        vertical-alignment: center;
+                    }
+                    LineEdit {
+                        width: 56px;
+                        text <=> root.settings-trace-n;
+                        placeholder-text: "N";
+                        accepted(t) => { root.settings-set-trace-n(t); }
+                    }
+                }
+                Text {
                     text: "Marker size";
                     font-weight: 600;
                 }
@@ -1503,7 +2004,7 @@ export component AppWindow inherits Window {
                 }
                 Button {
                     text: "Close";
-                    clicked => { settings-dialog.close(); canvas.take-focus(); }
+                    clicked => { settings-dialog.close(); root.focus-canvas(); }
                 }
             }
         }

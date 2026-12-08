@@ -6,7 +6,7 @@
 //! `screen = image * zoom + offset`; the Crop region only changes what is shown and what
 //! [`View::fit`] frames, never the mapping's space.
 
-use digiplot_core::CropRegion;
+use digiplot_core::{CropRegion, ZoneCell, ZoneMask};
 
 /// Smallest and largest zoom (screen pixels per image pixel).
 pub const MIN_ZOOM: f64 = 0.01;
@@ -274,9 +274,138 @@ impl View {
     }
 }
 
+/// Translucent colours of the Trace zone overlay (RGBA): green where Auto-trace searches,
+/// red where it never does.
+pub const ZONE_INCLUDE_RGBA: [u8; 4] = [0, 190, 60, 110];
+pub const ZONE_EXCLUDE_RGBA: [u8; 4] = [230, 30, 30, 110];
+
+/// The Trace zones of a [`ZoneMask`] as an RGBA picture of its region, one pixel per image pixel
+/// (open pixels transparent), placed at `region` in image pixels. `None` for an empty region or
+/// one with no included or excluded pixel.
+pub fn zone_overlay(mask: &ZoneMask) -> Option<(Rect, Vec<u8>)> {
+    let (x0, y0, w, h) = mask.region();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut pixels = vec![0u8; w * h * 4];
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            let rgba = match mask.cell(x0 + x, y0 + y) {
+                ZoneCell::Include => ZONE_INCLUDE_RGBA,
+                ZoneCell::Exclude => ZONE_EXCLUDE_RGBA,
+                ZoneCell::Open => continue,
+            };
+            let at = (y * w + x) * 4;
+            pixels[at..at + 4].copy_from_slice(&rgba);
+            any = true;
+        }
+    }
+    any.then(|| (Rect::new(x0 as f64, y0 as f64, w as f64, h as f64), pixels))
+}
+
+/// Narrowest and widest a tab gets, in logical pixels: tabs share the strip, shrinking to the
+/// minimum.
+pub const TAB_MIN_WIDTH: f64 = 100.0;
+pub const TAB_MAX_WIDTH: f64 = 220.0;
+
+/// Width of the `+` and the ▾ buttons at the end of the tab strip (the window draws both).
+pub const TAB_BUTTON_WIDTH: f64 = 32.0;
+
+/// How the tab strip is laid out: every tab `tab_width` wide, only `visible` of them shown, from
+/// tab `first` on, and the ▾ button (the list of every tab) when some are hidden.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabStrip {
+    pub tab_width: f64,
+    pub first: usize,
+    pub visible: usize,
+    pub overflow: bool,
+}
+
+/// Lay out `count` tabs in a strip `strip` pixels wide, the `+` button after the last shown tab.
+/// Tabs shrink from [`TAB_MAX_WIDTH`] to [`TAB_MIN_WIDTH`] to fit; past that the strip shows what
+/// fits (at least one tab), reserves the ▾ button and keeps the `active` tab shown: it moves the
+/// first shown tab (`first` is where the strip was) only when the active tab is out of sight.
+pub fn tab_strip(count: usize, active: usize, strip: f64, first: usize) -> TabStrip {
+    if count == 0 {
+        return TabStrip {
+            tab_width: TAB_MAX_WIDTH,
+            first: 0,
+            visible: 0,
+            overflow: false,
+        };
+    }
+    let room = (strip - TAB_BUTTON_WIDTH).max(0.0);
+    let overflow = count as f64 * TAB_MIN_WIDTH > room;
+    let room = if overflow {
+        (room - TAB_BUTTON_WIDTH).max(0.0)
+    } else {
+        room
+    };
+    let visible = if overflow {
+        ((room / TAB_MIN_WIDTH).floor() as usize).clamp(1, count)
+    } else {
+        count
+    };
+    let tab_width = (room / visible as f64).clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
+    let mut first = first.min(count - visible);
+    if active < first {
+        first = active;
+    } else if active >= first + visible {
+        first = (active + 1).saturating_sub(visible);
+    }
+    TabStrip {
+        tab_width,
+        first,
+        visible,
+        overflow,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_zone_overlay_paints_include_green_and_exclude_red_over_the_crop_region() {
+        use digiplot_core::{Point, ZoneMode, ZoneShape, ZoneStamp, rasterise_zones};
+        let rect = |mode, x| ZoneStamp {
+            mode,
+            shape: ZoneShape::Rect {
+                x,
+                y: 2.0,
+                width: 2.0,
+                height: 2.0,
+            },
+        };
+        let crop = CropRegion::new(2.0, 1.0, 6.0, 5.0).unwrap();
+        let zones = [rect(ZoneMode::Include, 2.0), rect(ZoneMode::Exclude, 5.0)];
+        let mask = rasterise_zones(&zones, Some(crop), 10, 8);
+        let (at, pixels) = zone_overlay(&mask).unwrap();
+        assert_eq!(at, Rect::new(2.0, 1.0, 6.0, 5.0));
+        assert_eq!(pixels.len(), 6 * 5 * 4);
+        let pixel = |x: usize, y: usize| {
+            let i = ((y - 1) * 6 + (x - 2)) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(pixel(2, 2), ZONE_INCLUDE_RGBA);
+        assert_eq!(pixel(3, 3), ZONE_INCLUDE_RGBA);
+        assert_eq!(pixel(5, 2), ZONE_EXCLUDE_RGBA);
+        assert_eq!(pixel(4, 2), [0, 0, 0, 0]);
+        assert_eq!(pixel(7, 5), [0, 0, 0, 0]);
+
+        // An erase over the include leaves it open; with nothing left there is no overlay.
+        let erase = ZoneStamp {
+            mode: ZoneMode::Erase,
+            shape: ZoneShape::Stroke {
+                points: vec![Point { px: 0.0, py: 0.0 }, Point { px: 9.0, py: 7.0 }],
+                radius: 20.0,
+            },
+        };
+        let mask = rasterise_zones(&[zones[0].clone(), erase], Some(crop), 10, 8);
+        assert!(zone_overlay(&mask).is_none());
+        assert!(zone_overlay(&rasterise_zones(&[], None, 10, 8)).is_none());
+    }
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -579,5 +708,67 @@ mod tests {
         assert!(close(wheel_factor(0.0), 1.0));
         assert!(close(wheel_factor(1e6), 4.0));
         assert!(close(wheel_factor(f64::NAN), 1.0));
+    }
+
+    #[test]
+    fn few_tabs_share_the_strip_up_to_the_maximum_width_with_no_overflow_button() {
+        let strip = tab_strip(3, 0, 1000.0, 0);
+        assert_eq!(
+            strip,
+            TabStrip {
+                tab_width: TAB_MAX_WIDTH,
+                first: 0,
+                visible: 3,
+                overflow: false
+            }
+        );
+        // Tabs shrink to share a narrower strip, the `+` button taking its part.
+        let strip = tab_strip(6, 5, 700.0, 0);
+        assert!(!strip.overflow && strip.visible == 6);
+        assert!((strip.tab_width - (700.0 - TAB_BUTTON_WIDTH) / 6.0).abs() < 1e-9);
+        assert!(strip.tab_width >= TAB_MIN_WIDTH);
+        // One tab fills at most the maximum; none (impossible, but safe) shows nothing.
+        assert_eq!(tab_strip(1, 0, 1000.0, 0).tab_width, TAB_MAX_WIDTH);
+        assert_eq!(tab_strip(0, 0, 1000.0, 0).visible, 0);
+    }
+
+    #[test]
+    fn past_the_minimum_width_the_strip_shows_what_fits_and_the_list_button_takes_the_rest() {
+        // 700 px: room for the `+` and the ▾ buttons leaves 636, six tabs of 100.
+        let strip = tab_strip(10, 0, 700.0, 0);
+        assert!(strip.overflow);
+        assert_eq!((strip.first, strip.visible), (0, 6));
+        assert!((strip.tab_width - 636.0 / 6.0).abs() < 1e-9);
+        assert!(strip.tab_width >= TAB_MIN_WIDTH);
+        // Exactly full is not an overflow; one more tab is.
+        let room = 5.0 * TAB_MIN_WIDTH + TAB_BUTTON_WIDTH;
+        assert!(!tab_strip(5, 0, room, 0).overflow);
+        assert!(tab_strip(6, 0, room, 0).overflow);
+        // A strip too narrow for one tab still shows one, at the minimum width.
+        let tiny = tab_strip(4, 2, 50.0, 0);
+        assert_eq!(
+            (tiny.visible, tiny.first, tiny.tab_width),
+            (1, 2, TAB_MIN_WIDTH)
+        );
+        assert!(tab_strip(4, 0, 0.0, 0).visible == 1);
+    }
+
+    #[test]
+    fn the_active_tab_stays_shown_and_the_strip_scrolls_only_when_it_has_to() {
+        let at = |active, first| tab_strip(10, active, 700.0, first).first;
+        // Shown tabs 0..6: moving inside them scrolls nothing.
+        assert_eq!(at(3, 0), 0);
+        assert_eq!(at(5, 0), 0);
+        // Past the right end: the active tab becomes the last one shown.
+        assert_eq!(at(6, 0), 1);
+        assert_eq!(at(9, 0), 4);
+        // Back inside the shown tabs (2..8): the strip stays.
+        assert_eq!(at(3, 2), 2);
+        assert_eq!(at(7, 2), 2);
+        // Past the left end: the active tab becomes the first one shown.
+        assert_eq!(at(1, 2), 1);
+        // Closing tabs leaves no empty room on the right.
+        assert_eq!(tab_strip(8, 7, 700.0, 4).first, 2);
+        assert_eq!(tab_strip(5, 1, 700.0, 4).first, 0);
     }
 }

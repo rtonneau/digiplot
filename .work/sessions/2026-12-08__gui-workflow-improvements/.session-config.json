@@ -1,0 +1,316 @@
+{
+  "session_id": "2026-12-08__gui-workflow-improvements",
+  "feature_name": "gui-workflow-improvements",
+  "scratch_dir": ".scratch/tests/2026-12-08__gui-workflow-improvements",
+  "created_at": "2026-12-08T08:24:59.145Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-08T08:24:59.145Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T08:30:41.360Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T08:31:17.927Z",
+      "event": "auto_started",
+      "phase": "plan-not-started",
+      "detail": {
+        "target": "finish",
+        "steps": "plan → write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-08T08:31:20.570Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T08:33:06.209Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/gui-workflow-improvements",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-08T08:33:06.275Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-layout-metadata-toolbar.md",
+        "02-plan/tickets/02-colour-metric-core.md",
+        "02-plan/tickets/03-colour-metric-gui.md",
+        "02-plan/tickets/04-trace-zones-core.md",
+        "02-plan/tickets/05-trace-zone-painting.md",
+        "02-plan/tickets/06-tabs.md",
+        "02-plan/tickets/07-live-mode-by-project.md",
+        "02-plan/tickets/08-paste-and-drop.md"
+      ],
+      "detail": {
+        "tickets": 8
+      }
+    },
+    {
+      "at": "2026-12-08T08:33:10.204Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-layout-metadata-toolbar.md",
+        "03-implement/01-layout-metadata-toolbar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-layout-metadata-toolbar"
+      }
+    },
+    {
+      "at": "2026-12-08T08:35:59.328Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-layout-metadata-toolbar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-layout-metadata-toolbar",
+        "commit": "9bbdde8"
+      }
+    },
+    {
+      "at": "2026-12-08T08:36:02.619Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-colour-metric-core.md",
+        "03-implement/02-colour-metric-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-colour-metric-core"
+      }
+    },
+    {
+      "at": "2026-12-08T08:45:51.229Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-colour-metric-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-colour-metric-core",
+        "commit": "817bca4"
+      }
+    },
+    {
+      "at": "2026-12-08T08:45:56.170Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-colour-metric-gui.md",
+        "03-implement/03-colour-metric-gui/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-colour-metric-gui"
+      }
+    },
+    {
+      "at": "2026-12-08T08:52:02.164Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-colour-metric-gui/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-colour-metric-gui",
+        "commit": "2a88b27"
+      }
+    },
+    {
+      "at": "2026-12-08T08:52:02.805Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-trace-zones-core.md",
+        "03-implement/04-trace-zones-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-trace-zones-core"
+      }
+    },
+    {
+      "at": "2026-12-08T09:05:07.308Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-trace-zones-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-trace-zones-core",
+        "commit": "72a4e54"
+      }
+    },
+    {
+      "at": "2026-12-08T09:05:08.108Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-trace-zone-painting.md",
+        "03-implement/05-trace-zone-painting/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-trace-zone-painting"
+      }
+    },
+    {
+      "at": "2026-12-08T09:12:53.092Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-trace-zone-painting/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-trace-zone-painting",
+        "commit": "86239fa"
+      }
+    },
+    {
+      "at": "2026-12-08T09:12:53.732Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-tabs.md",
+        "03-implement/06-tabs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-tabs"
+      }
+    },
+    {
+      "at": "2026-12-08T10:24:04.091Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-tabs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-tabs",
+        "commit": "dac31a0"
+      }
+    },
+    {
+      "at": "2026-12-08T10:24:04.724Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-live-mode-by-project.md",
+        "03-implement/07-live-mode-by-project/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-live-mode-by-project"
+      }
+    },
+    {
+      "at": "2026-12-08T10:45:31.888Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-live-mode-by-project/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-live-mode-by-project",
+        "commit": "e6b90f2"
+      }
+    },
+    {
+      "at": "2026-12-08T10:45:32.495Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-paste-and-drop.md",
+        "03-implement/08-paste-and-drop/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-paste-and-drop"
+      }
+    },
+    {
+      "at": "2026-12-08T11:09:41.276Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/08-paste-and-drop/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-paste-and-drop",
+        "commit": "72752c5"
+      }
+    },
+    {
+      "at": "2026-12-08T11:09:50.976Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-08T11:09:57.619Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/2"
+      }
+    },
+    {
+      "at": "2026-12-08T11:09:51.564Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T11:09:57.645Z",
+      "event": "scratch_cleaned",
+      "phase": "finished",
+      "detail": {
+        "policy": "build-artifacts",
+        "removed": [
+          ".scratch/tests/2026-12-08__gui-workflow-improvements/__pycache__"
+        ],
+        "freedBytes": 2676
+      }
+    }
+  ],
+  "current_phase": "finished",
+  "git": {
+    "branch": "feat/gui-workflow-improvements",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-08T08:33:06.209Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/2"
+  },
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 6,
+    "path": ".work/changelog/2026-12-08__gui-workflow-improvements.md",
+    "written_at": "2026-12-08T11:09:50.961Z"
+  },
+  "finished_at": "2026-12-08T11:09:51.564Z"
+}
