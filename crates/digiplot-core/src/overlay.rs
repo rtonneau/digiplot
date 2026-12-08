@@ -236,10 +236,15 @@ pub fn save_overlay(figure: &Figure, folder: &Path) -> Result<PathBuf, IoError> 
     let image = figure.load_image(folder)?.to_rgba8();
     let overlay = render_overlay(figure, &image);
     let path = folder.join(overlay_file_name(figure));
-    DynamicImage::ImageRgba8(overlay)
-        .save_with_format(&path, image::ImageFormat::Png)
-        .map_err(|e| IoError::BadImage(path.clone(), e.to_string()))?;
+    write_overlay_png(&overlay, &path)?;
     Ok(path)
+}
+
+/// Write a rendered Overlay as a PNG file at `path`.
+pub(crate) fn write_overlay_png(overlay: &RgbaImage, path: &Path) -> Result<(), IoError> {
+    DynamicImage::ImageRgba8(overlay.clone())
+        .save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| IoError::BadImage(path.to_path_buf(), e.to_string()))
 }
 
 pub(crate) fn put(img: &mut RgbaImage, x: i64, y: i64, c: Rgba<u8>) {

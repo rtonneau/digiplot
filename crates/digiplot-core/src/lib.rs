@@ -43,8 +43,9 @@ pub use calibration::{
 };
 pub use colours::{format_hex, image_colours, parse_hex, starting_colour};
 pub use export::{
-    ExportError, digitise_args, digitise_command, export_file_name, export_name, export_order,
-    export_wpd, format_value, round_significant, save_export,
+    CsvLayout, ExportAllReport, ExportError, SkipReason, digitise_args, digitise_command,
+    export_all, export_csv, export_file_name, export_name, export_order, export_wpd, format_value,
+    round_significant, save_export,
 };
 pub use history::{History, StepReport};
 pub use image::RgbaImage;
