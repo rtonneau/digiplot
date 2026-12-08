@@ -1,20 +1,48 @@
+<p align="center">
+  <img src="assets/brand/banner.png" alt="digiplot: figure digitiser" width="720">
+</p>
+
+<p align="center">
+  <a href="#licence"><img alt="Licence: MIT OR Apache-2.0" src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-56D9CF?labelColor=10242E"></a>
+  <img alt="Rust edition 2024" src="https://img.shields.io/badge/rust-edition%202024-FFB47B?labelColor=10242E">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-79949D?labelColor=10242E">
+  <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-9CB3BC?labelColor=10242E">
+</p>
+
 # digiplot
 
-A figure digitiser: load a figure image (a plot from a paper), calibrate its axes, pick the
-points of each curve, and export them as data.
+**Turn a figure from a paper into data.** Load the image of a plot, calibrate its axes, pick or
+auto-trace the points of each curve, and export them as JSON, CSV and an overlay image you can
+check against the original.
 
-It works on its own. It is also meant to become the digitisation tool of
+digiplot works on its own. It is also the digitisation tool of
 [LiterArthur](../../AICODE/LiterArthur), the research knowledge base, whose `literarthur digitise`
 command imports digitised curves as records. What LiterArthur expects is in
 [docs/literarthur-interface.md](docs/literarthur-interface.md).
 
-Status: in development. The desktop app digitises a figure end to end: crop, calibrate, pick
-points in named Datasets, fill in the LiterArthur metadata, export the JSON and the Overlay.
+## Features
+
+- **Calibrate** with two points on X and two on Y, each axis linear or log10. A shared origin and
+  a rotation correction handle skewed or scanned plots.
+- **Pick points** by hand, with a Loupe for precision, or **auto-trace** a curve from its colour
+  (line or markers), with trace zones to keep a trace off legends and neighbouring curves.
+- **One Dataset per curve**, each with its colour; the calibrated (x, y) of every Point is shown
+  live.
+- **Projects of several Figures**, in tabs, with drafts so a Figure is never lost. A Project is a
+  plain folder (`<name>.digiplot/`) that holds a copy of the image and its JSON files.
+- **Export** the points as JSON (the WebPlotDigitizer JSON subset that LiterArthur imports) or
+  CSV, plus an **Overlay** PNG that draws the Points on the figure. The panel shows the
+  ready-to-paste `literarthur digitise` command.
+- **Undo and redo** for every change.
+- **AI-assisted digitising** through an [MCP server](#ai-assistants-mcp): an agent can drive a
+  window or work on Project folders without one.
 
 ## Build
 
+Rust edition 2024 is required.
+
 ```
-cargo build
+cargo build --release
 cargo test
 cargo run -p digiplot
 cargo run -p digiplot -- path/to/figure.digiplot   # open a Project at start
@@ -22,33 +50,53 @@ cargo run -p digiplot -- path/to/figure.digiplot   # open a Project at start
 
 ## Using the app
 
-- **File ▸ Open image…** takes a PNG or JPEG and asks where to create its Project folder
-  (`<image name>.digiplot/`, holding `project.json` and a copy of the image), or uses the default
-  Project folder set in **File ▸ Settings…**. **Open Project…** opens such a folder, **Open
-  Recent** lists the last ten; **Save** writes it back. Settings (Loupe defaults, default Project
-  folder, marker size) and the recent list are kept in `%LOCALAPPDATA%\digiplot\settings.json`. The window title marks unsaved changes with `*`.
+- **File > Open image...** takes a PNG or JPEG and asks where to create its Project folder
+  (`<image name>.digiplot/`), or uses the default Project folder set in **File > Settings...**.
+  **Open Project...** opens such a folder, **Open Recent** lists the last ten; **Save** writes it
+  back. You can also drop an image or a Project folder on the window. The window title marks
+  unsaved changes with `*`.
 - Mouse wheel: zoom at the cursor. Middle or right drag, or Space + drag: pan. **Fit** frames the
   image again.
 - **Navigate**: left drag pans. A click on a Point or a Calibration cross selects it (Delete
-  removes a selected Point, the arrow keys nudge it); a click on empty canvas deselects. Navigate
-  never adds anything.
-- **Crop**: drag a rectangle over the part of the figure to keep; the view then shows only that
-  region. **Clear crop** removes it.
-- **Calibrate**: click the image four times to place X1, X2, Y1 and Y2 in a row (Esc takes the
-  last one back), then type the four values in the Calibration panel (Enter moves to the next)
-  and **Apply**. Tick **x log10** / **y log10** for log axes. **Recalibrate** places all four
-  again with the old values filled in; drag a cross to move just that point, or edit a value and
-  Apply to change only the values.
-- **Pick**: a click adds a Point to the active Dataset (the first click creates `dataset 1` if
-  there is none); drag a Point to move it; right-click it, or select it and press Delete, to
-  remove it. The Datasets panel adds, renames, deletes and selects Datasets; the point list shows
-  the active Dataset's calibrated (x, y), sorted as exported.
-- **Ctrl+Z** / **Ctrl+Y** (or Ctrl+Shift+Z), or **Undo** / **Redo**: undo and redo any change.
-  Ctrl+S saves.
-- **Metadata**: the fields `literarthur digitise` asks for. The panel shows the ready-to-paste
-  command; **Copy command** puts it in the clipboard.
+  removes a selected Point, the arrow keys nudge it); a click on empty canvas deselects.
+- **Crop**: drag a rectangle over the part of the figure to keep. **Clear crop** removes it.
+- **Calibrate**: click the image four times to place X1, X2, Y1 and Y2 (Esc takes the last one
+  back), type the four values in the Calibration panel and **Apply**. Tick **x log10** /
+  **y log10** for log axes.
+- **Pick**: a click adds a Point to the active Dataset; drag a Point to move it; right-click it,
+  or select it and press Delete, to remove it. The Datasets panel adds, renames, deletes and
+  selects Datasets.
+- **Trace**: fill the active Dataset from its colour, as a line or as markers.
+- **Ctrl+Z** / **Ctrl+Y** (or Ctrl+Shift+Z): undo and redo. **Ctrl+S** saves.
+- **Metadata**: the fields `literarthur digitise` asks for. **Copy command** puts the command in
+  the clipboard.
 - **Export JSON** / **Export Overlay** write `<figure>.json` and `<figure>.overlay.png` into the
-  Project folder (named after the figure name, else the Project name).
+  Project folder.
+
+Settings (Loupe defaults, default Project folder, marker size, trace defaults) and the recent list
+are kept in `%LOCALAPPDATA%\digiplot\settings.json`.
+
+## AI assistants (MCP)
+
+`digiplot-mcp` is an MCP server that lets an AI agent digitise a plot: view the image with a
+labelled pixel grid, detect the axes, calibrate, trace the curves and write the Export. It runs
+headless on Project folders, or drives an open window.
+
+```
+digiplot-mcp                          # headless
+digiplot --control 7994               # window with a Control port...
+digiplot-mcp --connect 7994           # ...and the server that drives it
+```
+
+Modes, tools and the agent workflow are in [docs/mcp.md](docs/mcp.md).
+
+## Workspace
+
+| Crate | Role |
+|---|---|
+| `crates/digiplot-core` | Library: model, calibration, tracing, history and export. No UI dependency. |
+| `crates/digiplot` | The desktop application (Slint). |
+| `crates/digiplot-mcp` | The MCP server. |
 
 ## Licence
 
@@ -57,8 +105,3 @@ digiplot is licensed MIT OR Apache-2.0.
 digiplot's user interface is made with [Slint](https://slint.dev), used under the Slint
 Royalty-free Desktop, Mobile, and Web Applications License (the attribution is in the app's
 **About** dialog). `digiplot-core` does not depend on Slint.
-
-## Layout
-
-- `crates/digiplot-core`: the digitisation model (calibration, datasets, export), no UI.
-- `crates/digiplot`: the standalone application.
