@@ -140,3 +140,7 @@ _Avoid_: screenshot, View (that is the canvas's pan and zoom in the UI), Overlay
 **Line sampling**:
 Where a Line Auto-trace without snap-x values puts its N Points: even along the curve (the default: equal on-screen length between Points, so a steep stretch gets as many as a flat one) or even in data x (log-even on a log x axis); an app setting next to N.
 _Avoid_: spacing, distribution, resampling
+
+**Hidden stretch**:
+A stretch of a Dataset's curve covered by another Dataset's curve drawn on top of it, so none of its own colour shows; a Line Auto-trace that follows hidden stretches reads it along the covering curve, and keeps to its own colour wherever that shows.
+_Avoid_: occlusion gap, overlap
