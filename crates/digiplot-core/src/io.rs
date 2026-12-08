@@ -48,6 +48,8 @@ const FOLDER_SUFFIX: &str = "digiplot";
 /// How many Projects of one name get their own folder (`-2` ... `-99`) before the next one fails
 /// with [`IoError::FolderExists`]: pastes within one second, images of the same name.
 const MAX_PASTED_SUFFIX: u32 = 99;
+/// How many slugs a new Figure tries (`name`, `name-2`...) before it gives up.
+const MAX_FIGURE_SLUGS: usize = 1000;
 
 /// Why reading or writing a Project folder failed.
 #[derive(Debug)]
@@ -87,6 +89,10 @@ pub enum IoError {
     /// `project.json` holds (this slug), and a Figure has no image copy in its folder: the
     /// format-2 folder would not open, so nothing was written.
     UnmatchedFormat1Figure(String),
+    /// A Figure the Project lists has no image copy in its folder (a Save deleted the folder of
+    /// a Figure that was removed, and an undo then brought the Figure back): the folder would no
+    /// longer open, so nothing was written.
+    FigureWithoutImage(String),
 }
 
 impl fmt::Display for IoError {
@@ -147,6 +153,12 @@ impl fmt::Display for IoError {
                 "the format-1 {PROJECT_FILE} on disk holds the figure `{s}`, which this project \
                  does not have, so its image has no figure folder to go to: nothing was saved. \
                  Reopen the project to see what is on disk"
+            ),
+            Self::FigureWithoutImage(s) => write!(
+                f,
+                "the figure `{s}` has no image copy in its folder (a save deleted the folder of \
+                 the removed figure), so nothing was saved. Remove the figure again, or add its \
+                 image back as a new figure"
             ),
         }
     }
@@ -290,6 +302,25 @@ fn image_name_for(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// The fixed in-folder name and the pixel size of an image file to copy into a Project; refused
+/// unless it is a PNG or JPEG (by extension and content) that decodes.
+fn checked_image(image_path: &Path) -> Result<(&'static str, u32, u32), IoError> {
+    let image_file = image_name_for(image_path)
+        .ok_or_else(|| IoError::UnsupportedImage(image_path.to_path_buf()))?;
+    let (width, height) = image::image_dimensions(image_path)
+        .map_err(|e| IoError::BadImage(image_path.to_path_buf(), e.to_string()))?;
+    let format = image::ImageReader::open(image_path)?
+        .with_guessed_format()?
+        .format();
+    if !matches!(
+        format,
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+    ) {
+        return Err(IoError::UnsupportedImage(image_path.to_path_buf()));
+    }
+    Ok((image_file, width, height))
+}
+
 /// Write `bytes` to `path` atomically: a temp file beside it (`<name>.tmp`), then a rename over
 /// it. The temp file is removed again if the rename fails.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -302,6 +333,33 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Delete the folders under `figures/` of the Figures `owned` that `listed` (the slugs of the
+/// Project just saved) no longer has: a Figure removed, or an add undone, since the last Save.
+/// Only folders the saving `ProjectFile` owns are deleted (those of the Figures it opened or
+/// created, and of the Figures it added): a folder another writer made is never touched. A folder
+/// counts only if it holds a `figure.json` or an image copy. Best effort: the save is done by now.
+/// Returns the slugs of the folders that could not be deleted, which stay owned for the next save.
+fn remove_orphan_figure_folders(folder: &Path, owned: &[String], listed: &[&str]) -> Vec<String> {
+    let mut left = Vec::new();
+    for slug in owned {
+        if !is_slug(slug) || listed.contains(&slug.as_str()) {
+            continue;
+        }
+        let path = folder.join(FIGURES_DIR).join(slug);
+        // `symlink_metadata` does not follow a link: a link to a folder is never deleted through.
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let was_a_figure = path.join(FIGURE_FILE).is_file()
+            || path.join("image.png").is_file()
+            || path.join("image.jpg").is_file();
+        if was_a_figure && fs::remove_dir_all(&path).is_err() {
+            left.push(slug.clone());
+        }
+    }
+    left
 }
 
 /// Read a file that may be absent (`None`).
@@ -565,20 +623,7 @@ impl Project {
         parent: &Path,
         numbered: bool,
     ) -> Result<(Project, PathBuf), IoError> {
-        let image_file = image_name_for(image_path)
-            .ok_or_else(|| IoError::UnsupportedImage(image_path.to_path_buf()))?;
-        let (width, height) = image::image_dimensions(image_path)
-            .map_err(|e| IoError::BadImage(image_path.to_path_buf(), e.to_string()))?;
-        let format = image::ImageReader::open(image_path)?
-            .with_guessed_format()?
-            .format();
-        if !matches!(
-            format,
-            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
-        ) {
-            return Err(IoError::UnsupportedImage(image_path.to_path_buf()));
-        }
-
+        let (image_file, width, height) = checked_image(image_path)?;
         let name = image_path
             .file_stem()
             .and_then(OsStr::to_str)
@@ -680,11 +725,24 @@ impl Project {
     /// 5. the image copy left in the Project folder is removed. The save is done by then, so a
     ///    failure here is not an error: the leftover is never read.
     ///
+    /// A Figure the Project lists must have its image copy in its folder (or, in a format-1 folder,
+    /// be the one that takes the image copy of the Project folder), else the save is refused with
+    /// [`IoError::FigureWithoutImage`] and nothing is written: the folder would no longer open.
+    ///
+    /// Last, [`ProjectFile`] deletes the folders of Figures it owns that the Project no longer lists
+    /// (a Figure removed, or an add undone, since the last save; see
+    /// `remove_orphan_figure_folders`). A Figure is removed in the model at once but loses its
+    /// folder only here, so an undo before the save restores it whole. After a save,
+    /// `History::prune` with `ProjectFile::has_images` drops the undo and redo steps that would
+    /// bring back a Figure whose folder is gone. This unchecked save owns no folder, so it deletes
+    /// none.
+    ///
     /// When no Figure has the slug of the format-1 file, its files stay where they are; if a Figure
     /// then has no image copy in its folder, the folder would no longer open, so the save is
     /// refused with [`IoError::UnmatchedFormat1Figure`] and nothing is written.
     pub fn save(&self, folder: &Path) -> Result<(), IoError> {
-        self.save_stamped(folder, None, &mut || Ok(())).map(|_| ())
+        self.save_stamped(folder, None, &[], &mut || Ok(()))
+            .map(|_| ())
     }
 
     /// [`Project::save`], returning the stamp of the files written. `format_1_figure` is the slug
@@ -692,13 +750,15 @@ impl Project {
     /// [`ProjectFile`]); it is tried before the slug the `project.json` on disk gives, which
     /// another writer may have changed since. `checkpoint` runs before each step that writes,
     /// moves or removes a file, and an error from it fails the save there (a test stops a
-    /// migration half way with it).
+    /// migration half way with it). `owned` are the slugs of the Figure folders the caller made or
+    /// opened: only those can be deleted as orphans. Returns the stamp and the slugs now owned.
     fn save_stamped(
         &self,
         folder: &Path,
         format_1_figure: Option<&str>,
+        owned: &[String],
         checkpoint: &mut dyn FnMut() -> io::Result<()>,
-    ) -> Result<ProjectStamp, IoError> {
+    ) -> Result<(ProjectStamp, Vec<String>), IoError> {
         let files = Format2Files::of(self, folder)?;
         let format_1 = Format1OnDisk::read(folder)?;
         // Where the image copy and Exports of a format-1 folder go: decided before any write.
@@ -706,6 +766,16 @@ impl Project {
             Some(v1) => self.format_1_target(&files, folder, v1, format_1_figure)?,
             None => None,
         };
+        // Every listed Figure must open after the save: its image copy is in its folder, or comes
+        // there from the Project folder.
+        for (figure, (_, figure_folder, _)) in self.figures.iter().zip(&files.figures) {
+            let coming = target == Some(figure_folder.as_path())
+                && is_image_name(&figure.image_file)
+                && folder.join(&figure.image_file).is_file();
+            if !coming && !figure.image_path(figure_folder).is_file() {
+                return Err(IoError::FigureWithoutImage(figure.slug.clone()));
+            }
+        }
 
         for (_, figure_folder, text) in &files.figures {
             fs::create_dir_all(figure_folder)?;
@@ -741,7 +811,11 @@ impl Project {
             // Not an error: the folder is format 2 now and never reads this file.
             let _ = checkpoint().and_then(|()| fs::remove_file(image));
         }
-        Ok(files.stamp())
+        // Not an error either: the Figures the Project no longer has lose their folders only now.
+        let listed: Vec<&str> = files.figures.iter().map(|(s, _, _)| s.as_str()).collect();
+        let left = remove_orphan_figure_folders(folder, owned, &listed);
+        let now_owned = listed.iter().map(|s| s.to_string()).chain(left).collect();
+        Ok((files.stamp(), now_owned))
     }
 
     /// The Figure folder that takes the image copy and Exports of the format-1 file `v1` in
@@ -992,6 +1066,11 @@ pub struct ProjectFile {
     stamp: ProjectStamp,
     /// Format 1 on disk: the slug of the Figure whose files are in the Project folder itself.
     format_1_figure: Option<String>,
+    /// The slugs of the Figure folders this ProjectFile owns: those of the Figures listed when it
+    /// opened or last saved the folder, and of the Figures it made with `new_figure_from_*`. Only
+    /// these are deleted by a save once the Project no longer lists them; a folder another writer
+    /// made is never touched.
+    owned: Vec<String>,
 }
 
 impl ProjectFile {
@@ -1002,6 +1081,12 @@ impl ProjectFile {
             folder: folder.to_path_buf(),
             stamp: opened.stamp,
             format_1_figure: opened.format_1_figure,
+            owned: opened
+                .project
+                .figures
+                .iter()
+                .map(|f| f.slug.clone())
+                .collect(),
         };
         Ok((file, opened.project))
     }
@@ -1034,10 +1119,12 @@ impl ProjectFile {
     fn written(folder: PathBuf) -> Result<Self, IoError> {
         let stamp = ProjectStamp::read(&folder)?
             .ok_or_else(|| IoError::MissingProjectFile(folder.clone()))?;
+        let owned = listed_slugs(&fs::read(folder.join(PROJECT_FILE))?);
         Ok(Self {
             folder,
             stamp,
             format_1_figure: None,
+            owned,
         })
     }
 
@@ -1069,6 +1156,97 @@ impl ProjectFile {
         } else {
             figure.folder(&self.folder)
         }
+    }
+
+    /// The Figure for an image file about to be added to `project`: the image is copied into a
+    /// new `figures/<slug>/` folder as `image.png` / `image.jpg` (the slug is that of the file's
+    /// stem, made unique: `fig`, `fig-2`...). Pass the Figure to [`crate::ops::add_figure`]; the
+    /// model change is undoable and the copy stays on disk until a Save decides (see
+    /// [`ProjectFile::save_checked`]). Fails if the image is not a PNG or JPEG that decodes.
+    pub fn new_figure_from_file(
+        &mut self,
+        project: &Project,
+        image_path: &Path,
+    ) -> Result<Figure, IoError> {
+        let (image_file, width, height) = checked_image(image_path)?;
+        let stem = image_path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        self.new_figure(project, stem, image_file, (width, height), |target| {
+            fs::copy(image_path, target)
+                .map(|_| ())
+                .map_err(IoError::from)
+        })
+    }
+
+    /// [`ProjectFile::new_figure_from_file`] for an image in memory (a pasted one): written as
+    /// `image.png`, in a Figure folder whose slug comes from `name`.
+    pub fn new_figure_from_image(
+        &mut self,
+        project: &Project,
+        image: &RgbaImage,
+        name: &str,
+    ) -> Result<Figure, IoError> {
+        self.new_figure(project, name, "image.png", image.dimensions(), |target| {
+            image
+                .save_with_format(target, image::ImageFormat::Png)
+                .map_err(|e| IoError::BadImage(target.to_path_buf(), e.to_string()))
+        })
+    }
+
+    /// Make the folder of a new Figure and write its image there (by `write_image`, given the
+    /// path). The slug is the first free one from `stem` that no Figure of `project` has and
+    /// whose folder does not exist yet, so the image of a Figure removed (or an add undone) but
+    /// not yet cleaned by a Save is never overwritten. The folder is removed again if the image
+    /// cannot be written.
+    fn new_figure(
+        &mut self,
+        project: &Project,
+        stem: &str,
+        image_file: &str,
+        (width, height): (u32, u32),
+        write_image: impl FnOnce(&Path) -> Result<(), IoError>,
+    ) -> Result<Figure, IoError> {
+        fs::create_dir_all(self.folder.join(FIGURES_DIR))?;
+        // Never the slug of the Figure a format-1 folder still holds in the Project folder, even
+        // when the Project no longer lists it: a Save would move that old image over this one.
+        let format_1_figure = self.format_1_figure.clone();
+        let candidates = project
+            .unused_slugs(stem)
+            .filter(|c| format_1_figure.as_deref() != Some(c.as_str()));
+        for candidate in candidates.take(MAX_FIGURE_SLUGS) {
+            let figure = Figure {
+                slug: candidate,
+                image_file: image_file.to_string(),
+                image_width: width,
+                image_height: height,
+                ..Figure::default()
+            };
+            let folder = figure.folder(&self.folder);
+            match fs::create_dir(&folder) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+            if let Err(e) = write_image(&figure.image_path(&folder)) {
+                let _ = fs::remove_dir_all(&folder);
+                return Err(e);
+            }
+            self.owned.push(figure.slug.clone());
+            return Ok(figure);
+        }
+        Err(IoError::FolderExists(self.folder.join(FIGURES_DIR)))
+    }
+
+    /// True if every Figure of `project` still has its image copy in its folder. After a Save
+    /// deleted the folders of removed Figures, [`crate::History::prune`] with this forgets the
+    /// undo and redo steps that would bring back a Figure without its image.
+    pub fn has_images(&self, project: &Project) -> bool {
+        project
+            .figures
+            .iter()
+            .all(|f| f.image_path(&self.figure_folder(f)).is_file())
     }
 
     /// True if the Project files on disk are exactly what saving `project` writes (format 2): after
@@ -1122,9 +1300,10 @@ impl ProjectFile {
     ) -> Result<(), IoError> {
         let before = ProjectStamp::read(&self.folder)?;
         let format_1_figure = self.format_1_figure.as_deref();
-        match project.save_stamped(&self.folder, format_1_figure, checkpoint) {
-            Ok(stamp) => {
+        match project.save_stamped(&self.folder, format_1_figure, &self.owned, checkpoint) {
+            Ok((stamp, owned)) => {
                 self.stamp = stamp;
+                self.owned = owned;
                 self.format_1_figure = None;
                 Ok(())
             }
@@ -1148,6 +1327,7 @@ mod tests {
     use super::*;
     use crate::calibration::{CalibrationPoint, CalibrationSlot::*};
     use crate::export::{export_file_name, save_export};
+    use crate::history::History;
     use crate::project::CropRegion;
 
     fn cp(px: f64, py: f64, value: f64) -> CalibrationPoint {
@@ -1344,9 +1524,11 @@ mod tests {
     #[test]
     fn image_name_must_be_one_of_the_fixed_names() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut p, folder) = sample(tmp.path());
-        p.figures[0].image_file = "../evil.png".into();
+        let (p, folder) = sample(tmp.path());
         p.save(&folder).unwrap();
+        let figure_file = folder.join("figures/fig-3/figure.json");
+        let text = fs::read_to_string(&figure_file).unwrap();
+        fs::write(&figure_file, text.replace("image.png", "../evil.png")).unwrap();
         assert!(matches!(
             Project::open(&folder),
             Err(IoError::BadImageName(_))
@@ -1786,6 +1968,7 @@ mod tests {
         assert_eq!(reopened, project);
         let again = tmp.path().join("again.digiplot");
         fs::create_dir(&again).unwrap();
+        copy_images(&reopened, &folder, &again);
         reopened.save(&again).unwrap();
         assert_eq!(
             fs::read_to_string(again.join("project.json")).unwrap(),
@@ -2241,6 +2424,371 @@ mod tests {
         (project, folder)
     }
 
+    fn file_of(dir: &Path) -> (ProjectFile, History, PathBuf) {
+        let src = dir.join("fig 3.png");
+        write_png(&src, 40, 30);
+        let (file, project) = ProjectFile::create(&src, dir).unwrap();
+        let folder = file.folder().to_path_buf();
+        (file, History::new(project), folder)
+    }
+
+    /// Add the image `name` (PNG, 20 x 10) as a new Figure of `history`, as the UI does.
+    fn add_image(file: &mut ProjectFile, history: &mut History, dir: &Path, name: &str) -> usize {
+        let src = dir.join(name);
+        write_png(&src, 20, 10);
+        let figure = file.new_figure_from_file(history.project(), &src).unwrap();
+        crate::ops::add_figure(history, figure).unwrap()
+    }
+
+    #[test]
+    fn a_new_figure_copies_its_image_into_a_folder_with_a_unique_slug() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        crate::ops::set_shared_field(&mut h, crate::MetaField::Paper, "Doe2020").unwrap();
+
+        // Same stem as the first Figure (`fig 3` is slug `fig-3`), twice.
+        let second = add_image(&mut file, &mut h, tmp.path(), "fig 3.png");
+        let third = add_image(&mut file, &mut h, tmp.path(), "fig 3.png");
+        assert_eq!((second, third), (1, 2));
+        let slugs: Vec<&str> = h
+            .project()
+            .figures
+            .iter()
+            .map(|f| f.slug.as_str())
+            .collect();
+        assert_eq!(slugs, ["fig-3", "fig-3-2", "fig-3-3"]);
+        for figure in &h.project().figures[1..] {
+            let figure_folder = folder.join("figures").join(&figure.slug);
+            assert_eq!(file.figure_folder(figure), figure_folder);
+            assert_eq!(figure.image_file, "image.png");
+            assert_eq!((figure.image_width, figure.image_height), (20, 10));
+            assert_eq!(figure.load_image(&figure_folder).unwrap().width(), 20);
+            // The Shared metadata was copied.
+            assert_eq!(figure.metadata.paper.as_deref(), Some("Doe2020"));
+        }
+        // The copy is the file's bytes, not a re-encoding.
+        assert_eq!(
+            fs::read(folder.join("figures/fig-3-2/image.png")).unwrap(),
+            fs::read(tmp.path().join("fig 3.png")).unwrap()
+        );
+
+        // Saved, it reopens equal.
+        file.save_checked(h.project()).unwrap();
+        assert_eq!(&ProjectFile::open(&folder).unwrap().1, h.project());
+    }
+
+    #[test]
+    fn a_new_figure_from_an_image_in_memory_is_written_as_png() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        let image = RgbaImage::new(12, 7);
+        let figure = file
+            .new_figure_from_image(h.project(), &image, "pasted-20260101-000000")
+            .unwrap();
+        assert_eq!(figure.slug, "pasted-20260101-000000");
+        assert_eq!(
+            (
+                figure.image_file.as_str(),
+                figure.image_width,
+                figure.image_height
+            ),
+            ("image.png", 12, 7)
+        );
+        assert!(figure.image_path(&figure.folder(&folder)).is_file());
+        crate::ops::add_figure(&mut h, figure).unwrap();
+        // A name with no letter or digit still gives a slug.
+        let figure = file
+            .new_figure_from_image(h.project(), &image, "图")
+            .unwrap();
+        assert_eq!(figure.slug, "image");
+    }
+
+    #[test]
+    fn an_image_that_is_refused_leaves_no_folder_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, h, folder) = file_of(tmp.path());
+        let before = snapshot(&folder);
+        let gif = tmp.path().join("a.gif");
+        fs::write(&gif, b"GIF89a").unwrap();
+        assert!(matches!(
+            file.new_figure_from_file(h.project(), &gif),
+            Err(IoError::UnsupportedImage(_))
+        ));
+        let fake = tmp.path().join("b.png");
+        fs::write(&fake, b"not an image").unwrap();
+        assert!(file.new_figure_from_file(h.project(), &fake).is_err());
+        assert_eq!(snapshot(&folder), before);
+    }
+
+    #[test]
+    fn a_slug_never_takes_over_a_folder_that_a_removed_figure_still_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        add_image(&mut file, &mut h, tmp.path(), "other.png");
+        let image = folder.join("figures/other/image.png");
+        let bytes = fs::read(&image).unwrap();
+        crate::ops::remove_figure(&mut h, 1).unwrap();
+
+        // `other` is free in the model but its folder is still there until a Save.
+        let again = add_image(&mut file, &mut h, tmp.path(), "other.png");
+        assert_eq!(h.project().figures[again].slug, "other-2");
+        assert_eq!(fs::read(&image).unwrap(), bytes);
+        // So the undo of both steps brings the removed Figure back with its own image.
+        assert!(h.undo() && h.undo());
+        assert_eq!(h.project().figures[1].slug, "other");
+        assert!(file.has_images(h.project()));
+    }
+
+    #[test]
+    fn a_removed_figure_keeps_its_folder_until_save_and_an_undo_before_then_restores_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        let second = add_image(&mut file, &mut h, tmp.path(), "second.png");
+        file.save_checked(h.project()).unwrap();
+        let second_folder = folder.join("figures/second");
+        assert!(second_folder.join("figure.json").is_file());
+
+        let removed = crate::ops::remove_figure(&mut h, second).unwrap();
+        assert_eq!(removed.slug, "second");
+        // Removed in the model, not on disk.
+        assert_eq!(h.project().figures.len(), 1);
+        assert!(second_folder.join("image.png").is_file());
+        assert!(second_folder.join("figure.json").is_file());
+
+        // Undo before the Save: the Figure is back and so are its files.
+        assert_eq!(h.undo_step().unwrap().figure, Some(second));
+        assert_eq!(h.project().figures[second], removed);
+        assert!(file.has_images(h.project()));
+        file.save_checked(h.project()).unwrap();
+        assert_eq!(&Project::open(&folder).unwrap(), h.project());
+
+        // Remove again and save: the folder goes with the Save, the other Figure stays.
+        crate::ops::remove_figure(&mut h, second).unwrap();
+        assert!(second_folder.is_dir());
+        file.save_checked(h.project()).unwrap();
+        assert!(!second_folder.exists());
+        assert!(folder.join("figures/fig-3/figure.json").is_file());
+        assert_eq!(&Project::open(&folder).unwrap(), h.project());
+    }
+
+    #[test]
+    fn after_a_save_deleted_a_folder_the_history_forgets_the_steps_that_need_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        let second = add_image(&mut file, &mut h, tmp.path(), "second.png");
+        crate::ops::rename_figure(&mut h, 0, "First").unwrap();
+        crate::ops::remove_figure(&mut h, second).unwrap();
+        crate::ops::rename_figure(&mut h, 0, "Primary").unwrap();
+        file.save_checked(h.project()).unwrap();
+        assert!(!folder.join("figures/second").exists());
+
+        // Without the prune an undo would bring back a Figure with no image.
+        let mut unpruned = h.clone();
+        assert!(unpruned.undo() && unpruned.undo());
+        assert!(!file.has_images(unpruned.project()));
+
+        h.prune(|p| file.has_images(p));
+        // The rename after the removal can still be undone; the removal itself cannot.
+        assert!(h.undo());
+        assert_eq!(
+            h.project().figures[0].metadata.figure.as_deref(),
+            Some("First")
+        );
+        assert!(!h.can_undo());
+        assert!(file.has_images(h.project()));
+    }
+
+    #[test]
+    fn an_add_that_was_undone_leaves_a_folder_that_the_next_save_deletes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        add_image(&mut file, &mut h, tmp.path(), "second.png");
+        assert!(h.undo());
+        assert_eq!(h.project().figures.len(), 1);
+        // Before the Save the add can still be redone with its image.
+        assert!(folder.join("figures/second/image.png").is_file());
+        file.save_checked(h.project()).unwrap();
+        assert!(!folder.join("figures/second").exists());
+        assert!(folder.join("figures/fig-3").is_dir());
+    }
+
+    /// A folder like a Figure's, made by someone else (another writer on the same Project folder).
+    fn foreign_figure(folder: &Path, slug: &str) {
+        let dir = folder.join("figures").join(slug);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("figure.json"), "{}").unwrap();
+        fs::write(dir.join("image.png"), "theirs").unwrap();
+    }
+
+    #[test]
+    fn a_save_deletes_only_the_folders_its_project_file_owns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        let second = add_image(&mut file, &mut h, tmp.path(), "second.png");
+        file.save_checked(h.project()).unwrap();
+
+        // Another writer adds Figure folders (and a user keeps things there); this one removes
+        // its own.
+        foreign_figure(&folder, "theirs");
+        fs::create_dir_all(folder.join("figures/notes")).unwrap();
+        fs::write(folder.join("figures/notes/todo.txt"), "keep").unwrap();
+        fs::create_dir_all(folder.join("figures/My Folder")).unwrap();
+        fs::write(folder.join("figures/My Folder/image.png"), "keep").unwrap();
+        fs::write(folder.join("figures/readme.txt"), "keep").unwrap();
+        crate::ops::remove_figure(&mut h, second).unwrap();
+        file.save_checked(h.project()).unwrap();
+        assert!(
+            !folder.join("figures/second").exists(),
+            "its own is deleted"
+        );
+
+        // The same through Overwrite, for a Figure added since.
+        foreign_figure(&folder, "theirs-too");
+        let third = add_image(&mut file, &mut h, tmp.path(), "third.png");
+        file.save_overwriting(h.project()).unwrap();
+        crate::ops::remove_figure(&mut h, third).unwrap();
+        file.save_overwriting(h.project()).unwrap();
+        assert!(!folder.join("figures/third").exists());
+
+        for kept in [
+            "figures/theirs/figure.json",
+            "figures/theirs/image.png",
+            "figures/theirs-too/figure.json",
+            "figures/notes/todo.txt",
+            "figures/My Folder/image.png",
+            "figures/readme.txt",
+            "figures/fig-3/figure.json",
+        ] {
+            assert!(folder.join(kept).exists(), "{kept}");
+        }
+        assert_eq!(&Project::open(&folder).unwrap(), h.project());
+    }
+
+    #[test]
+    fn a_reopened_project_file_owns_the_figures_it_read_and_a_project_file_of_a_save_none_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        add_image(&mut file, &mut h, tmp.path(), "second.png");
+        file.save_checked(h.project()).unwrap();
+
+        // Reopened, it owns what project.json listed: removing one deletes its folder.
+        let (mut reopened, project) = ProjectFile::open(&folder).unwrap();
+        let mut h = History::new(project);
+        foreign_figure(&folder, "theirs");
+        // (the stamp covers project.json and the listed figure.json only, so this is no change)
+        crate::ops::remove_figure(&mut h, 1).unwrap();
+        reopened.save_checked(h.project()).unwrap();
+        assert!(!folder.join("figures/second").exists());
+        assert!(folder.join("figures/theirs/figure.json").exists());
+
+        // The unchecked `Project::save` owns no folder, so it deletes none.
+        foreign_figure(&folder, "other");
+        h.project().save(&folder).unwrap();
+        assert!(folder.join("figures/other/figure.json").exists());
+    }
+
+    #[test]
+    fn a_figure_added_to_a_format_1_folder_never_takes_the_slug_of_its_old_figure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = format_1_folder(tmp.path(), "old");
+        let (mut file, project) = ProjectFile::open(&folder).unwrap();
+        let mut h = History::new(project);
+        assert_eq!(h.project().figures[0].slug, "fig-3");
+        add_image(&mut file, &mut h, tmp.path(), "second.png");
+        crate::ops::remove_figure(&mut h, 0).unwrap();
+        // `fig-3` is free in the model, but its image and Exports are still in the Project folder.
+        let src = tmp.path().join("fig 3.png");
+        write_png(&src, 20, 10);
+        let new = add_image(&mut file, &mut h, tmp.path(), "fig 3.png");
+        let slug = h.project().figures[new].slug.clone();
+        assert_eq!(slug, "fig-3-2");
+        let copy = folder.join("figures").join(&slug).join("image.png");
+        let bytes = fs::read(&copy).unwrap();
+
+        file.save_checked(h.project()).unwrap();
+        // The new Figure's image is the new one, not the old Project folder's.
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&src).unwrap());
+        assert_eq!(&Project::open(&folder).unwrap(), h.project());
+        // The format-1 Figure is gone from the Project; its old image is left where it was.
+        assert!(folder.join("image.png").is_file());
+    }
+
+    #[test]
+    fn a_save_that_would_list_a_figure_without_its_image_is_refused_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut file, mut h, folder) = file_of(tmp.path());
+        add_image(&mut file, &mut h, tmp.path(), "second.png");
+        file.save_checked(h.project()).unwrap();
+
+        // Remove, save (its folder goes), undo: the Figure is back but its image is not.
+        crate::ops::remove_figure(&mut h, 1).unwrap();
+        file.save_checked(h.project()).unwrap();
+        assert!(!folder.join("figures/second").exists());
+        let saved = Project::open(&folder).unwrap();
+        assert_eq!(saved.figures.len(), 1);
+        assert!(h.undo());
+        assert_eq!(h.project().figures.len(), 2);
+        assert!(!file.has_images(h.project()));
+
+        let before = snapshot(&folder);
+        let err = file.save_checked(h.project()).unwrap_err();
+        assert!(
+            matches!(&err, IoError::FigureWithoutImage(slug) if slug == "second"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("second"), "{err}");
+        assert!(matches!(
+            file.save_overwriting(h.project()),
+            Err(IoError::FigureWithoutImage(_))
+        ));
+        // Nothing was written, no folder was made, and the folder still opens as it was.
+        assert_eq!(snapshot(&folder), before);
+        assert_eq!(Project::open(&folder).unwrap(), saved);
+        assert!(!file.changed_on_disk().unwrap());
+
+        // Removing the Figure again is the way out: that save goes through.
+        crate::ops::remove_figure(&mut h, 1).unwrap();
+        file.save_checked(h.project()).unwrap();
+        assert_eq!(&Project::open(&folder).unwrap(), h.project());
+    }
+
+    /// Copy the image of every Figure of `project` from the Project folder `from` to `to`.
+    fn copy_images(project: &Project, from: &Path, to: &Path) {
+        for figure in &project.figures {
+            fs::create_dir_all(figure.folder(to)).unwrap();
+            fs::copy(
+                figure.image_path(&figure.folder(from)),
+                figure.image_path(&figure.folder(to)),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_figure_added_to_a_format_1_folder_is_saved_with_the_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = format_1_folder(tmp.path(), "old");
+        let (mut file, project) = ProjectFile::open(&folder).unwrap();
+        let mut h = History::new(project);
+        assert_eq!(file.format(), 1);
+        let second = add_image(&mut file, &mut h, tmp.path(), "second.png");
+        assert_eq!(second, 1);
+        assert!(folder.join("figures/second/image.png").is_file());
+
+        file.save_checked(h.project()).unwrap();
+        // The format-1 Figure's files moved into its folder, the added Figure has its own.
+        assert_eq!(
+            fs::read(folder.join("project.v1.json")).unwrap(),
+            FORMAT_1_TEXT.as_bytes()
+        );
+        assert!(folder.join("figures/fig-3/image.png").is_file());
+        assert!(folder.join("figures/fig-3/fig-3.json").is_file());
+        assert!(!folder.join("image.png").exists());
+        assert!(folder.join("figures/second/figure.json").is_file());
+        assert!(folder.join("figures/second/image.png").is_file());
+        assert_eq!(&Project::open(&folder).unwrap(), h.project());
+    }
     #[test]
     fn a_project_of_two_figures_saves_and_reopens_equal() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2266,6 +2814,7 @@ mod tests {
         let before = snapshot(&folder);
         let again = tmp.path().join("again.digiplot");
         fs::create_dir(&again).unwrap();
+        copy_images(&reopened, &folder, &again);
         reopened.save(&again).unwrap();
         for file in [
             "project.json",

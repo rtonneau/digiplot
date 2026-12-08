@@ -46,18 +46,19 @@ pub use export::{
     ExportError, digitise_args, digitise_command, export_file_name, export_name, export_order,
     export_wpd, format_value, round_significant, save_export,
 };
-pub use history::History;
+pub use history::{History, StepReport};
 pub use image::RgbaImage;
 pub use io::{
     Dropped, FORMAT_VERSION, IoError, ProjectFile, ProjectStamp, classify_dropped, pasted_name,
 };
 pub use metadata::{
-    MetaField, Metadata, RecordType, Source, UNSET, XCondition, field_text, format_snap_x,
-    parse_snap_x, parse_value, set_field,
+    MetaField, Metadata, RecordType, SHARED_FIELDS, Source, UNSET, XCondition, field_text,
+    format_snap_x, parse_snap_x, parse_value, set_field,
 };
 pub use ops::{
     CalibrationState, ColourSpec, DatasetRef, DatasetState, MetaValue, OpError, OpOutcome,
-    Operation, PointState, ProjectState, apply, apply_with_image,
+    Operation, PointState, ProjectState, add_figure, apply, apply_shared_field, apply_with_image,
+    remove_figure, rename_figure, set_shared_field,
 };
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
 pub use project::{

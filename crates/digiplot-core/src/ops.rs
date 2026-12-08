@@ -401,6 +401,51 @@ pub fn apply_with_image(
     Ok(outcome)
 }
 
+// Project-level operations: the Figures of a Project and its Shared metadata. Each one is one undo
+// step or is refused with the History untouched. The step records the Figure it changed (none for
+// the Shared metadata), which `History::undo_step` and `History::redo_step` report.
+
+/// Add a Figure at the end of the Project (one undo step); returns its index. It takes the
+/// Shared metadata as its own copy (see [`Project::add_figure`]). The image copy is not made
+/// here: `ProjectFile::new_figure_from_file` / `new_figure_from_image` copy the image into its
+/// folder and return the `figure` to pass, so an undo never touches the disk.
+pub fn add_figure(history: &mut History, figure: Figure) -> Result<usize, ProjectError> {
+    let index = history.project().figures.len();
+    history.edit_at(Some(index), |p| p.add_figure(figure))
+}
+
+/// Name the Figure at `index` (one undo step): its metadata `figure`, never its slug.
+pub fn rename_figure(history: &mut History, index: usize, name: &str) -> Result<(), ProjectError> {
+    history.edit_at(Some(index), |p| p.rename_figure(index, name))
+}
+
+/// Remove the Figure at `index` (one undo step) and return it; refused for the last one. Its
+/// folder is deleted only by a Save, so an undo before then brings the Figure back whole.
+pub fn remove_figure(history: &mut History, index: usize) -> Result<Figure, ProjectError> {
+    history.edit_at(Some(index), |p| p.remove_figure(index))
+}
+
+/// Set a Shared metadata field from text (one undo step, no Figure; no step if the value is
+/// the one it had). The Figures already made keep their own copy: see [`apply_shared_field`].
+pub fn set_shared_field(
+    history: &mut History,
+    field: MetaField,
+    text: &str,
+) -> Result<(), ProjectError> {
+    history.edit_at(None, |p| p.set_shared_field(field, text))
+}
+
+/// Copy the current Shared value of `field` into the Figures whose value is `old` (one undo
+/// step, no Figure; no step if none matches). `old` is the text the Shared field showed before
+/// its change ([`crate::project::SharedMetadata::field_text`]). Returns how many Figures changed.
+pub fn apply_shared_field(
+    history: &mut History,
+    field: MetaField,
+    old: &str,
+) -> Result<usize, ProjectError> {
+    history.edit_at(None, |p| p.apply_shared_field(field, old))
+}
+
 fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOutcome, OpError> {
     match op {
         Operation::SetCrop {
@@ -944,6 +989,7 @@ impl ProjectState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::StepReport;
     use serde_json::json;
 
     fn history() -> History {
@@ -2465,5 +2511,107 @@ mod tests {
 
     fn run_json_on(h: &mut History, figure: usize, value: serde_json::Value) -> OpOutcome {
         apply(h, figure, op(value)).unwrap()
+    }
+
+    fn history_of_shared() -> History {
+        let mut h = history();
+        for (field, text) in [
+            (MetaField::Paper, "Doe2020"),
+            (MetaField::Source, "si"),
+            (MetaField::XUnit, "Gy/s"),
+        ] {
+            set_shared_field(&mut h, field, text).unwrap();
+        }
+        h
+    }
+
+    #[test]
+    fn project_operations_are_each_one_undo_step_that_names_its_figure() {
+        let mut h = history_of_shared();
+        let steps = |h: &History| {
+            let mut h = h.clone();
+            std::iter::from_fn(|| h.undo_step().map(|s| s.figure)).count()
+        };
+        assert_eq!(steps(&h), 3, "the three Shared fields");
+
+        assert_eq!(add_figure(&mut h, Figure::new("second")), Ok(1));
+        assert_eq!(steps(&h), 4);
+        rename_figure(&mut h, 1, "Fig. 2").unwrap();
+        assert_eq!(steps(&h), 5);
+        set_shared_field(&mut h, MetaField::Paper, "Roe2021").unwrap();
+        assert_eq!(steps(&h), 6);
+        assert_eq!(
+            apply_shared_field(&mut h, MetaField::Paper, "Doe2020"),
+            Ok(1)
+        );
+        assert_eq!(steps(&h), 7);
+        assert_eq!(remove_figure(&mut h, 0).unwrap().slug, "fig");
+        assert_eq!(steps(&h), 8);
+
+        // Newest first: remove (0), apply, set, rename (1), add (1, but undoing it leaves one
+        // Figure, so the report is the last one: 0), then the three Shared fields.
+        let mut reported = Vec::new();
+        while let Some(step) = h.undo_step() {
+            reported.push(step.figure);
+        }
+        assert_eq!(
+            reported,
+            [Some(0), None, None, Some(1), Some(0), None, None, None]
+        );
+        // Redo walks the same steps forward.
+        let mut reported = Vec::new();
+        while let Some(step) = h.redo_step() {
+            reported.push(step.figure);
+        }
+        assert_eq!(
+            reported,
+            [None, None, None, Some(1), Some(1), None, None, Some(0)]
+        );
+    }
+
+    #[test]
+    fn a_refused_or_unchanged_project_operation_leaves_the_history_alone() {
+        let mut h = history_of_shared();
+        let before = h.clone();
+        assert_eq!(remove_figure(&mut h, 0), Err(ProjectError::LastFigure));
+        assert_eq!(
+            rename_figure(&mut h, 4, "x"),
+            Err(ProjectError::NoSuchFigure(4))
+        );
+        assert_eq!(
+            add_figure(&mut h, Figure::new("fig")),
+            Err(ProjectError::FigureSlugTaken("fig".into()))
+        );
+        assert_eq!(
+            set_shared_field(&mut h, MetaField::Note, "x"),
+            Err(ProjectError::NotSharedField(MetaField::Note))
+        );
+        assert!(set_shared_field(&mut h, MetaField::Source, "nowhere").is_err());
+        assert_eq!(h, before);
+        // The same value again is no step.
+        set_shared_field(&mut h, MetaField::Paper, "Doe2020").unwrap();
+        assert_eq!(
+            apply_shared_field(&mut h, MetaField::Paper, "nobody"),
+            Ok(0)
+        );
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn a_figure_add_and_its_undo_only_change_the_model() {
+        let mut h = history_of_shared();
+        let index = add_figure(&mut h, Figure::new("second")).unwrap();
+        assert_eq!(
+            h.project().figures[index].metadata.paper.as_deref(),
+            Some("Doe2020")
+        );
+        assert_eq!(
+            h.project().figures[index].metadata.x_unit.as_deref(),
+            Some("Gy/s")
+        );
+        assert_eq!(h.undo_step(), Some(StepReport { figure: Some(0) }));
+        assert_eq!(h.project().figures.len(), 1);
+        assert_eq!(h.redo_step(), Some(StepReport { figure: Some(1) }));
+        assert_eq!(h.project().figures[1].slug, "second");
     }
 }
