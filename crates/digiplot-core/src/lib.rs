@@ -45,7 +45,9 @@ pub use export::{
 };
 pub use history::History;
 pub use image::RgbaImage;
-pub use io::{FORMAT_VERSION, IoError, ProjectFile, ProjectStamp};
+pub use io::{
+    Dropped, FORMAT_VERSION, IoError, ProjectFile, ProjectStamp, classify_dropped, pasted_name,
+};
 pub use metadata::{
     MetaField, Metadata, RecordType, Source, UNSET, XCondition, field_text, format_snap_x,
     parse_snap_x, parse_value, set_field,

@@ -31,11 +31,13 @@ use std::time::Duration;
 
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, IoError,
-    Operation, Project, ProjectError, ProjectFile, apply, apply_with_image, detect_axes,
-    digitise_command, export_file_name, format_value, overlay_file_name, save_export, save_overlay,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
+    IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, apply, apply_with_image,
+    classify_dropped, detect_axes, digitise_command, export_file_name, format_value,
+    overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
     CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel,
     SharedPixelBuffer, SharedString, VecModel,
@@ -2256,19 +2258,13 @@ impl Ctx {
         }
     }
 
-    /// Open image…: pick a PNG/JPEG, then the folder to create `<stem>.digiplot/` in.
-    fn open_image(&self) {
-        self.commit_fields();
-        let Some(image) = self
-            .file_dialog("Open a figure image")
-            .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
-            .pick_file()
-        else {
-            return;
-        };
+    /// The folder to create a new Project in: the default Project folder, else (unset, or gone)
+    /// one the user is asked for, starting near `near`. `None` if they cancel. The answer is not
+    /// kept: only Settings sets the default.
+    fn project_parent(&self, near: Option<&Path>) -> Option<PathBuf> {
         let default_folder = self.app.borrow().settings.default_folder.clone();
-        let parent = match default_folder {
-            Some(dir) if dir.is_dir() => dir,
+        match default_folder {
+            Some(dir) if dir.is_dir() => Some(dir),
             missing => {
                 if let Some(dir) = missing {
                     let message = format!(
@@ -2279,14 +2275,26 @@ impl Ctx {
                 }
                 let mut folder_dialog =
                     self.file_dialog("Choose where to create the Project folder");
-                if let Some(dir) = image.parent() {
+                if let Some(dir) = near {
                     folder_dialog = folder_dialog.set_directory(dir);
                 }
-                let Some(parent) = folder_dialog.pick_folder() else {
-                    return;
-                };
-                parent
+                folder_dialog.pick_folder()
             }
+        }
+    }
+
+    /// Open image…: pick a PNG/JPEG, then the folder to create `<stem>.digiplot/` in.
+    fn open_image(&self) {
+        self.commit_fields();
+        let Some(image) = self
+            .file_dialog("Open a figure image")
+            .add_filter("Images (PNG, JPEG)", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(parent) = self.project_parent(image.parent()) else {
+            return;
         };
         match ProjectFile::create(&image, &parent) {
             Ok((file, project)) => self.load(file, project, "Created"),
@@ -2297,6 +2305,91 @@ impl Ctx {
                     parent.display()
                 ))
             }),
+        }
+    }
+
+    /// Paste (Ctrl+V): create `pasted-<timestamp>.digiplot/` from the image on the clipboard, in
+    /// the default Project folder (asked for if unset), and open it in a tab (see [`Tabs::open`]).
+    /// Files copied in the file manager are handled as if they were dropped (see [`Ctx::import`]).
+    fn paste_image(&self) {
+        self.commit_fields();
+        let image = match clipboard_content() {
+            Ok(Pasted::Image(image)) => image,
+            Ok(Pasted::Files(files)) => {
+                self.import(files);
+                return;
+            }
+            Err(message) => {
+                self.update(move |_, app| app.error(message));
+                return;
+            }
+        };
+        let Some(parent) = self.project_parent(None) else {
+            return;
+        };
+        match ProjectFile::create_pasted(&image, &parent, unix_now()) {
+            Ok((file, project)) => self.load(file, project, "Created"),
+            Err(e) => self.update(move |_, app| {
+                app.error(format!(
+                    "Could not create a Project from the pasted image in {}: {e}",
+                    parent.display()
+                ))
+            }),
+        }
+    }
+
+    /// Files and folders dropped on the window (or copied, then pasted), in order (see
+    /// [`Dropped`]): each PNG or JPEG becomes a Project in the default Project folder (asked for
+    /// once, if unset; a name already taken gets a `-2`, `-3`... suffix), a Project folder, or the
+    /// `project.json` of one, is opened as by Open Project (see [`Ctx::open_folder`]). Each lands
+    /// as [`Tabs::open`] decides: the first fills an empty Start page, the others get new tabs.
+    /// What could not be opened is reported once, after all were tried (see [`import_summary`]).
+    fn import(&self, paths: Vec<PathBuf>) {
+        self.commit_fields();
+        // `None` until asked; `Some(None)`: the user cancelled, so no image of this drop is made.
+        let mut parent: Option<Option<PathBuf>> = None;
+        let mut opened = 0;
+        let mut problems: Vec<String> = Vec::new();
+        for dropped in paths.iter().map(|p| classify_dropped(p)) {
+            let (name, outcome) = match dropped {
+                Dropped::Project(folder) => (file_name(&folder), self.try_open_folder(folder)),
+                Dropped::Image(image) => {
+                    let Some(parent) = parent
+                        .get_or_insert_with(|| self.project_parent(image.parent()))
+                        .clone()
+                    else {
+                        continue;
+                    };
+                    let outcome = match ProjectFile::create_available(&image, &parent) {
+                        Ok((file, project)) => self.try_load(file, project, "Created"),
+                        Err(e) => Err(Failed::new(
+                            format!("Could not create a Project from {}", image.display()),
+                            e,
+                        )),
+                    };
+                    (file_name(&image), outcome)
+                }
+                Dropped::Unsupported(path) => (
+                    file_name(&path),
+                    Err(Failed::new(
+                        String::new(),
+                        "not a PNG or JPEG image, nor a Project folder",
+                    )),
+                ),
+            };
+            match outcome {
+                Ok(()) => opened += 1,
+                Err(failed) => problems.push(format!("{name} ({})", failed.reason)),
+            }
+        }
+        if let Some((message, error)) = import_summary(opened, &problems) {
+            self.update(move |_, app| {
+                if error {
+                    app.error(message)
+                } else {
+                    app.info(message)
+                }
+            });
         }
     }
 
@@ -2323,44 +2416,56 @@ impl Ctx {
         }
     }
 
+    /// Open a Project folder in a tab (see [`Ctx::try_open_folder`]); a failure goes to the
+    /// status line.
+    fn open_folder(&self, folder: PathBuf) {
+        self.report(self.try_open_folder(folder));
+    }
+
+    /// Show the failure of an open, if there was one, on the status line.
+    fn report(&self, outcome: Result<(), Failed>) {
+        if let Err(failed) = outcome {
+            self.update(move |_, app| app.error(failed.message()));
+        }
+    }
+
     /// Open a Project folder in a tab (see [`Tabs::open`]). One that is open already shows its
     /// tab; if that tab has no unsaved changes and `project.json` changed on disk since (another
     /// writer), the tab is reloaded from disk first, the rule of an agent's open_project. With
     /// unsaved changes, nothing is read again.
-    fn open_folder(&self, folder: PathBuf) {
+    fn try_open_folder(&self, folder: PathBuf) -> Result<(), Failed> {
         let open = self.app.borrow().tabs.open_again(&folder);
         if let Some(open) = open {
-            match open {
-                Ok(again) if again.reload => self.reload_tab(again.id, &folder),
-                Ok(again) => self.update(move |ui, app| app.show_open_tab(ui, again.index)),
-                Err(e) => self.update(move |_, app| {
-                    app.error(format!(
-                        "Could not check project.json in {}: {e}",
-                        folder.display()
-                    ))
-                }),
-            }
-            return;
+            return match open {
+                Ok(again) if again.reload => self.try_reload_tab(again.id, &folder),
+                Ok(again) => {
+                    self.update(move |ui, app| app.show_open_tab(ui, again.index));
+                    Ok(())
+                }
+                Err(e) => Err(Failed::new(
+                    format!("Could not check project.json in {}", folder.display()),
+                    e,
+                )),
+            };
         }
         match ProjectFile::open(&folder) {
-            Ok((file, project)) => self.load(file, project, "Opened"),
-            Err(e) => self.update(move |_, app| {
-                app.forget_folder(&folder);
-                app.error(format!("Could not open {}: {e}", folder.display()))
-            }),
+            Ok((file, project)) => self.try_load(file, project, "Opened"),
+            Err(e) => {
+                let failed = Failed::new(format!("Could not open {}", folder.display()), e);
+                self.update(move |_, app| app.forget_folder(&folder));
+                Err(failed)
+            }
         }
     }
 
-    /// Read tab `id`'s Project again from `folder` (see [`Ctx::open_folder`]). If that fails the
-    /// tab stays as it is.
-    fn reload_tab(&self, id: u64, folder: &Path) {
+    /// Read tab `id`'s Project again from `folder` (see [`Ctx::try_open_folder`]). If that fails
+    /// the tab stays as it is.
+    fn try_reload_tab(&self, id: u64, folder: &Path) -> Result<(), Failed> {
         let session = ProjectFile::open(folder)
             .and_then(|(file, project)| Session::new(file, project))
-            .map_err(|e| format!("Could not reload {}: {e}", folder.display()));
-        match session {
-            Ok(session) => self.update(move |ui, app| app.reload_tab(ui, id, session)),
-            Err(message) => self.update(move |_, app| app.error(message)),
-        }
+            .map_err(|e| Failed::new(format!("Could not reload {}", folder.display()), e))?;
+        self.update(move |ui, app| app.reload_tab(ui, id, session));
+        Ok(())
     }
 
     /// Open Recent ▸ entry `index`.
@@ -2379,20 +2484,34 @@ impl Ctx {
         }
     }
 
-    /// Put a Project in a tab: decode its image, with a fresh History, view and selection.
+    /// Put a Project in a tab (see [`Ctx::try_load`]); a failure goes to the status line.
     fn load(&self, file: ProjectFile, project: Project, verb: &'static str) {
+        self.report(self.try_load(file, project, verb));
+    }
+
+    /// Put a Project in a tab: decode its image, with a fresh History, view and selection.
+    fn try_load(
+        &self,
+        file: ProjectFile,
+        project: Project,
+        verb: &'static str,
+    ) -> Result<(), Failed> {
         let folder = file.folder().to_path_buf();
         match Session::new(file, project) {
-            Ok(session) => self.update(move |ui, app| {
-                app.place_session(ui, session, format!("{verb} {}.", folder.display()));
-            }),
-            Err(e) => self.update(move |_, app| {
-                app.forget_folder(&folder);
-                app.error(format!(
-                    "Could not read the image of {}: {e}",
-                    folder.display()
-                ))
-            }),
+            Ok(session) => {
+                self.update(move |ui, app| {
+                    app.place_session(ui, session, format!("{verb} {}.", folder.display()));
+                });
+                Ok(())
+            }
+            Err(e) => {
+                let failed = Failed::new(
+                    format!("Could not read the image of {}", folder.display()),
+                    e,
+                );
+                self.update(move |_, app| app.forget_folder(&folder));
+                Err(failed)
+            }
         }
     }
 
@@ -2639,6 +2758,154 @@ fn start_control(ctx: &Ctx, port: u16) {
     }
 }
 
+/// Why a Project could not be opened or created: what was tried, and the reason alone (for the
+/// one-line list of an import).
+struct Failed {
+    what: String,
+    reason: String,
+}
+
+impl Failed {
+    fn new(what: String, reason: impl Display) -> Self {
+        Self {
+            what,
+            reason: reason.to_string(),
+        }
+    }
+
+    /// The whole sentence, for the status line.
+    fn message(&self) -> String {
+        if self.what.is_empty() {
+            self.reason.clone()
+        } else {
+            format!("{}: {}", self.what, self.reason)
+        }
+    }
+}
+
+/// The last component of a path, for lists of what was dropped.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// The status line after an import: what failed, once, with how many were opened. `None` when
+/// nothing failed and at most one Project was opened (that one's own message stands). The flag is
+/// true for an error. For example "2 opened; not opened: a.png (...); notes.txt (...)."
+fn import_summary(opened: usize, problems: &[String]) -> Option<(String, bool)> {
+    if problems.is_empty() {
+        return (opened > 1).then(|| (format!("{opened} opened."), false));
+    }
+    let opened = if opened > 0 {
+        format!("{opened} opened; ")
+    } else {
+        String::new()
+    };
+    Some((
+        format!("{opened}not opened: {}.", problems.join("; ")),
+        true,
+    ))
+}
+
+/// What the clipboard holds that digiplot can use.
+enum Pasted {
+    Image(RgbaImage),
+    /// Files copied in the file manager: handled as if dropped.
+    Files(Vec<PathBuf>),
+}
+
+/// The image on the clipboard (Slint's clipboard is text only, hence `arboard`), else the files
+/// copied there, or what to tell the user.
+fn clipboard_content() -> Result<Pasted, String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("Could not open the clipboard: {e}"))?;
+    match clipboard.get_image() {
+        Ok(data) => rgba_from_clipboard(data.width, data.height, data.bytes.into_owned())
+            .map(Pasted::Image)
+            .ok_or_else(|| "The image on the clipboard could not be read.".to_string()),
+        Err(arboard::Error::ContentNotAvailable) => match clipboard.get().file_list() {
+            Ok(files) if !files.is_empty() => Ok(Pasted::Files(files)),
+            _ => Err(
+                "The clipboard holds no image: copy an image (or take a screenshot), then paste."
+                    .into(),
+            ),
+        },
+        Err(e) => Err(format!("Could not read the image on the clipboard: {e}")),
+    }
+}
+
+/// The clipboard's RGBA bytes as an image, `None` if they do not fit `width` x `height` (or are
+/// empty). A figure is opaque: when every pixel is fully transparent, the source did not set the
+/// alpha channel (some programs leave it zero), so the pixels are made opaque.
+fn rgba_from_clipboard(width: usize, height: usize, mut bytes: Vec<u8>) -> Option<RgbaImage> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if bytes.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|px| px[3] = 255);
+    }
+    RgbaImage::from_raw(
+        u32::try_from(width).ok()?,
+        u32::try_from(height).ok()?,
+        bytes,
+    )
+}
+
+/// Seconds since 1970-01-01 UTC (0 if the clock is before that).
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The window waits this long after a dropped file before it acts, to gather the others of the
+/// same drop (winit reports a drop one file at a time).
+const DROP_BATCH_DELAY: Duration = Duration::from_millis(60);
+
+/// Receive the files dropped on the window (Slint does not pass the OS's file drops on, so they
+/// are read from winit's window events): the files of one drop are gathered, then handed to
+/// [`Ctx::import`]. While files are held over the window the Start page's drop zone lights up.
+fn accept_drops(ui: &AppWindow, ctx: &Ctx) {
+    let pending: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let weak = ui.as_weak();
+    let ctx = ctx.clone();
+    let hover = move |on: bool| {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_drop_hover(on);
+        }
+    };
+    ui.window().on_winit_window_event(move |_, event| {
+        match event {
+            winit::event::WindowEvent::HoveredFile(_) => hover(true),
+            winit::event::WindowEvent::HoveredFileCancelled => hover(false),
+            winit::event::WindowEvent::DroppedFile(path) => {
+                hover(false);
+                let first = {
+                    let mut paths = pending.borrow_mut();
+                    paths.push(path.clone());
+                    paths.len() == 1
+                };
+                if first {
+                    let pending = pending.clone();
+                    let ctx = ctx.clone();
+                    slint::Timer::single_shot(DROP_BATCH_DELAY, move || {
+                        let paths = std::mem::take(&mut *pending.borrow_mut());
+                        ctx.import(paths);
+                    });
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
 /// Menu line of a Recent Project: its folder name, then the full path.
 fn recent_title(folder: &std::path::Path) -> SharedString {
     let name = folder.file_name().map_or_else(
@@ -2658,6 +2925,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_open_image(move || c.open_image());
     let c = ctx.clone();
     ui.on_open_project(move || c.open_project());
+    let c = ctx.clone();
+    ui.on_paste_image(move || c.paste_image());
     let c = ctx.clone();
     ui.on_tab_new(move || c.new_tab());
     let c = ctx.clone();
@@ -2791,6 +3060,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
             Command::Save => c.save(),
             Command::NewTab => c.new_tab(),
             Command::CloseTab => c.close_active_tab(),
+            Command::Paste => c.paste_image(),
             Command::Undo => c.update(|ui, app| app.history_step(ui, true)),
             Command::Redo => c.update(|ui, app| app.history_step(ui, false)),
             Command::Delete => c.update(|_, app| app.delete_selected()),
@@ -2912,6 +3182,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
             CloseRequestResponse::KeepWindowShown
         }
     });
+    accept_drops(ui, ctx);
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -2965,6 +3236,62 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_reports_its_failures_once() {
+        let failed = vec![
+            "a.png (already exists)".to_string(),
+            "notes.txt (unsupported)".to_string(),
+        ];
+        assert_eq!(
+            import_summary(2, &failed),
+            Some((
+                "2 opened; not opened: a.png (already exists); notes.txt (unsupported).".into(),
+                true
+            ))
+        );
+        assert_eq!(
+            import_summary(0, &failed[1..]),
+            Some(("not opened: notes.txt (unsupported).".into(), true))
+        );
+        // Without a failure, one Project says "Opened ..." itself; several are counted.
+        assert_eq!(import_summary(1, &[]), None);
+        assert_eq!(import_summary(0, &[]), None);
+        assert_eq!(import_summary(3, &[]), Some(("3 opened.".into(), false)));
+    }
+
+    #[test]
+    fn a_failure_reads_as_one_sentence() {
+        assert_eq!(
+            Failed::new("Could not open x".into(), "no project.json").message(),
+            "Could not open x: no project.json"
+        );
+        assert_eq!(
+            Failed::new(String::new(), "unsupported").message(),
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn clipboard_pixels_become_an_image() {
+        let bytes = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        let image = rgba_from_clipboard(2, 1, bytes.clone()).unwrap();
+        assert_eq!(image.dimensions(), (2, 1));
+        assert_eq!(image.into_raw(), bytes);
+        // The size must fit the bytes, and an empty image is none.
+        assert!(rgba_from_clipboard(3, 1, bytes.clone()).is_none());
+        assert!(rgba_from_clipboard(0, 0, Vec::new()).is_none());
+        assert!(rgba_from_clipboard(2, 0, bytes).is_none());
+    }
+
+    #[test]
+    fn clipboard_pixels_without_alpha_are_made_opaque() {
+        let image = rgba_from_clipboard(2, 1, vec![1, 2, 3, 0, 4, 5, 6, 0]).unwrap();
+        assert_eq!(image.into_raw(), vec![1, 2, 3, 255, 4, 5, 6, 255]);
+        // One visible pixel is real transparency: kept.
+        let image = rgba_from_clipboard(2, 1, vec![1, 2, 3, 0, 4, 5, 6, 9]).unwrap();
+        assert_eq!(image.into_raw(), vec![1, 2, 3, 0, 4, 5, 6, 9]);
+    }
 
     /// The body of the window's `commit-fields` function.
     fn commit_fields_body() -> &'static str {

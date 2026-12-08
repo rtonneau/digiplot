@@ -508,10 +508,13 @@ pub enum Command {
     NewTab,
     /// Close the active tab.
     CloseTab,
+    /// Make a Project from the image on the clipboard.
+    Paste,
 }
 
 /// The command of a key press: Ctrl+Z undo; Ctrl+Y and Ctrl+Shift+Z redo; Ctrl+S save; Ctrl+T
-/// new tab; Ctrl+W close the tab; Delete or Backspace delete. `text` is Slint's key text (`"z"`, `"Z"`, `"\u{7f}"` for Delete).
+/// new tab; Ctrl+W close the tab; Ctrl+V paste the clipboard's image as a Project; Delete or
+/// Backspace delete. `text` is Slint's key text (`"z"`, `"Z"`, `"\u{7f}"` for Delete).
 pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
     let key = text.to_lowercase();
     match (ctrl, key.as_str()) {
@@ -521,6 +524,7 @@ pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
         (true, "s") if !shift => Some(Command::Save),
         (true, "t") if !shift => Some(Command::NewTab),
         (true, "w") if !shift => Some(Command::CloseTab),
+        (true, "v") if !shift => Some(Command::Paste),
         (false, "\u{7f}" | "\u{8}") => Some(Command::Delete),
         _ => None,
     }
@@ -1973,6 +1977,9 @@ mod tests {
         assert_eq!(shortcut("s", true, false), Some(Command::Save));
         assert_eq!(shortcut("t", true, false), Some(Command::NewTab));
         assert_eq!(shortcut("w", true, false), Some(Command::CloseTab));
+        assert_eq!(shortcut("v", true, false), Some(Command::Paste));
+        assert_eq!(shortcut("V", true, true), None);
+        assert_eq!(shortcut("v", false, false), None);
         assert_eq!(shortcut("t", false, false), None);
         assert_eq!(shortcut("W", true, true), None);
         assert_eq!(shortcut("\u{7f}", false, false), Some(Command::Delete));

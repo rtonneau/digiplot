@@ -667,10 +667,9 @@ export component AppWindow inherits Window {
     in property <bool> tab-overflow;
     in property <length> tab-button-width: 32px;
     out property <float> tab-strip-width: tab-strip.width / 1px;
-    // The Start page's Paste button and drop zone are laid out here and wired with the paste and
-    // drop support: until then they are shown disabled.
-    in property <bool> paste-enabled: false;
-    in property <bool> drop-enabled: false;
+    // Files are held over the window (being dragged in from the file manager): the Start page's
+    // drop zone lights up. A drop is received anywhere on the window (the Rust side).
+    in property <bool> drop-hover;
     // Recent Projects, newest first, one display line each.
     in property <[string]> recent-titles;
     // Settings dialog values (saved defaults; the Loupe ones differ from loupe-factor and
@@ -1767,17 +1766,19 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: center;
                                 color: Palette.foreground.transparentize(35%);
                             }
-                            // Drop zone: a dropped image or Project folder lands here.
+                            // Drop zone: a dropped image or Project folder lands here (and, in
+                            // fact, anywhere on the window).
                             Rectangle {
                                 height: 110px;
                                 border-width: 2px;
                                 border-radius: 8px;
-                                border-color: Palette.foreground.transparentize(root.drop-enabled ? 40% : 70%);
+                                border-color: root.drop-hover ? Palette.accent-background : Palette.foreground.transparentize(40%);
+                                background: root.drop-hover ? Palette.selection-background.transparentize(70%) : transparent;
                                 Text {
-                                    text: root.drop-enabled ? "Drop a figure image (PNG, JPEG) or a Project folder here" : "Drop a figure image (PNG, JPEG) or a Project folder here\n(not available yet)";
+                                    text: root.drop-hover ? "Release to open" : "Drop a figure image (PNG, JPEG) or a Project folder here";
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
-                                    color: Palette.foreground.transparentize(root.drop-enabled ? 20% : 55%);
+                                    color: Palette.foreground.transparentize(20%);
                                 }
                             }
                             HorizontalLayout {
@@ -1790,8 +1791,7 @@ export component AppWindow inherits Window {
                                 }
                                 Button {
                                     text: "Paste (Ctrl+V)";
-                                    enabled: root.paste-enabled;
-                                    clicked => { root.paste-image(); }
+                                    clicked => { root.paste-image(); root.focus-canvas(); }
                                 }
                                 Button {
                                     text: "Open Project…";
