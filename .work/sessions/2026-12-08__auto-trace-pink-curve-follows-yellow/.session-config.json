@@ -98,10 +98,34 @@
         "ticket": "01-core-follow-hidden",
         "commit": "fefcccf"
       }
+    },
+    {
+      "at": "2026-12-08T22:43:13.340Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-setting-mcp-docs.md",
+        "03-implement/02-setting-mcp-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-setting-mcp-docs"
+      }
+    },
+    {
+      "at": "2026-12-08T22:46:58.058Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/02-setting-mcp-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-setting-mcp-docs",
+        "commit": "eebd27b"
+      }
     }
   ],
   "kind": "issue",
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "issue": {
     "number": 10,
     "url": "https://github.com/rtonneau/digiplot/issues/10",
