@@ -1235,6 +1235,7 @@ mod tests {
                 metric: None,
                 tolerance: None,
                 replace: false,
+                sampling: digiplot_core::LineSampling::default(),
             }),
         );
         match handled.reply {
@@ -1309,6 +1310,7 @@ mod tests {
                     metric: None,
                     tolerance: None,
                     replace: false,
+                    sampling: digiplot_core::LineSampling::default(),
                 },
             )
             .unwrap();

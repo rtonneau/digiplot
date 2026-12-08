@@ -876,6 +876,7 @@ mod tests {
                     metric: None,
                     tolerance: None,
                     replace: true,
+                    sampling: crate::LineSampling::default(),
                 },
                 project: Some("b.digiplot".into()),
             },

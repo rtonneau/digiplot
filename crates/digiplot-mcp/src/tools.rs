@@ -1110,6 +1110,7 @@ impl DigiplotMcp {
                 metric: a.metric.map(Into::into),
                 tolerance: a.tolerance,
                 replace: a.replace.unwrap_or(false),
+                sampling: digiplot_core::LineSampling::default(),
             },
         )
     }

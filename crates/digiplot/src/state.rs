@@ -1244,6 +1244,7 @@ mod tests {
                     metric: None,
                     tolerance: None,
                     replace: true,
+                    sampling: digiplot_core::LineSampling::default(),
                 },
                 Some(&img),
             )
@@ -1398,6 +1399,7 @@ mod tests {
                     metric: None,
                     tolerance: None,
                     replace: true,
+                    sampling: digiplot_core::LineSampling::default(),
                 },
                 Some(&img),
             )

@@ -1026,6 +1026,7 @@ impl App {
             metric: None,
             tolerance: None,
             replace,
+            sampling: digiplot_core::LineSampling::default(),
         };
         match apply_with_image(&mut s.history, op, Some(&s.image)) {
             Ok(outcome) => {

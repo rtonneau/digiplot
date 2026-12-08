@@ -188,6 +188,21 @@ pub enum TraceKind {
     Markers,
 }
 
+/// How the N Points of a line without snap-x values are spread over the curve (glossary: Line
+/// sampling). Snap-x values override both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineSampling {
+    /// Equal arc length in image pixels along the traced curve, so a steep stretch gets as many
+    /// Points as a flat one. The first and last Points are the curve's ends. The default.
+    #[default]
+    #[serde(rename = "along_curve")]
+    EvenAlongCurve,
+    /// Equal steps in data x (in log x on a log axis).
+    #[serde(rename = "even_x")]
+    EvenInX,
+}
+
 /// Why no trace was made.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceError {
@@ -287,8 +302,10 @@ pub struct TraceResult {
     pub skipped: Vec<f64>,
     /// Line: the Points read by joining samples across a gap in the curve (a dash gap, a crossing).
     pub bridged: usize,
-    /// Line: sampled at the snap-x values; else evenly over the curve's extent in data x.
+    /// Line: sampled at the snap-x values; else spread over the curve by `sampling`.
     pub at_snap_x: bool,
+    /// Line without snap-x values: how the Points were spread (else the requested mode, unused).
+    pub sampling: LineSampling,
     /// Line without snap-x values: data x of the first and last sample of the curve.
     pub x_range: Option<(f64, f64)>,
     /// Pieces of the colour left out: other short pieces of line, blobs too small or too large.
@@ -308,8 +325,12 @@ impl TraceResult {
                 let range = self.x_range.map_or(String::new(), |(a, b)| {
                     format!(", from x = {} to {}", short(a), short(b))
                 });
+                let spacing = match self.sampling {
+                    LineSampling::EvenAlongCurve => "evenly spaced along the curve",
+                    LineSampling::EvenInX => "evenly spaced in data x",
+                };
                 format!(
-                    "traced the line with {} points evenly spaced in data x{range}",
+                    "traced the line with {} points {spacing}{range}",
                     self.points.len()
                 )
             }
@@ -358,17 +379,26 @@ fn short(v: f64) -> String {
 /// [`ColourMetric::default_tolerance`] for the metric's default; a Dataset's own settings are
 /// [`crate::Dataset::trace_settings`]). `n` (points of a line without snap-x values) defaults to
 /// [`DEFAULT_POINTS`]; it is not used for markers. The whole search area is used, with no Trace
-/// zones; see [`auto_trace_with_zones`].
+/// zones; see [`auto_trace_with_zones`]. `sampling` spreads the N Points of a line (see
+/// [`LineSampling`]); snap-x values and markers ignore it.
 pub fn auto_trace(
     image: &RgbaImage,
     project: &Project,
     colour: [u8; 3],
     kind: TraceKind,
-    n: Option<usize>,
+    (n, sampling): (Option<usize>, LineSampling),
     metric: ColourMetric,
     tolerance: f64,
 ) -> Result<TraceResult, TraceError> {
-    auto_trace_with_zones(image, project, colour, kind, n, (metric, tolerance), &[])
+    auto_trace_with_zones(
+        image,
+        project,
+        colour,
+        kind,
+        (n, sampling),
+        (metric, tolerance),
+        &[],
+    )
 }
 
 /// Like [`auto_trace`], with a Dataset's Trace `zones` (its `zones` field) and its
@@ -380,7 +410,7 @@ pub fn auto_trace_with_zones(
     project: &Project,
     colour: [u8; 3],
     kind: TraceKind,
-    n: Option<usize>,
+    (n, sampling): (Option<usize>, LineSampling),
     (metric, tolerance): (ColourMetric, f64),
     zones: &[ZoneStamp],
 ) -> Result<TraceResult, TraceError> {
@@ -410,7 +440,7 @@ pub fn auto_trace_with_zones(
         searched: grid.region(),
     };
     match kind {
-        TraceKind::Line => trace_line(&grid, project, n)?.ok_or_else(nothing),
+        TraceKind::Line => trace_line(&grid, project, n, sampling)?.ok_or_else(nothing),
         TraceKind::Markers => trace_markers(&grid).ok_or_else(nothing),
     }
 }
@@ -984,7 +1014,12 @@ struct Read {
 
 /// `Ok(None)` when no line of the colour was found; `Err` when one was, but no snap-x value
 /// lies on it.
-fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceResult>, TraceError> {
+fn trace_line(
+    grid: &Grid,
+    project: &Project,
+    n: usize,
+    sampling: LineSampling,
+) -> Result<Option<TraceResult>, TraceError> {
     let (samples, ignored) = find_curve(grid);
     if samples.len() < 2 {
         return Ok(None);
@@ -1016,35 +1051,38 @@ fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceRe
     let first_x = reads[0].x;
     let last_x = reads[reads.len() - 1].x;
     let (lo, hi) = (first_x.min(last_x), first_x.max(last_x));
-    let wanted: Vec<f64> = if at_snap_x {
-        snap
-    } else {
-        (0..n)
-            .map(|i| {
-                if i == 0 {
-                    lo
-                } else if i == n - 1 {
-                    hi
-                } else {
-                    let f = i as f64 / (n - 1) as f64;
-                    let (tl, th) = (transform(lo), transform(hi));
-                    let t = tl + f * (th - tl);
-                    if log { t.exp() } else { t }
-                }
-            })
-            .collect()
-    };
-
-    let mut points = Vec::with_capacity(wanted.len());
+    let mut points = Vec::new();
     let mut skipped = Vec::new();
     let mut bridged = 0;
-    for x in wanted {
-        match read_at(&reads, x, log, max_gap) {
-            Some((point, across)) => {
-                points.push(point);
-                bridged += usize::from(across);
+    if !at_snap_x && sampling == LineSampling::EvenAlongCurve {
+        (points, bridged) = even_along_curve(&samples, n, max_gap);
+    } else {
+        let wanted: Vec<f64> = if at_snap_x {
+            snap
+        } else {
+            (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        lo
+                    } else if i == n - 1 {
+                        hi
+                    } else {
+                        let f = i as f64 / (n - 1) as f64;
+                        let (tl, th) = (transform(lo), transform(hi));
+                        let t = tl + f * (th - tl);
+                        if log { t.exp() } else { t }
+                    }
+                })
+                .collect()
+        };
+        for x in wanted {
+            match read_at(&reads, x, log, max_gap) {
+                Some((point, across)) => {
+                    points.push(point);
+                    bridged += usize::from(across);
+                }
+                None => skipped.push(x),
             }
-            None => skipped.push(x),
         }
     }
     if points.is_empty() {
@@ -1062,10 +1100,71 @@ fn trace_line(grid: &Grid, project: &Project, n: usize) -> Result<Option<TraceRe
         skipped,
         bridged,
         at_snap_x,
+        sampling,
         x_range: (!at_snap_x).then_some((lo, hi)),
         ignored,
         searched: grid.region(),
     }))
+}
+
+/// `n` Points at equal arc length, in image pixels, along the curve's `samples`. A segment
+/// between neighbouring samples is walked unless more than `max_gap` columns are missing between
+/// them; such a gap adds no length and holds no Point. The first and last Points are the curve's
+/// ends. Also the number of Points read across a noticeable gap.
+fn even_along_curve(samples: &[Sample], n: usize, max_gap: usize) -> (Vec<Point>, usize) {
+    struct Seg {
+        start: f64,
+        len: f64,
+        a: Sample,
+        b: Sample,
+        across: bool,
+    }
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut total = 0.0;
+    for pair in samples.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let missing = b.col - a.col - 1;
+        if missing > max_gap {
+            continue;
+        }
+        let len = (b.px - a.px).hypot(b.py - a.py);
+        segs.push(Seg {
+            start: total,
+            len,
+            a,
+            b,
+            across: missing >= NOTICEABLE_GAP,
+        });
+        total += len;
+    }
+    if segs.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut points = Vec::with_capacity(n);
+    let mut bridged = 0;
+    let mut k = 0;
+    for i in 0..n {
+        let s = if i == n - 1 {
+            total
+        } else {
+            total * i as f64 / (n - 1) as f64
+        };
+        while k + 1 < segs.len() && s > segs[k].start + segs[k].len {
+            k += 1;
+        }
+        let seg = &segs[k];
+        let f = if seg.len > 0.0 {
+            ((s - seg.start) / seg.len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        points.push(Point {
+            px: seg.a.px + f * (seg.b.px - seg.a.px),
+            py: seg.a.py + f * (seg.b.py - seg.a.py),
+        });
+        bridged += usize::from(seg.across);
+    }
+    (points, bridged)
 }
 
 /// The curve at data x `x`, by joining the two samples that straddle it; whether that crosses
@@ -1154,6 +1253,7 @@ fn trace_markers(grid: &Grid) -> Option<TraceResult> {
         skipped: Vec::new(),
         bridged: 0,
         at_snap_x: false,
+        sampling: LineSampling::default(),
         x_range: None,
         ignored,
         searched: grid.region(),
@@ -1306,7 +1406,7 @@ mod tests {
             p,
             colour,
             kind,
-            n,
+            (n, LineSampling::EvenInX),
             ColourMetric::DeltaE,
             DEFAULT_DELTA_E_TOLERANCE,
         )
@@ -1561,6 +1661,106 @@ mod tests {
         near(r.points[1].py, 300.0, 15.0, "on the rise");
     }
 
+    fn trace_along(img: &RgbaImage, p: &Project, n: usize) -> Result<TraceResult, TraceError> {
+        auto_trace(
+            img,
+            p,
+            RED,
+            TraceKind::Line,
+            (Some(n), LineSampling::EvenAlongCurve),
+            ColourMetric::DeltaE,
+            DEFAULT_DELTA_E_TOLERANCE,
+        )
+    }
+
+    #[test]
+    fn even_along_curve_spaces_points_evenly_on_screen_across_a_steep_stretch() {
+        let mut img = blank();
+        let pts = [
+            (150.0, 450.0),
+            (300.0, 450.0),
+            (320.0, 150.0),
+            (650.0, 150.0),
+        ];
+        stroke(&mut img, &pts, RED, 1.5);
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace_along(&img, &p, 21).unwrap();
+        assert_eq!(r.points.len(), 21);
+        assert_eq!(r.sampling, LineSampling::EvenAlongCurve);
+        assert!(r.skipped.is_empty() && !r.at_snap_x);
+        near(r.points[0].px, 150.0, 2.5, "first");
+        near(r.points[20].px, 650.0, 2.5, "last");
+        let steps: Vec<f64> = r
+            .points
+            .windows(2)
+            .map(|w| (w[1].px - w[0].px).hypot(w[1].py - w[0].py))
+            .collect();
+        let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+        for s in &steps {
+            assert!((s - mean).abs() <= 0.3 * mean, "{s} vs {mean}: {steps:?}");
+        }
+        // The rise (px 300 to 320) is 300 px of the 780: it gets its share of the Points.
+        let on_rise = r
+            .points
+            .iter()
+            .filter(|pt| pt.px > 300.0 && pt.px < 320.0)
+            .count();
+        assert!(on_rise >= 6, "{on_rise} points on the rise");
+        assert!(
+            r.describe().contains("evenly spaced along the curve"),
+            "{}",
+            r.describe()
+        );
+        // Even in x, by contrast, leaves the rise nearly bare.
+        let by_x = trace(&img, &p, RED, TraceKind::Line, Some(21)).unwrap();
+        let bare = by_x
+            .points
+            .iter()
+            .filter(|pt| pt.px > 300.0 && pt.px < 320.0)
+            .count();
+        assert!(bare < on_rise, "{bare} vs {on_rise}");
+    }
+
+    #[test]
+    fn even_along_curve_never_walks_across_a_gap_too_wide_to_bridge() {
+        let mut img = blank();
+        stroke(&mut img, &wave(150.0, 330.0), RED, 1.5);
+        stroke(&mut img, &wave(500.0, 600.0), RED, 1.5);
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace_along(&img, &p, 15).unwrap();
+        assert_eq!(r.points.len(), 15, "{r:?}");
+        assert!(r.points.iter().all(|pt| pt.px < 332.5 || pt.px > 497.5));
+        near(r.points[0].px, 150.0, 2.5, "first");
+        near(r.points[14].px, 600.0, 2.5, "last");
+        let first = r.points.iter().filter(|pt| pt.px < 400.0).count();
+        assert!(first > 4 && first < 11, "{first} on the first stretch");
+    }
+
+    #[test]
+    fn even_along_curve_reads_across_the_gaps_of_a_dashed_line() {
+        let mut img = blank();
+        let mut from = 150.0;
+        while from < 650.0 {
+            stroke(&mut img, &wave(from, (from + 14.0).min(650.0)), RED, 1.5);
+            from += 22.0;
+        }
+        let p = project(AxisScale::Linear, &[]);
+        let r = trace_along(&img, &p, 30).unwrap();
+        assert_eq!(r.points.len(), 30);
+        assert!(r.bridged > 0, "{r:?}");
+        near(r.points[29].px, 650.0, 2.5, "last");
+    }
+
+    #[test]
+    fn snap_x_values_override_the_line_sampling() {
+        let img = wave_image();
+        let p = project(AxisScale::Linear, &[1.0, 5.0]);
+        let r = trace_along(&img, &p, 11).unwrap();
+        assert!(r.at_snap_x);
+        assert_eq!(r.points.len(), 2);
+        near(r.points[0].px, 160.0, 0.05, "px");
+    }
+
     /// An open circle of `radius` (centre line of its 1 px outline) in `colour`.
     fn ring(img: &mut RgbaImage, cx: f64, cy: f64, radius: f64, colour: [u8; 3]) {
         let outline: Vec<(f64, f64)> = (0..=64)
@@ -1665,7 +1865,7 @@ mod tests {
                 &p,
                 colour,
                 TraceKind::Line,
-                Some(20),
+                (Some(20), LineSampling::EvenInX),
                 ColourMetric::Rgb,
                 80.0,
             )
@@ -1683,7 +1883,7 @@ mod tests {
                 &p,
                 colour,
                 TraceKind::Markers,
-                None,
+                (None, LineSampling::EvenInX),
                 ColourMetric::Rgb,
                 80.0,
             );
@@ -1802,7 +2002,16 @@ mod tests {
     fn a_tight_tolerance_still_finds_the_core_of_an_antialiased_line() {
         let img = wave_image();
         let p = project(AxisScale::Linear, &[5.0]);
-        let r = auto_trace(&img, &p, RED, TraceKind::Line, None, ColourMetric::Rgb, 8.0).unwrap();
+        let r = auto_trace(
+            &img,
+            &p,
+            RED,
+            TraceKind::Line,
+            (None, LineSampling::EvenInX),
+            ColourMetric::Rgb,
+            8.0,
+        )
+        .unwrap();
         near(r.points[0].py, wave_y(400.0), 1.0, "py");
         // Blue is nowhere near, even at a generous tolerance.
         let e = auto_trace(
@@ -1810,7 +2019,7 @@ mod tests {
             &p,
             BLUE,
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::Rgb,
             120.0,
         )
@@ -1854,7 +2063,7 @@ mod tests {
                 &p,
                 RED,
                 TraceKind::Line,
-                None,
+                (None, LineSampling::EvenInX),
                 ColourMetric::DeltaE,
                 bad,
             )
@@ -1886,7 +2095,7 @@ mod tests {
             &p,
             [0, 200, 0],
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::Rgb,
             DEFAULT_RGB_TOLERANCE,
         )
@@ -1955,7 +2164,7 @@ mod tests {
             &p,
             CYAN,
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::Rgb,
             DEFAULT_RGB_TOLERANCE,
         )
@@ -1987,7 +2196,7 @@ mod tests {
             &p,
             CYAN,
             TraceKind::Line,
-            None,
+            (None, LineSampling::EvenInX),
             ColourMetric::DeltaE,
             40.0,
         )
@@ -2000,7 +2209,16 @@ mod tests {
         let img = wave_image();
         let p = project(AxisScale::Linear, &[5.0]);
         for metric in [ColourMetric::DeltaE, ColourMetric::Rgb] {
-            let e = auto_trace(&img, &p, RED, TraceKind::Line, None, metric, -1.0).unwrap_err();
+            let e = auto_trace(
+                &img,
+                &p,
+                RED,
+                TraceKind::Line,
+                (None, LineSampling::EvenInX),
+                metric,
+                -1.0,
+            )
+            .unwrap_err();
             let text = e.to_string();
             assert!(
                 text.contains(metric.name())
@@ -2215,7 +2433,15 @@ mod tests {
     /// The x of each marker found with these zones (None: the search failed).
     fn marker_xs(img: &RgbaImage, p: &Project, zones: &[ZoneStamp]) -> Vec<f64> {
         let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
-        match auto_trace_with_zones(img, p, RED, TraceKind::Markers, None, settings, zones) {
+        match auto_trace_with_zones(
+            img,
+            p,
+            RED,
+            TraceKind::Markers,
+            (None, LineSampling::EvenInX),
+            settings,
+            zones,
+        ) {
             Ok(r) => r.points.iter().map(|pt| pt.px.round()).collect(),
             Err(TraceError::NothingMatched { .. }) => Vec::new(),
             Err(e) => panic!("{e}"),
@@ -2335,8 +2561,16 @@ mod tests {
         let p = project(AxisScale::Linear, &[]);
         let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
         let zone = [rect(ZoneMode::Include, 300.0, 0.0, 200.0, 600.0)];
-        let r = auto_trace_with_zones(&img, &p, RED, TraceKind::Line, Some(9), settings, &zone)
-            .unwrap();
+        let r = auto_trace_with_zones(
+            &img,
+            &p,
+            RED,
+            TraceKind::Line,
+            (Some(9), LineSampling::EvenInX),
+            settings,
+            &zone,
+        )
+        .unwrap();
         assert_eq!(r.points.len(), 9);
         for pt in &r.points {
             assert!((299.0..=501.0).contains(&pt.px), "{pt:?}");
@@ -2346,8 +2580,16 @@ mod tests {
         near(r.points[8].px, 500.0, 1.5, "last");
         // An exclusion cutting the line in two long pieces keeps the longer one.
         let cut = [rect(ZoneMode::Exclude, 560.0, 0.0, 200.0, 600.0)];
-        let r =
-            auto_trace_with_zones(&img, &p, RED, TraceKind::Line, Some(9), settings, &cut).unwrap();
+        let r = auto_trace_with_zones(
+            &img,
+            &p,
+            RED,
+            TraceKind::Line,
+            (Some(9), LineSampling::EvenInX),
+            settings,
+            &cut,
+        )
+        .unwrap();
         assert!(r.points.iter().all(|pt| pt.px <= 560.0), "{r:?}");
     }
 }

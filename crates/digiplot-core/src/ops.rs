@@ -38,7 +38,7 @@ use crate::colours::{format_hex, parse_hex};
 use crate::history::History;
 use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
 use crate::project::{CropRegion, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp};
-use crate::trace::{ColourMetric, TraceError, TraceKind, auto_trace_with_zones};
+use crate::trace::{ColourMetric, LineSampling, TraceError, TraceKind, auto_trace_with_zones};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +203,11 @@ pub enum Operation {
         tolerance: Option<f64>,
         #[serde(default)]
         replace: bool,
+        /// How a `line` without snap-x values spreads its `n` Points: `along_curve` (the default;
+        /// equal arc length in image pixels, the first and last Points the curve's ends) or
+        /// `even_x` (equal steps in data x, in log x on a log axis). Snap-x values override both.
+        #[serde(default)]
+        sampling: LineSampling,
     },
     /// Store a Dataset's Auto-trace `metric` and `tolerance` (the Dataset keeps them with the
     /// Project). Changing the metric resets the tolerance to the new metric's default unless
@@ -602,6 +607,7 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
             metric,
             tolerance,
             replace,
+            sampling,
         } => {
             let index = resolve(p, &dataset)?;
             let image = image.ok_or(OpError::NoImage)?;
@@ -618,7 +624,7 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
                 p,
                 p.colour_of(index),
                 kind,
-                n,
+                (n, sampling),
                 (metric, tolerance),
                 &p.datasets[index].zones,
             )?;
@@ -1641,9 +1647,9 @@ mod tests {
             json!({"op": "move_point", "dataset": 0, "point": 1, "px": 1.0, "py": 2.0}),
             json!({"op": "remove_point", "dataset": "OH", "point": 4}),
             json!({"op": "set_metadata", "fields": {"page": 3.0, "paper": "P", "snap_x": [1.0, 2.0], "note": null, "source": "main"}}),
-            json!({"op": "auto_trace", "dataset": "OH", "kind": "markers", "n": null, "metric": null, "tolerance": null, "replace": false}),
-            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": 40, "metric": "rgb", "tolerance": 55.5, "replace": true}),
-            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": null, "metric": "delta_e", "tolerance": null, "replace": false}),
+            json!({"op": "auto_trace", "dataset": "OH", "kind": "markers", "n": null, "metric": null, "tolerance": null, "replace": false, "sampling": "along_curve"}),
+            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": 40, "metric": "rgb", "tolerance": 55.5, "replace": true, "sampling": "even_x"}),
+            json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": null, "metric": "delta_e", "tolerance": null, "replace": false, "sampling": "along_curve"}),
             json!({"op": "set_trace_settings", "dataset": "OH", "metric": "delta_e", "tolerance": 12.0}),
             json!({"op": "set_trace_settings", "dataset": 0, "metric": null, "tolerance": 30.0}),
             json!({"op": "add_zone", "dataset": "OH", "mode": "include",
@@ -1660,6 +1666,29 @@ mod tests {
                 serde_json::from_value(case.clone()).unwrap_or_else(|e| panic!("{case}: {e}"));
             assert_eq!(serde_json::to_value(&parsed).unwrap(), case, "{case}");
         }
+    }
+
+    #[test]
+    fn auto_trace_sampling_is_optional_and_defaults_to_along_curve() {
+        let parse = |text: &str| serde_json::from_str::<Operation>(text).unwrap();
+        let Operation::AutoTrace { sampling, .. } =
+            parse(r#"{"op":"auto_trace","dataset":0,"kind":"line"}"#)
+        else {
+            panic!("not an auto_trace");
+        };
+        assert_eq!(sampling, LineSampling::EvenAlongCurve);
+        let Operation::AutoTrace { sampling, .. } =
+            parse(r#"{"op":"auto_trace","dataset":0,"kind":"line","sampling":"even_x"}"#)
+        else {
+            panic!("not an auto_trace");
+        };
+        assert_eq!(sampling, LineSampling::EvenInX);
+        assert!(
+            serde_json::from_str::<Operation>(
+                r#"{"op":"auto_trace","dataset":0,"kind":"line","sampling":"x"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1736,6 +1765,7 @@ mod tests {
             metric: None,
             tolerance: None,
             replace,
+            sampling: LineSampling::default(),
         }
     }
 
@@ -2159,6 +2189,7 @@ mod tests {
             n: None,
             metric: None,
             tolerance: Some(-3.0),
+            sampling: LineSampling::default(),
             replace: false,
         };
         let e = apply_with_image(&mut h, bad, Some(&img)).unwrap_err();
