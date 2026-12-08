@@ -1,5 +1,5 @@
 ---
-status: grilled
+status: planned
 scope: project
 created: 2026-12-08
 reviews: 0
@@ -56,15 +56,26 @@ Using digiplot on a paper with several figures is slow, and Auto-trace is hard t
 
 - Is there a limit on the number of open tabs, and what happens when the tabs don't fit: the strip scrolls, or a menu lists them?
 
+## Plan
+
+1. **Layout**: the Metadata panel is hidden by default behind View ▸ Metadata, and the choice is remembered. A toolbar under the menu bar holds compact Loupe controls (Off/2×/4×/8×, always on), and the side panel loses its Loupe group.
+2. **Perceptual colour match**: Auto-trace matches colours by CIELAB ΔE, so a curve drawn in close shades traces fully. Each Dataset has a tolerance slider saved in the Project. Settings ▸ Auto-trace sets the default tolerance, kind and N. The MCP docs and tests describe `tolerance` as ΔE.
+3. **Trace zones in the core**: each Dataset's include and exclude zones are stored in the Project. Auto-trace follows the include/exclude rule in headless, live and GUI modes. An agent can set or clear zones as an undoable Operation. Projects saved without zones still load.
+4. **Trace zone painting**: a brush and an eraser of adjustable size. The active Dataset's zones show as transparent green and red. Painting is undoable and Trace uses the result.
+5. **Tabs**: several Projects in one window. A `+` button opens a Start page. Each tab has its own undo and dirty mark. Closing a tab or quitting asks about each unsaved Project. The last open tabs come back after a restart.
+6. **Live mode addressed by Project**: agents list the open tabs and send Operations to a named Project, including a tab in the background. The Control protocol, the MCP tools, `docs/mcp.md` and the stdio tests are updated.
+7. **Paste and drop**: Ctrl+V creates a `pasted-<timestamp>` Project. Dropped PNG/JPEG files and `.digiplot` folders open in new tabs, or fill an empty Start page. A Project already open switches to its tab. This milestone starts by checking that Slint's file drops and clipboard images work on Windows.
+
 ## Risks
 
 - **One Project per window**: the GUI assumes it throughout (`main.rs`, `state.rs`, the Live control in `control.rs`). Moving to many Projects per window is the largest refactor of this Idea.
 - **Addressed Operations**: naming the Project in each Operation changes the Control protocol and the MCP tools, so `docs/mcp.md` and the stdio tests (`mcp_stdio.rs`) must change with it.
 - **Trace zone storage**: zones are a new kind of data in the Project folder. A pixel mask per Dataset can be large, so the format matters (a PNG per Dataset, or run-length encoding in `project.json`). A Project saved without zones must still load.
 - **ΔE changes the tolerance scale**: an agent's `tolerance` (RGB distance, 0 to about 441, default 60) gets a new meaning (ΔE, about 0 to 100). That needs either a migration or a clearly documented break. Error messages and tests that mention "tolerance 60" change too.
-- **Slint support**: clipboard images and OS file drops may not be supported out of the box and may need a platform crate. This has to be checked before planning.
+- **Slint support**: Slint 1.19.1 (the version in use) has a `DataTransfer` type that carries images and file paths, and a drag-and-drop item. It is not yet confirmed that Windows file drops and clipboard images reach the app through the winit backend. If they don't, milestone 7 needs a platform crate.
 - **Restored tabs vs the file-changed check**: a Project reopened at start may also be open in another window or edited by an agent. That collides with the existing check for a `project.json` changed by another program.
 
 ## Changelog
 
 - 2026-12-08 — grill
+- 2026-12-08 — plan
