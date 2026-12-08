@@ -237,6 +237,30 @@
         "ticket": "07-project-panel-tree",
         "commit": "5d31ec3"
       }
+    },
+    {
+      "at": "2026-12-08T18:13:55.426Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-figure-management-and-shared-metadata-ui.md",
+        "03-implement/08-figure-management-and-shared-metadata-ui/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-figure-management-and-shared-metadata-ui"
+      }
+    },
+    {
+      "at": "2026-12-08T18:36:48.068Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/08-figure-management-and-shared-metadata-ui/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-figure-management-and-shared-metadata-ui",
+        "commit": "3420961"
+      }
     }
   ],
   "current_phase": "ship",
