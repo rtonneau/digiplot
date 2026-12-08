@@ -285,6 +285,30 @@
         "ticket": "09-shared-origin",
         "commit": "fa29433"
       }
+    },
+    {
+      "at": "2026-12-08T18:49:43.718Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/10-drafts.md",
+        "03-implement/10-drafts/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "10-drafts"
+      }
+    },
+    {
+      "at": "2026-12-08T19:39:15.873Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/10-drafts/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "10-drafts",
+        "commit": "5ceb8f2"
+      }
     }
   ],
   "current_phase": "ship",
