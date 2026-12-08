@@ -5,8 +5,10 @@
 //! returns candidates and never sets the Calibration.
 //!
 //! The method is deliberately plain. A pixel is dark when its luminance (over white, so a
-//! transparent pixel is white) is under [`DARK_LUMINANCE`]: black and coloured strokes pass, light
-//! grey gridlines do not. A row (or column) is a line candidate when its longest dark run, gaps of
+//! transparent pixel is white) is under [`DARK_LUMINANCE`] and it is near-neutral (its channels
+//! differ by at most `MAX_NEUTRAL_SPREAD`): black and dark grey strokes pass, light grey gridlines
+//! do not, and neither does a dark coloured curve (a dark green or navy line), which would
+//! otherwise pass for an axis and cut the auto-trace search area. A row (or column) is a line candidate when its longest dark run, gaps of
 //! up to two pixels bridged, is long enough; adjacent such rows form a band, the thickness of the
 //! line. The x axis is the longest band in the lower half of the region (the lowest if several
 //! tie, as in a box frame) and the y axis the longest in the left half (the leftmost). A top or
@@ -33,6 +35,9 @@ use crate::project::CropRegion;
 
 /// A pixel is dark when its luminance over white is under this (0 black, 255 white).
 pub const DARK_LUMINANCE: f64 = 160.0;
+/// Most spread between a pixel's channels (over white) for it to count as an axis pixel: axes
+/// are black or grey, while a dark coloured stroke (a green or navy curve) is a curve.
+const MAX_NEUTRAL_SPREAD: f64 = 60.0;
 /// Shortest axis line, in pixels, whatever the region size.
 const MIN_LINE_PX: usize = 20;
 /// Shortest axis line, as a share of the region side it runs along.
@@ -203,7 +208,11 @@ impl Mask {
                 let luma = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
                 // Over white: a transparent pixel is white.
                 let shown = 255.0 - f64::from(a) / 255.0 * (255.0 - luma);
-                dark.push(shown < DARK_LUMINANCE);
+                let over_white =
+                    [r, g, b].map(|c| 255.0 - f64::from(a) / 255.0 * (255.0 - f64::from(c)));
+                let spread = over_white.iter().copied().fold(f64::MIN, f64::max)
+                    - over_white.iter().copied().fold(f64::MAX, f64::min);
+                dark.push(shown < DARK_LUMINANCE && spread <= MAX_NEUTRAL_SPREAD);
             }
         }
         Self {
@@ -695,6 +704,33 @@ mod tests {
         assert_ticks(&d.y_ticks, &LINEAR_Y, 0.6);
         assert_eq!(d.top_frame, None);
         assert_eq!(d.right_frame, None);
+    }
+
+    #[test]
+    fn a_dark_coloured_curve_is_not_an_axis() {
+        // A light-grey frame (too light to be an axis) around a dark-green pulse: a long
+        // vertical rise and a long flat baseline, which must not pass for the y and x axes.
+        let mut img = RgbaImage::from_pixel(500, 400, WHITE);
+        let frame = Rgba([180, 180, 180, 255]);
+        rect(&mut img, 80, 30, 81, 317, frame);
+        rect(&mut img, 80, 316, 481, 317, frame);
+        let green = Rgba([8, 119, 11, 255]);
+        rect(&mut img, 100, 50, 103, 295, green);
+        rect(&mut img, 100, 50, 190, 53, green);
+        rect(&mut img, 190, 50, 193, 295, green);
+        rect(&mut img, 190, 292, 460, 295, green);
+        let d = detect_axes(&img, None);
+        assert_eq!(d.x_axis, None);
+        assert_eq!(d.y_axis, None);
+        // The same shapes in black are axes.
+        let mut black = img;
+        for p in black.pixels_mut() {
+            if *p == green {
+                *p = BLACK;
+            }
+        }
+        let d = detect_axes(&black, None);
+        assert!(d.x_axis.is_some() && d.y_axis.is_some());
     }
 
     #[test]
