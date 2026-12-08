@@ -162,6 +162,30 @@
         "ticket": "04-trace-zones-core",
         "commit": "72a4e54"
       }
+    },
+    {
+      "at": "2026-12-08T09:05:08.108Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-trace-zone-painting.md",
+        "03-implement/05-trace-zone-painting/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-trace-zone-painting"
+      }
+    },
+    {
+      "at": "2026-12-08T09:12:53.092Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-trace-zone-painting/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-trace-zone-painting",
+        "commit": "86239fa"
+      }
     }
   ],
   "current_phase": "ship",
