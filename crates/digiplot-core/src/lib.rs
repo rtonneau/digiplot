@@ -30,7 +30,10 @@ pub mod overlay;
 pub mod project;
 pub mod trace;
 
-pub use agent_view::{AgentViewError, AgentViewInfo, DEFAULT_MAX_SIZE, render_agent_view};
+pub use agent_view::{
+    AgentViewError, AgentViewInfo, DEFAULT_MAX_SIZE, render_agent_view,
+    render_agent_view_with_zones,
+};
 pub use axes::{AxisLine, DARK_LUMINANCE, DetectedAxes, detect_axes, nearest_tick};
 pub use calibration::{
     AxisScale, Calibration, CalibrationError, CalibrationPoint, CalibrationSlot,
@@ -52,10 +55,13 @@ pub use ops::{
     Operation, PointState, ProjectState, apply, apply_with_image,
 };
 pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
-pub use project::{CropRegion, Dataset, Point, Project, ProjectError};
+pub use project::{
+    CropRegion, Dataset, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
+};
 pub use trace::{
     ColourMetric, DEFAULT_DELTA_E_TOLERANCE, DEFAULT_POINTS, DEFAULT_RGB_TOLERANCE, MAX_POINTS,
-    TraceError, TraceKind, TraceResult, auto_trace, delta_e, srgb_to_lab,
+    TraceError, TraceKind, TraceResult, ZoneCell, ZoneMask, auto_trace, auto_trace_with_zones,
+    delta_e, rasterise_zones, srgb_to_lab,
 };
 
 /// The crate version, as built.

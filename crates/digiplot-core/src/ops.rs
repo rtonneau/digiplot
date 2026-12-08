@@ -20,6 +20,9 @@
 //! {"op": "set_metadata", "fields": {"paper": "Doe2020", "page": 7, "snap_x": [1, 10, 100]}}
 //! {"op": "auto_trace", "dataset": "OH", "kind": "line", "n": 40, "metric": "rgb", "tolerance": 60, "replace": true}
 //! {"op": "set_trace_settings", "dataset": "OH", "metric": "delta_e", "tolerance": 12}
+//! {"op": "add_zone", "dataset": "OH", "mode": "include",
+//!  "shape": {"kind": "rect", "x": 100, "y": 120, "width": 300, "height": 200}}
+//! {"op": "clear_zones", "dataset": "OH"}
 //! ```
 
 use std::collections::BTreeMap;
@@ -34,8 +37,8 @@ use crate::calibration::{
 use crate::colours::{format_hex, parse_hex};
 use crate::history::History;
 use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
-use crate::project::{CropRegion, Point, Project, ProjectError};
-use crate::trace::{ColourMetric, TraceError, TraceKind, auto_trace};
+use crate::project::{CropRegion, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp};
+use crate::trace::{ColourMetric, TraceError, TraceKind, auto_trace_with_zones};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +211,22 @@ pub enum Operation {
         dataset: DatasetRef,
         metric: Option<ColourMetric>,
         tolerance: Option<f64>,
+    },
+    /// Add a Trace zone stamp to a Dataset (full-image pixels). `mode` is `include` (Auto-trace
+    /// searches only included pixels, once any is included), `exclude` (never searched, even
+    /// over an include) or `erase` (clears what earlier stamps did there). `shape` is
+    /// `{"kind": "rect", "x", "y", "width", "height"}` (`x`, `y` the top-left corner),
+    /// `{"kind": "circle", "cx", "cy", "radius"}` or
+    /// `{"kind": "stroke", "points": [{"px", "py"}, ...], "radius"}` (a brush stroke along the
+    /// polyline). Stamps apply in order, a later one replacing an earlier one where they overlap.
+    AddZone {
+        dataset: DatasetRef,
+        mode: ZoneMode,
+        shape: ZoneShape,
+    },
+    /// Remove all Trace zone stamps of a Dataset.
+    ClearZones {
+        dataset: DatasetRef,
     },
 }
 
@@ -594,13 +613,25 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
                 });
             }
             let (metric, tolerance) = p.datasets[index].trace_settings(metric, tolerance);
-            let traced = auto_trace(image, p, p.colour_of(index), kind, n, metric, tolerance)?;
+            let traced = auto_trace_with_zones(
+                image,
+                p,
+                p.colour_of(index),
+                kind,
+                n,
+                (metric, tolerance),
+                &p.datasets[index].zones,
+            )?;
             let mut message = format!(
                 "dataset {index} `{}`: {} (colour metric {}, tolerance {tolerance})",
                 p.datasets[index].name,
                 traced.describe(),
                 metric.name()
             );
+            let zones = p.datasets[index].zones.len();
+            if zones > 0 {
+                message.push_str(&format!("; limited by its {zones} trace zone stamps"));
+            }
             if existing > 0 {
                 message.push_str(&format!("; replaced its {existing} earlier points"));
             }
@@ -636,6 +667,52 @@ fn run(p: &mut Project, op: Operation, image: Option<&RgbaImage>) -> Result<OpOu
                 ),
             ))
         }
+        Operation::AddZone {
+            dataset,
+            mode,
+            shape,
+        } => {
+            let index = resolve(p, &dataset)?;
+            let what = describe_zone(&shape);
+            let count = p.add_zone(index, ZoneStamp { mode, shape })?;
+            Ok(on_dataset(
+                index,
+                format!(
+                    "dataset {index} `{}`: added {} zone {what}; it now has {count} zone stamps",
+                    p.datasets[index].name,
+                    mode.name()
+                ),
+            ))
+        }
+        Operation::ClearZones { dataset } => {
+            let index = resolve(p, &dataset)?;
+            let removed = p.clear_zones(index)?;
+            Ok(on_dataset(
+                index,
+                format!(
+                    "dataset {index} `{}`: removed its {removed} zone stamps",
+                    p.datasets[index].name
+                ),
+            ))
+        }
+    }
+}
+
+/// A shape in a few words, for a message.
+fn describe_zone(shape: &ZoneShape) -> String {
+    match shape {
+        ZoneShape::Rect {
+            x,
+            y,
+            width,
+            height,
+        } => format!("rectangle at ({x}, {y}), {width} wide, {height} high"),
+        ZoneShape::Circle { cx, cy, radius } => {
+            format!("circle at ({cx}, {cy}), radius {radius}")
+        }
+        ZoneShape::Stroke { points, radius } => {
+            format!("stroke of {} points, radius {radius}", points.len())
+        }
     }
 }
 
@@ -658,7 +735,7 @@ fn cal_error(slot: Option<CalibrationSlot>, error: CalibrationError) -> OpError 
 }
 
 /// The index of the referenced Dataset, or an error naming the Datasets there are.
-fn resolve(p: &Project, wanted: &DatasetRef) -> Result<usize, OpError> {
+pub(crate) fn resolve(p: &Project, wanted: &DatasetRef) -> Result<usize, OpError> {
     let found = match wanted {
         DatasetRef::Index(i) => (*i < p.datasets.len()).then_some(*i),
         DatasetRef::Name(n) => p.datasets.iter().position(|d| d.name == n.trim()),
@@ -771,6 +848,14 @@ pub struct DatasetState {
     /// Display colour, `#rrggbb`.
     pub colour: String,
     pub points: Vec<PointState>,
+    /// How many Trace zone stamps the Dataset has (none: Auto-trace searches the whole Crop
+    /// region).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub zone_stamps: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// One Point: its pixel position and, when the Calibration is complete, its data value.
@@ -809,6 +894,7 @@ impl ProjectState {
                         }
                     })
                     .collect(),
+                zone_stamps: d.zones.len(),
             })
             .collect();
         Self {
@@ -1560,6 +1646,14 @@ mod tests {
             json!({"op": "auto_trace", "dataset": 1, "kind": "line", "n": null, "metric": "delta_e", "tolerance": null, "replace": false}),
             json!({"op": "set_trace_settings", "dataset": "OH", "metric": "delta_e", "tolerance": 12.0}),
             json!({"op": "set_trace_settings", "dataset": 0, "metric": null, "tolerance": 30.0}),
+            json!({"op": "add_zone", "dataset": "OH", "mode": "include",
+                   "shape": {"kind": "rect", "x": 10.0, "y": 20.0, "width": 30.0, "height": 40.0}}),
+            json!({"op": "add_zone", "dataset": 1, "mode": "exclude",
+                   "shape": {"kind": "circle", "cx": 5.5, "cy": 6.0, "radius": 7.0}}),
+            json!({"op": "add_zone", "dataset": 0, "mode": "erase",
+                   "shape": {"kind": "stroke", "radius": 4.0,
+                             "points": [{"px": 1.0, "py": 2.0}, {"px": 3.0, "py": 4.0}]}}),
+            json!({"op": "clear_zones", "dataset": "OH"}),
         ];
         for case in cases {
             let parsed: Operation =
@@ -1599,6 +1693,18 @@ mod tests {
         );
         let e = bad(r#"{"op":"auto_trace","dataset":0}"#);
         assert!(e.contains("missing field `kind`"), "{e}");
+        let e = bad(r#"{"op":"add_zone","dataset":0,"mode":"paint","shape":{"kind":"rect"}}"#);
+        assert!(
+            e.contains("unknown variant `paint`") && e.contains("include"),
+            "{e}"
+        );
+        let e = bad(r#"{"op":"add_zone","dataset":0,"mode":"include","shape":{"kind":"star"}}"#);
+        assert!(
+            e.contains("unknown variant `star`") && e.contains("stroke"),
+            "{e}"
+        );
+        let e = bad(r#"{"op":"add_zone","dataset":0,"mode":"include"}"#);
+        assert!(e.contains("missing field `shape`"), "{e}");
     }
 
     /// 400 x 500 white image with a red line (3 px thick) along the calibrated diagonal of
@@ -1834,6 +1940,146 @@ mod tests {
         );
         // An explicit tolerance wins over the stored one.
         assert!(trace(&mut h, json!({"tolerance": 80})).is_err());
+    }
+
+    fn add_zone_json(
+        dataset: serde_json::Value,
+        mode: &str,
+        shape: serde_json::Value,
+    ) -> Operation {
+        op(json!({"op": "add_zone", "dataset": dataset, "mode": mode, "shape": shape}))
+    }
+
+    #[test]
+    fn zone_stamps_are_added_in_order_and_cleared_each_in_one_undo_step() {
+        let mut h = with_dataset();
+        let o = one_step(
+            &mut h,
+            add_zone_json(
+                json!("OH"),
+                "include",
+                json!({"kind": "rect", "x": 100, "y": 200, "width": 50, "height": 80}),
+            ),
+        );
+        assert_eq!(o.dataset, Some(0));
+        assert!(
+            o.message.contains("include") && o.message.contains("1 zone stamps"),
+            "{o:?}"
+        );
+        run_json(
+            &mut h,
+            json!({"op": "add_zone", "dataset": 0, "mode": "exclude",
+                   "shape": {"kind": "circle", "cx": 120, "cy": 250, "radius": 9}}),
+        );
+        one_step(
+            &mut h,
+            add_zone_json(
+                json!(0),
+                "erase",
+                json!({"kind": "stroke", "points": [{"px": 1, "py": 2}], "radius": 3}),
+            ),
+        );
+        let zones = &h.project().datasets[0].zones;
+        assert_eq!(
+            zones.iter().map(|z| z.mode).collect::<Vec<_>>(),
+            [ZoneMode::Include, ZoneMode::Exclude, ZoneMode::Erase]
+        );
+        assert_eq!(ProjectState::of(&h).datasets[0].zone_stamps, 3);
+
+        let o = one_step(&mut h, op(json!({"op": "clear_zones", "dataset": "OH"})));
+        assert!(o.message.contains("3 zone stamps"), "{o:?}");
+        assert!(h.project().datasets[0].zones.is_empty());
+        // Nothing left to clear: no change, no undo step.
+        let steps = depth(&h);
+        let o = apply(&mut h, op(json!({"op": "clear_zones", "dataset": 0}))).unwrap();
+        assert!(!o.changed && o.message.starts_with("no change"), "{o:?}");
+        assert_eq!(depth(&h), steps);
+        // The state of a dataset without zones does not mention them.
+        let state = serde_json::to_value(ProjectState::of(&h)).unwrap();
+        assert!(state["datasets"][0].get("zone_stamps").is_none(), "{state}");
+    }
+
+    #[test]
+    fn bad_zones_and_datasets_are_refused_and_change_nothing() {
+        let mut h = with_dataset();
+        for shape in [
+            json!({"kind": "rect", "x": 1, "y": 1, "width": 0, "height": 5}),
+            json!({"kind": "circle", "cx": 1, "cy": 1, "radius": -2}),
+            json!({"kind": "stroke", "points": [], "radius": 2}),
+            json!({"kind": "stroke", "points": [{"px": 1, "py": 1}], "radius": 0}),
+        ] {
+            let e = refused(&mut h, add_zone_json(json!(0), "include", shape));
+            assert!(
+                matches!(e, OpError::Project(ProjectError::BadZone(_))),
+                "{e}"
+            );
+        }
+        let e = refused(
+            &mut h,
+            add_zone_json(
+                json!(7),
+                "include",
+                json!({"kind": "circle", "cx": 1, "cy": 1, "radius": 2}),
+            ),
+        );
+        assert!(matches!(e, OpError::NoSuchDataset { .. }), "{e}");
+        let e = refused(&mut h, op(json!({"op": "clear_zones", "dataset": "nope"})));
+        assert!(matches!(e, OpError::NoSuchDataset { .. }), "{e}");
+    }
+
+    #[test]
+    fn auto_trace_searches_only_the_datasets_own_zones() {
+        let img = red_line_image();
+        let mut h = with_dataset();
+        run_json(&mut h, json!({"op": "add_dataset", "name": "other"}));
+        for d in 0..2 {
+            run_json(
+                &mut h,
+                json!({"op": "recolour_dataset", "dataset": d, "colour": [230, 25, 75]}),
+            );
+        }
+        // The line runs over px 120..280. Include px 100..200 for OH only.
+        run_json(
+            &mut h,
+            json!({"op": "add_zone", "dataset": "OH", "mode": "include",
+                   "shape": {"kind": "rect", "x": 100, "y": 0, "width": 100, "height": 500}}),
+        );
+        let trace = |h: &mut History, dataset: usize| {
+            let mut o = auto_trace_op(dataset, TraceKind::Line, true);
+            if let Operation::AutoTrace { n, .. } = &mut o {
+                *n = Some(8);
+            }
+            apply_with_image(h, o, Some(&img)).unwrap()
+        };
+        let o = trace(&mut h, 0);
+        assert!(o.message.contains("1 trace zone stamps"), "{}", o.message);
+        let xs = |h: &History, d: usize| -> Vec<f64> {
+            h.project().datasets[d]
+                .points
+                .iter()
+                .map(|p| p.px)
+                .collect()
+        };
+        assert_eq!(xs(&h, 0).len(), 8);
+        assert!(
+            xs(&h, 0).iter().all(|x| (119.0..=201.0).contains(x)),
+            "{:?}",
+            xs(&h, 0)
+        );
+        // The other dataset has no zones: the whole line.
+        let o = trace(&mut h, 1);
+        assert!(!o.message.contains("zone"), "{}", o.message);
+        let far = xs(&h, 1).iter().cloned().fold(f64::MIN, f64::max);
+        assert!(far > 270.0, "{far}");
+        // An exclude over the first half cuts it the other way.
+        run_json(&mut h, json!({"op": "clear_zones", "dataset": 0}));
+        run_json(
+            &mut h,
+            json!({"op": "add_zone", "dataset": 0, "mode": "exclude",
+                   "shape": {"kind": "rect", "x": 0, "y": 0, "width": 200, "height": 500}}),
+        );
+        trace(&mut h, 0);
+        assert!(xs(&h, 0).iter().all(|x| *x >= 199.0), "{:?}", xs(&h, 0));
     }
 
     #[test]

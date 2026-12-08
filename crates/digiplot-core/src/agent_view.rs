@@ -6,13 +6,15 @@
 //! Grid lines sit at multiples of a "nice" step (1, 2, 5, 10, 20, 50, ...) in full-image pixel
 //! coordinates, on the left edge of the pixel they name, and are labelled with that coordinate:
 //! x labels along the top edge, y labels along the left edge. The marks are drawn by the same
-//! code as the Overlay's.
+//! code as the Overlay's. The Trace zones of one Dataset, when asked for, are tinted on the
+//! picture: include green, exclude red, translucent.
 
 use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::overlay::{draw_marks, draw_text, text_width};
 use crate::project::{CropRegion, Project};
+use crate::trace::{ZoneCell, rasterise_zones};
 
 /// Default cap on the long side of the output, in pixels (fits a vision model).
 pub const DEFAULT_MAX_SIZE: u32 = 1568;
@@ -23,6 +25,10 @@ const MIN_GRID_SPACING: f64 = 90.0;
 const GRID_COLOUR: [u8; 3] = [255, 0, 255];
 /// Weight of a grid line over the picture, out of 255.
 const GRID_ALPHA: u32 = 140;
+/// Colours of the Trace zones, and the weight of their tint over the picture, out of 255.
+const INCLUDE_COLOUR: [u8; 3] = [0, 200, 0];
+const EXCLUDE_COLOUR: [u8; 3] = [230, 0, 0];
+const ZONE_ALPHA: u32 = 90;
 
 /// What the Agent view shows, and how: returned with the image.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +84,19 @@ pub fn render_agent_view(
     zoom: Option<f64>,
     max_size: Option<u32>,
 ) -> Result<(RgbaImage, AgentViewInfo), AgentViewError> {
+    render_agent_view_with_zones(project, image, region, zoom, max_size, None)
+}
+
+/// Like [`render_agent_view`], also tinting the Trace zones of the Dataset at index `zones_of`
+/// (include green, exclude red, translucent; none if the index is out of range).
+pub fn render_agent_view_with_zones(
+    project: &Project,
+    image: &RgbaImage,
+    region: Option<CropRegion>,
+    zoom: Option<f64>,
+    max_size: Option<u32>,
+    zones_of: Option<usize>,
+) -> Result<(RgbaImage, AgentViewInfo), AgentViewError> {
     let max_size = max_size.unwrap_or(DEFAULT_MAX_SIZE);
     if max_size == 0 || zoom.is_some_and(|z| !(z.is_finite() && z > 0.0)) {
         return Err(AgentViewError::BadScale);
@@ -104,10 +123,36 @@ pub fn render_agent_view(
     let mut out = RgbaImage::new(ow, oh);
     let src = |o: u32, n: u32| ((f64::from(o) / scale).floor() as u32).min(n - 1);
     let xs: Vec<u32> = (0..ow).map(|o| x0 + src(o, rw)).collect();
+    let zones = zones_of
+        .and_then(|d| project.datasets.get(d))
+        .filter(|d| !d.zones.is_empty())
+        .map(|d| {
+            let shown = CropRegion {
+                x: f64::from(x0),
+                y: f64::from(y0),
+                width: f64::from(rw),
+                height: f64::from(rh),
+            };
+            rasterise_zones(&d.zones, Some(shown), image.width(), image.height())
+        });
     for oy in 0..oh {
         let sy = y0 + src(oy, rh);
         for (ox, &sx) in xs.iter().enumerate() {
-            out.put_pixel(ox as u32, oy, *image.get_pixel(sx, sy));
+            let mut pixel = *image.get_pixel(sx, sy);
+            if let Some(mask) = &zones {
+                let tint = match mask.cell(sx as usize, sy as usize) {
+                    ZoneCell::Open => None,
+                    ZoneCell::Include => Some(INCLUDE_COLOUR),
+                    ZoneCell::Exclude => Some(EXCLUDE_COLOUR),
+                };
+                if let Some(tint) = tint {
+                    for (c, t) in pixel.0.iter_mut().zip(tint) {
+                        let mix = u32::from(*c) * (255 - ZONE_ALPHA) + u32::from(t) * ZONE_ALPHA;
+                        *c = (mix / 255) as u8;
+                    }
+                }
+            }
+            out.put_pixel(ox as u32, oy, pixel);
         }
     }
 
@@ -375,6 +420,67 @@ mod tests {
         // A Point outside the region draws nothing and does not panic.
         p.add_point(a, 5000.0, -5000.0).unwrap();
         render_agent_view(&p, &img, region(100.0, 50.0, 100.0, 100.0), Some(3.0), None).unwrap();
+    }
+
+    #[test]
+    fn trace_zones_of_the_asked_dataset_are_tinted_green_and_red() {
+        use crate::project::{ZoneMode, ZoneShape, ZoneStamp};
+        let img = grey(100, 80);
+        let mut p = Project::new("x");
+        let a = p.add_dataset("a").unwrap();
+        let b = p.add_dataset("b").unwrap();
+        let rect = |mode, x, w| ZoneStamp {
+            mode,
+            shape: ZoneShape::Rect {
+                x,
+                y: 0.0,
+                width: w,
+                height: 80.0,
+            },
+        };
+        // Dataset a: include x 10..40, then exclude x 30..60 over it, erase x 50..60.
+        p.add_zone(a, rect(ZoneMode::Include, 10.0, 30.0)).unwrap();
+        p.add_zone(a, rect(ZoneMode::Exclude, 30.0, 30.0)).unwrap();
+        p.add_zone(a, rect(ZoneMode::Erase, 50.0, 10.0)).unwrap();
+        p.add_zone(b, rect(ZoneMode::Include, 70.0, 20.0)).unwrap();
+        let region = region(0.0, 0.0, 100.0, 80.0);
+        let view = |zones_of| {
+            render_agent_view_with_zones(&p, &img, region, Some(1.0), None, zones_of)
+                .unwrap()
+                .0
+        };
+        let (plain, shown) = (view(None), view(Some(a)));
+        // Pick pixels clear of the grid lines (multiples of 100 at this scale).
+        let at = |img: &RgbaImage, x, y| img.get_pixel(x, y).0;
+        assert_eq!(at(&plain, 20, 40), [200, 200, 200, 255]);
+        let green = at(&shown, 20, 40);
+        assert!(green[1] > green[0] && green[1] > green[2], "{green:?}");
+        assert!(green[3] == 255, "tinted, not replaced: {green:?}");
+        let red = at(&shown, 35, 40);
+        assert!(red[0] > red[1] && red[0] > red[2], "{red:?}");
+        let red = at(&shown, 45, 40);
+        assert!(red[0] > red[1] && red[0] > red[2], "{red:?}");
+        // Erased, outside every stamp, and another dataset's zone: left alone.
+        for x in [5, 55, 80] {
+            assert_eq!(at(&shown, x, 40), at(&plain, x, 40), "x {x}");
+        }
+        // The other dataset's zones show for it only; none given, none drawn; an unknown index
+        // is quietly nothing.
+        assert_ne!(at(&view(Some(b)), 80, 40), at(&plain, 80, 40));
+        assert_eq!(at(&view(Some(b)), 20, 40), at(&plain, 20, 40));
+        assert_eq!(view(Some(9)), plain);
+        // Rendering only part of the image keeps the tint where it belongs.
+        let (part, _) = render_agent_view_with_zones(
+            &p,
+            &img,
+            self::region(25.0, 0.0, 30.0, 30.0),
+            Some(1.0),
+            None,
+            Some(a),
+        )
+        .unwrap();
+        // Output x 5 is image x 30 (included, then excluded from 30): red; output x 1 is x 26.
+        assert!(at(&part, 10, 10)[0] > at(&part, 10, 10)[1]);
     }
 
     #[test]

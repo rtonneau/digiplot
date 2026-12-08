@@ -15,7 +15,7 @@ use base64::Engine as _;
 pub use digiplot_core::control::{Exported, ProjectInfo, Saved, Step, View, ViewRequest};
 use digiplot_core::{
     AxisScale, CalibrationPoint, ColourMetric, ColourSpec, CropRegion, DatasetRef, DetectedAxes,
-    MetaField, MetaValue, OpOutcome, Operation, Point, TraceKind, format_hex,
+    MetaField, MetaValue, OpOutcome, Operation, Point, TraceKind, ZoneMode, ZoneShape, format_hex,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -76,7 +76,8 @@ const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its a
     value from the label (log10 for a log axis). 6. image_colours, then add_dataset per curve \
     with its colour, named as the LiterArthur record text (species, reaction, particle). \
     7. auto_trace (a line, or markers) or add_points by hand; fix with move_point and \
-    remove_point. 8. view again and project_state to check the Points and their values against \
+    remove_point. add_zone (include, exclude) keeps auto_trace off a legend or a neighbouring \
+    curve of the same colour; view with zones_of shows them. 8. view again and project_state to check the Points and their values against \
     the figure. 9. set_metadata (paper, page, figure, source, record_type, x_condition, x_unit, \
     y_unit, note, snap_x). 10. export: writes the Export and the Overlay into the Project folder \
     and returns the `literarthur digitise …` line, which you run yourself (digiplot never runs \
@@ -190,6 +191,10 @@ struct ViewArgs {
     zoom: Option<f64>,
     /// Longest side of the output image in pixels. Default 1568.
     max_size: Option<u32>,
+    /// A dataset (index or exact name) whose trace zones are tinted on the picture: include
+    /// green, exclude red. Default: none are drawn.
+    #[schemars(with = "Option<DatasetSchema>")]
+    zones_of: Option<Value>,
 }
 
 /// Arguments of `detect_axes` and `image_colours`.
@@ -438,6 +443,141 @@ struct SetTraceSettingsArgs {
     tolerance: Option<f64>,
 }
 
+/// What a trace zone stamp does.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ZoneModeArg {
+    /// auto_trace searches only included pixels, once any pixel is included.
+    Include,
+    /// auto_trace never searches these pixels, even where included.
+    Exclude,
+    /// Clears what earlier stamps did here (neither included nor excluded).
+    Erase,
+}
+
+impl From<ZoneModeArg> for ZoneMode {
+    fn from(m: ZoneModeArg) -> Self {
+        match m {
+            ZoneModeArg::Include => Self::Include,
+            ZoneModeArg::Exclude => Self::Exclude,
+            ZoneModeArg::Erase => Self::Erase,
+        }
+    }
+}
+
+/// The shape of a trace zone stamp.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ZoneShapeArg {
+    /// Needs x, y, width, height.
+    Rect,
+    /// Needs cx, cy, radius.
+    Circle,
+    /// A brush stroke: discs of `radius` along the polyline through `points`. Needs points,
+    /// radius.
+    Stroke,
+}
+
+/// Arguments of `add_zone`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AddZoneArgs {
+    /// The dataset: its index (from 0) or its exact name.
+    #[schemars(with = "DatasetSchema")]
+    dataset: Value,
+    /// `include`, `exclude` or `erase`.
+    mode: ZoneModeArg,
+    /// `rect`, `circle` or `stroke`; give only the fields of that shape.
+    shape: ZoneShapeArg,
+    /// rect: left edge, full-image pixels.
+    x: Option<f64>,
+    /// rect: top edge, full-image pixels (y down).
+    y: Option<f64>,
+    /// rect: greater than 0.
+    width: Option<f64>,
+    /// rect: greater than 0.
+    height: Option<f64>,
+    /// circle: centre x, full-image pixels.
+    cx: Option<f64>,
+    /// circle: centre y, full-image pixels (y down).
+    cy: Option<f64>,
+    /// circle and stroke: radius in image pixels, greater than 0.
+    radius: Option<f64>,
+    /// stroke: the centre points of the brush, in pixels (at least one).
+    points: Option<Vec<PointArg>>,
+}
+
+impl AddZoneArgs {
+    /// The shape, with an error naming what is missing or does not belong to it.
+    fn shape(&self) -> Result<ZoneShape, String> {
+        let (name, needs, given): (&str, &[&str], [(&str, bool); 8]) = match self.shape {
+            ZoneShapeArg::Rect => ("rect", &["x", "y", "width", "height"], self.given()),
+            ZoneShapeArg::Circle => ("circle", &["cx", "cy", "radius"], self.given()),
+            ZoneShapeArg::Stroke => ("stroke", &["points", "radius"], self.given()),
+        };
+        let missing: Vec<&str> = needs
+            .iter()
+            .copied()
+            .filter(|n| !given.iter().any(|(g, set)| g == n && *set))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "a `{name}` zone needs {}; missing {}",
+                needs.join(", "),
+                missing.join(", ")
+            ));
+        }
+        let extra: Vec<&str> = given
+            .iter()
+            .filter(|(g, set)| *set && !needs.contains(g))
+            .map(|(g, _)| *g)
+            .collect();
+        if !extra.is_empty() {
+            return Err(format!(
+                "a `{name}` zone takes {}, not {}",
+                needs.join(", "),
+                extra.join(", ")
+            ));
+        }
+        let num = |v: Option<f64>| v.unwrap_or_default();
+        Ok(match self.shape {
+            ZoneShapeArg::Rect => ZoneShape::Rect {
+                x: num(self.x),
+                y: num(self.y),
+                width: num(self.width),
+                height: num(self.height),
+            },
+            ZoneShapeArg::Circle => ZoneShape::Circle {
+                cx: num(self.cx),
+                cy: num(self.cy),
+                radius: num(self.radius),
+            },
+            ZoneShapeArg::Stroke => ZoneShape::Stroke {
+                points: self
+                    .points
+                    .iter()
+                    .flatten()
+                    .map(|p| Point { px: p.px, py: p.py })
+                    .collect(),
+                radius: num(self.radius),
+            },
+        })
+    }
+
+    /// Which shape fields were given.
+    fn given(&self) -> [(&'static str, bool); 8] {
+        [
+            ("x", self.x.is_some()),
+            ("y", self.y.is_some()),
+            ("width", self.width.is_some()),
+            ("height", self.height.is_some()),
+            ("cx", self.cx.is_some()),
+            ("cy", self.cy.is_some()),
+            ("radius", self.radius.is_some()),
+            ("points", self.points.is_some()),
+        ]
+    }
+}
+
 /// Arguments of `set_metadata`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SetMetadataArgs {
@@ -624,7 +764,8 @@ impl DigiplotMcp {
                        image pixel) and the grid step. Grid labels are full-image pixel \
                        coordinates, x along the top and y along the left edge; image pixel = \
                        region x/y + output pixel / scale. Zoom in (region + zoom) to read tick \
-                       labels and to place points precisely.",
+                       labels and to place points precisely. zones_of tints one dataset's trace \
+                       zones: include green, exclude red.",
         annotations(read_only_hint = true)
     )]
     fn view(&self, Parameters(a): Parameters<ViewArgs>) -> Result<CallToolResult, String> {
@@ -632,6 +773,7 @@ impl DigiplotMcp {
             region: region(a.region)?,
             zoom: a.zoom,
             max_size: a.max_size,
+            zones_of: a.zones_of.map(dataset_ref).transpose()?,
         };
         let view = self.exec().view(request)?;
         let data = base64::engine::general_purpose::STANDARD.encode(&view.png);
@@ -843,7 +985,9 @@ impl DigiplotMcp {
                        region and the detected axis frame, clear of the axis lines. A dataset \
                        that has points is refused unless replace is true. One undo step. Check \
                        the result with view; a black curve, or one touching others, may need a \
- Crop region, a lower tolerance or points by hand. Colours are compared by `metric`: `delta_e` (CIELAB, the default; tolerance default 10) or `rgb` (tolerance default 60); tolerance is read in the metric used, which is the explicit one, else the dataset's (set_trace_settings), else delta_e. Note: a tolerance written for the old RGB distance (60) is now a delta E unless metric is `rgb`.",
+ Crop region, a lower tolerance or points by hand. Colours are compared by `metric`: `delta_e` (CIELAB, the default; tolerance default 10) or `rgb` (tolerance default 60); tolerance is read in the metric used, which is the explicit one, else the dataset's (set_trace_settings), else delta_e. Note: a tolerance written for the old RGB distance (60) is now a delta E unless metric is `rgb`. \
+                       The dataset's trace zones (add_zone) narrow the search: only included \
+                       pixels once any is included, never excluded ones.",
         annotations(read_only_hint = false)
     )]
     fn auto_trace(&self, Parameters(a): Parameters<AutoTraceArgs>) -> Result<String, String> {
@@ -869,6 +1013,37 @@ impl DigiplotMcp {
             dataset: dataset_ref(a.dataset)?,
             metric: a.metric.map(Into::into),
             tolerance: a.tolerance,
+        })
+    }
+
+    #[tool(
+        description = "Add a trace zone stamp to a dataset, in pixels of the full image: a rect \
+                       (x, y, width, height), a circle (cx, cy, radius) or a brush stroke \
+                       (points, radius), each include, exclude or erase. auto_trace of that \
+                       dataset then searches only the included pixels once any is included \
+                       (else the whole Crop region), and never an excluded pixel. Stamps apply in \
+                       order, a later one replacing an earlier one where they overlap; erase \
+                       clears what earlier stamps did. Check with view and zones_of. One undo \
+                       step.",
+        annotations(read_only_hint = false)
+    )]
+    fn add_zone(&self, Parameters(a): Parameters<AddZoneArgs>) -> Result<String, String> {
+        let shape = a.shape()?;
+        self.apply(Operation::AddZone {
+            dataset: dataset_ref(a.dataset)?,
+            mode: a.mode.into(),
+            shape,
+        })
+    }
+
+    #[tool(
+        description = "Remove all trace zone stamps of a dataset (by index or exact name), so \
+                       auto_trace searches the whole Crop region again. One undo step.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    fn clear_zones(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
+        self.apply(Operation::ClearZones {
+            dataset: dataset_ref(a.dataset)?,
         })
     }
 
@@ -991,7 +1166,9 @@ mod tests {
             [
                 "add_dataset",
                 "add_points",
+                "add_zone",
                 "auto_trace",
+                "clear_zones",
                 "detect_axes",
                 "export",
                 "image_colours",

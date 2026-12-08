@@ -32,11 +32,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_view::{AgentViewInfo, render_agent_view};
+use crate::agent_view::{AgentViewInfo, render_agent_view_with_zones};
 use crate::axes::DetectedAxes;
 use crate::export::{digitise_command, save_export};
 use crate::history::History;
-use crate::ops::{OpOutcome, Operation, ProjectState};
+use crate::ops::{DatasetRef, OpOutcome, Operation, ProjectState, resolve};
 use crate::overlay::save_overlay;
 use crate::project::{CropRegion, Project};
 
@@ -98,13 +98,15 @@ impl ProjectInfo {
 
 /// What the Agent view should show: `region` in full-image pixels (default: the Crop region,
 /// else the whole image), `zoom` in output pixels per image pixel, `max_size` the cap on the
-/// output's long side.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// output's long side, `zones_of` a Dataset whose Trace zones are tinted on the picture.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewRequest {
     pub region: Option<CropRegion>,
     pub zoom: Option<f64>,
     pub max_size: Option<u32>,
+    #[serde(default)]
+    pub zones_of: Option<DatasetRef>,
 }
 
 /// A rendered Agent view: PNG bytes (base64 text in JSON) and what they show.
@@ -122,12 +124,19 @@ impl View {
         image: &image::RgbaImage,
         request: ViewRequest,
     ) -> Result<Self, String> {
-        let (view, info) = render_agent_view(
+        let zones_of = request
+            .zones_of
+            .as_ref()
+            .map(|d| resolve(project, d))
+            .transpose()
+            .map_err(|e| format!("no view: {e}"))?;
+        let (view, info) = render_agent_view_with_zones(
             project,
             image,
             request.region,
             request.zoom,
             request.max_size,
+            zones_of,
         )
         .map_err(|e| format!("no view: {e}"))?;
         let mut png = Vec::new();

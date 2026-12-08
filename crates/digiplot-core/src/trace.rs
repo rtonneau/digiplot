@@ -28,6 +28,10 @@
 //! straight lines to read the curve at a wanted x; an x the curve does not reach, or one inside a
 //! gap too wide to be a dash, gets no Point, and the caller is told rather than given a guess.
 //!
+//! A Dataset's Trace zones (ADR 0006) narrow the search: [`rasterise_zones`] stamps them in order
+//! over the Crop region, and [`auto_trace_with_zones`] searches only the included pixels when
+//! any pixel is included, and never an excluded one.
+//!
 //! Positions are `f64` pixels in the full source image, y down, the centre of pixel (3, 4) being
 //! (3.5, 4.5), like the rest of the crate.
 
@@ -40,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::axes::detect_axes;
 use crate::calibration::{AxisScale, CalibrationError};
 use crate::colours::format_hex;
-use crate::project::{CropRegion, Point, Project};
+use crate::project::{CropRegion, Point, Project, ZoneMode, ZoneShape, ZoneStamp};
 
 /// Default tolerance of [`ColourMetric::Rgb`]: Euclidean distance in RGB, 0 to about 441.
 pub const DEFAULT_RGB_TOLERANCE: f64 = 60.0;
@@ -346,7 +350,8 @@ fn short(v: f64) -> String {
 /// A pixel matches within `tolerance` of `colour` by `metric` (use
 /// [`ColourMetric::default_tolerance`] for the metric's default; a Dataset's own settings are
 /// [`crate::Dataset::trace_settings`]). `n` (points of a line without snap-x values) defaults to
-/// [`DEFAULT_POINTS`]; it is not used for markers.
+/// [`DEFAULT_POINTS`]; it is not used for markers. The whole search area is used, with no Trace
+/// zones; see [`auto_trace_with_zones`].
 pub fn auto_trace(
     image: &RgbaImage,
     project: &Project,
@@ -355,6 +360,22 @@ pub fn auto_trace(
     n: Option<usize>,
     metric: ColourMetric,
     tolerance: f64,
+) -> Result<TraceResult, TraceError> {
+    auto_trace_with_zones(image, project, colour, kind, n, (metric, tolerance), &[])
+}
+
+/// Like [`auto_trace`], with a Dataset's Trace `zones` (its `zones` field) and its
+/// `(metric, tolerance)` as [`crate::Dataset::trace_settings`] returns them. With no `zones` the
+/// whole search area is used. With zones, [`rasterise_zones`] decides what is searched: only
+/// included pixels if any is included, else everything, and never an excluded pixel.
+pub fn auto_trace_with_zones(
+    image: &RgbaImage,
+    project: &Project,
+    colour: [u8; 3],
+    kind: TraceKind,
+    n: Option<usize>,
+    (metric, tolerance): (ColourMetric, f64),
+    zones: &[ZoneStamp],
 ) -> Result<TraceResult, TraceError> {
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(TraceError::BadTolerance { metric, tolerance });
@@ -370,7 +391,10 @@ pub fn auto_trace(
             .map_err(TraceError::Calibration)?;
     }
     let bounds = search_bounds(image, project.crop)?;
-    let grid = Grid::new(image, bounds, colour, metric, tolerance).ok_or(TraceError::NoRoom)?;
+    let mask = (!zones.is_empty())
+        .then(|| rasterise_zones(zones, project.crop, image.width(), image.height()));
+    let grid = Grid::new(image, bounds, colour, metric, tolerance, mask.as_ref())
+        .ok_or(TraceError::NoRoom)?;
     let nothing = || TraceError::NothingMatched {
         kind,
         colour,
@@ -382,6 +406,181 @@ pub fn auto_trace(
         TraceKind::Line => trace_line(&grid, project, n)?.ok_or_else(nothing),
         TraceKind::Markers => trace_markers(&grid).ok_or_else(nothing),
     }
+}
+
+/// What the Trace zones say about one pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneCell {
+    /// No stamp covers it, or the last one that did was an erase.
+    Open,
+    Include,
+    Exclude,
+}
+
+/// Trace zones rasterised over a region of the image: one [`ZoneCell`] per pixel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneMask {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    cells: Vec<ZoneCell>,
+    any_include: bool,
+}
+
+impl ZoneMask {
+    /// The region covered, as (x, y, width, height) in whole image pixels.
+    pub fn region(&self) -> (usize, usize, usize, usize) {
+        (self.x0, self.y0, self.w, self.h)
+    }
+
+    /// True if any pixel of the region is included.
+    pub fn any_include(&self) -> bool {
+        self.any_include
+    }
+
+    /// The cell of image pixel (`x`, `y`); `Open` outside the region.
+    pub fn cell(&self, x: usize, y: usize) -> ZoneCell {
+        if x < self.x0 || y < self.y0 || x >= self.x0 + self.w || y >= self.y0 + self.h {
+            return ZoneCell::Open;
+        }
+        self.cells[(y - self.y0) * self.w + (x - self.x0)]
+    }
+
+    /// The Auto-trace rule: an excluded pixel is never searched; when any pixel is included,
+    /// only included pixels are; with no include, every pixel not excluded is.
+    pub fn allows(&self, x: usize, y: usize) -> bool {
+        match self.cell(x, y) {
+            ZoneCell::Exclude => false,
+            ZoneCell::Include => true,
+            ZoneCell::Open => !self.any_include,
+        }
+    }
+}
+
+/// Rasterise Trace zone stamps, in order, over the Crop region (else the whole image) of an
+/// image of `width` x `height` pixels. A pixel is covered by a stamp when its centre is inside
+/// the shape (edges included); a later stamp replaces an earlier one where they overlap, and an
+/// erase leaves the pixel `Open`. Stamps are in full-image pixels; the parts outside the region
+/// are dropped.
+pub fn rasterise_zones(
+    zones: &[ZoneStamp],
+    region: Option<CropRegion>,
+    width: u32,
+    height: u32,
+) -> ZoneMask {
+    let (xa, xb, ya, yb) = match region {
+        Some(r) => {
+            let (xa, xb) = pixel_span(r.x, r.x + r.width, width);
+            let (ya, yb) = pixel_span(r.y, r.y + r.height, height);
+            (xa, xb, ya, yb)
+        }
+        None => (0, width as usize, 0, height as usize),
+    };
+    let (w, h) = if xb > xa && yb > ya {
+        (xb - xa, yb - ya)
+    } else {
+        (0, 0)
+    };
+    let mut mask = ZoneMask {
+        x0: xa,
+        y0: ya,
+        w,
+        h,
+        cells: vec![ZoneCell::Open; w * h],
+        any_include: false,
+    };
+    if w == 0 || h == 0 {
+        return mask;
+    }
+    for stamp in zones {
+        let value = match stamp.mode {
+            ZoneMode::Include => ZoneCell::Include,
+            ZoneMode::Exclude => ZoneCell::Exclude,
+            ZoneMode::Erase => ZoneCell::Open,
+        };
+        match &stamp.shape {
+            ZoneShape::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => mask.paint(*x, *y, x + width, y + height, value, |_, _| true),
+            ZoneShape::Circle { cx, cy, radius } => {
+                let (cx, cy, r) = (*cx, *cy, *radius);
+                mask.paint(cx - r, cy - r, cx + r, cy + r, value, |px, py| {
+                    (px - cx).hypot(py - cy) <= r
+                });
+            }
+            ZoneShape::Stroke { points, radius } => {
+                let r = *radius;
+                let mut segment = |a: Point, b: Point| {
+                    mask.paint(
+                        a.px.min(b.px) - r,
+                        a.py.min(b.py) - r,
+                        a.px.max(b.px) + r,
+                        a.py.max(b.py) + r,
+                        value,
+                        |px, py| segment_distance((px, py), (a.px, a.py), (b.px, b.py)) <= r,
+                    );
+                };
+                if let [only] = points.as_slice() {
+                    segment(*only, *only);
+                } else {
+                    for pair in points.windows(2) {
+                        segment(pair[0], pair[1]);
+                    }
+                }
+            }
+        }
+    }
+    mask.any_include = mask.cells.contains(&ZoneCell::Include);
+    mask
+}
+
+impl ZoneMask {
+    /// Set `value` on the pixels of the region whose centre is inside the box `left..=right`,
+    /// `top..=bottom` and passes `inside`.
+    fn paint(
+        &mut self,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        value: ZoneCell,
+        inside: impl Fn(f64, f64) -> bool,
+    ) {
+        let reach = |lo: f64, hi: f64, start: usize, len: usize| {
+            let a = (lo - 0.5).ceil().max(start as f64);
+            let b = ((hi - 0.5).floor() + 1.0).min((start + len) as f64);
+            if b > a {
+                (a as usize, b as usize)
+            } else {
+                (0, 0)
+            }
+        };
+        let (xa, xb) = reach(left, right, self.x0, self.w);
+        let (ya, yb) = reach(top, bottom, self.y0, self.h);
+        for y in ya..yb {
+            for x in xa..xb {
+                if inside(x as f64 + 0.5, y as f64 + 0.5) {
+                    self.cells[(y - self.y0) * self.w + (x - self.x0)] = value;
+                }
+            }
+        }
+    }
+}
+
+/// Distance from `p` to the segment `a`-`b` (a point when they coincide).
+fn segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
 }
 
 /// A rectangle in full-image pixels, as edges.
@@ -459,6 +658,7 @@ impl Grid {
         colour: [u8; 3],
         metric: ColourMetric,
         tolerance: f64,
+        zones: Option<&ZoneMask>,
     ) -> Option<Self> {
         let (xa, xb) = pixel_span(b.left, b.right, image.width());
         let (ya, yb) = pixel_span(b.top, b.bottom, image.height());
@@ -488,7 +688,7 @@ impl Grid {
                         lab_distance(lab, target_lab) <= tolerance
                     }
                 };
-                matched.push(close);
+                matched.push(close && zones.is_none_or(|z| z.allows(x, y)));
             }
         }
         Some(Self {
@@ -1629,5 +1829,324 @@ mod tests {
         let p = project(AxisScale::Linear, &[5.0]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         near(r.points[0].py, wave_y(400.0), 1.0, "py");
+    }
+
+    // ---- Trace zones ----------------------------------------------------------------------
+
+    fn rect(mode: ZoneMode, x: f64, y: f64, width: f64, height: f64) -> ZoneStamp {
+        ZoneStamp {
+            mode,
+            shape: ZoneShape::Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+        }
+    }
+
+    fn circle(mode: ZoneMode, cx: f64, cy: f64, radius: f64) -> ZoneStamp {
+        ZoneStamp {
+            mode,
+            shape: ZoneShape::Circle { cx, cy, radius },
+        }
+    }
+
+    fn brush(mode: ZoneMode, points: &[(f64, f64)], radius: f64) -> ZoneStamp {
+        ZoneStamp {
+            mode,
+            shape: ZoneShape::Stroke {
+                points: points.iter().map(|&(px, py)| Point { px, py }).collect(),
+                radius,
+            },
+        }
+    }
+
+    use ZoneCell::{Exclude, Include, Open};
+
+    fn cells(mask: &ZoneMask, pixels: &[(usize, usize)]) -> Vec<ZoneCell> {
+        pixels.iter().map(|&(x, y)| mask.cell(x, y)).collect()
+    }
+
+    #[test]
+    fn a_rectangle_covers_the_pixels_whose_centre_is_inside_it() {
+        // Pixels 2..=5 across and 1..=2 down have their centres in x 2..6, y 1..3.
+        let m = rasterise_zones(&[rect(ZoneMode::Include, 2.0, 1.0, 4.0, 2.0)], None, 10, 6);
+        assert_eq!(m.region(), (0, 0, 10, 6));
+        assert!(m.any_include());
+        let inside = [(2, 1), (5, 2), (3, 1)];
+        let outside = [(1, 1), (6, 1), (2, 0), (2, 3), (9, 5)];
+        assert_eq!(cells(&m, &inside), vec![Include; 3]);
+        assert_eq!(cells(&m, &outside), vec![Open; 5]);
+        // Edges count: a pixel whose centre is on the edge is covered, one past it is not.
+        let m = rasterise_zones(&[rect(ZoneMode::Include, 0.5, 0.0, 1.9, 1.0)], None, 10, 6);
+        assert_eq!(
+            cells(&m, &[(0, 0), (1, 0), (2, 0)]),
+            vec![Include, Include, Open]
+        );
+    }
+
+    #[test]
+    fn a_circle_and_a_stroke_are_discs_and_capsules() {
+        let m = rasterise_zones(&[circle(ZoneMode::Exclude, 10.0, 10.0, 3.0)], None, 20, 20);
+        // Centre (10.5, 10.5) is 0.7 from the circle's centre; (12, 10) is 2.6; (13, 10) is 3.5.
+        assert_eq!(cells(&m, &[(10, 10), (12, 10), (7, 10)]), vec![Exclude; 3]);
+        assert_eq!(cells(&m, &[(13, 10), (6, 10), (12, 12)]), vec![Open; 3]);
+        assert!(!m.any_include());
+
+        // A stroke along y = 5.5 from x = 3 to 10, radius 1.5: a capsule.
+        let m = rasterise_zones(
+            &[brush(ZoneMode::Include, &[(3.0, 5.5), (10.0, 5.5)], 1.5)],
+            None,
+            20,
+            20,
+        );
+        assert_eq!(
+            cells(&m, &[(3, 5), (6, 4), (6, 6), (10, 5), (11, 5)]),
+            vec![Include; 5]
+        );
+        assert_eq!(cells(&m, &[(6, 3), (6, 7), (12, 5), (0, 5)]), vec![Open; 4]);
+        // One point is a disc; a polyline bends.
+        let m = rasterise_zones(
+            &[brush(ZoneMode::Include, &[(5.0, 5.0)], 2.0)],
+            None,
+            20,
+            20,
+        );
+        assert_eq!(cells(&m, &[(5, 5), (4, 4), (3, 5)]), vec![Include; 3]);
+        assert_eq!(cells(&m, &[(8, 5), (5, 8)]), vec![Open; 2]);
+        let m = rasterise_zones(
+            &[brush(
+                ZoneMode::Include,
+                &[(2.0, 2.0), (10.0, 2.0), (10.0, 10.0)],
+                0.6,
+            )],
+            None,
+            20,
+            20,
+        );
+        assert_eq!(cells(&m, &[(6, 1), (10, 6), (10, 9)]), vec![Include; 3]);
+        assert_eq!(cells(&m, &[(6, 6), (2, 9)]), vec![Open; 2]);
+    }
+
+    #[test]
+    fn a_later_stamp_replaces_an_earlier_one_and_erase_clears() {
+        let big = |mode| rect(mode, 0.0, 0.0, 10.0, 10.0);
+        let small = |mode| rect(mode, 4.0, 4.0, 2.0, 2.0);
+        let probe = [(1, 1), (4, 4), (5, 5)];
+
+        let m = rasterise_zones(
+            &[big(ZoneMode::Include), small(ZoneMode::Exclude)],
+            None,
+            12,
+            12,
+        );
+        assert_eq!(cells(&m, &probe), vec![Include, Exclude, Exclude]);
+        let m = rasterise_zones(
+            &[small(ZoneMode::Exclude), big(ZoneMode::Include)],
+            None,
+            12,
+            12,
+        );
+        assert_eq!(cells(&m, &probe), vec![Include; 3]);
+        let m = rasterise_zones(
+            &[big(ZoneMode::Exclude), small(ZoneMode::Include)],
+            None,
+            12,
+            12,
+        );
+        assert_eq!(cells(&m, &probe), vec![Exclude, Include, Include]);
+        // Erase opens what was included or excluded, and a later stamp can fill it again.
+        let m = rasterise_zones(
+            &[big(ZoneMode::Include), small(ZoneMode::Erase)],
+            None,
+            12,
+            12,
+        );
+        assert_eq!(cells(&m, &probe), vec![Include, Open, Open]);
+        let m = rasterise_zones(
+            &[
+                big(ZoneMode::Exclude),
+                big(ZoneMode::Erase),
+                small(ZoneMode::Include),
+            ],
+            None,
+            12,
+            12,
+        );
+        assert_eq!(cells(&m, &probe), vec![Open, Include, Include]);
+        // Everything included then everything erased leaves no include at all.
+        let m = rasterise_zones(
+            &[big(ZoneMode::Include), big(ZoneMode::Erase)],
+            None,
+            12,
+            12,
+        );
+        assert!(!m.any_include());
+    }
+
+    #[test]
+    fn zones_are_rasterised_over_the_crop_region_only() {
+        let crop = CropRegion::new(4.0, 2.0, 5.0, 3.0).unwrap();
+        let stamps = [rect(ZoneMode::Include, 0.0, 0.0, 100.0, 100.0)];
+        let m = rasterise_zones(&stamps, Some(crop), 20, 10);
+        assert_eq!(m.region(), (4, 2, 5, 3));
+        assert_eq!(cells(&m, &[(4, 2), (8, 4)]), vec![Include; 2]);
+        // Outside the region a pixel reads as open.
+        assert_eq!(cells(&m, &[(3, 2), (9, 2), (4, 5)]), vec![Open; 3]);
+        // A stamp wholly outside the region leaves nothing included.
+        let outside = [rect(ZoneMode::Include, 15.0, 0.0, 4.0, 4.0)];
+        assert!(!rasterise_zones(&outside, Some(crop), 20, 10).any_include());
+        // A crop that misses the image gives an empty mask.
+        let off = CropRegion::new(50.0, 50.0, 5.0, 5.0).unwrap();
+        assert_eq!(rasterise_zones(&stamps, Some(off), 20, 10).region().2, 0);
+    }
+
+    /// Four markers along y = 300 at x = 200, 300, 400 and 500.
+    fn four_markers() -> RgbaImage {
+        let mut img = blank();
+        for cx in [200.0, 300.0, 400.0, 500.0] {
+            disc(&mut img, cx, 300.0, 4.5, RED);
+        }
+        img
+    }
+
+    /// The x of each marker found with these zones (None: the search failed).
+    fn marker_xs(img: &RgbaImage, p: &Project, zones: &[ZoneStamp]) -> Vec<f64> {
+        let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
+        match auto_trace_with_zones(img, p, RED, TraceKind::Markers, None, settings, zones) {
+            Ok(r) => r.points.iter().map(|pt| pt.px.round()).collect(),
+            Err(TraceError::NothingMatched { .. }) => Vec::new(),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A tall box around the markers at the given x values.
+    fn around(mode: ZoneMode, xs: &[f64]) -> ZoneStamp {
+        let (lo, hi) = (xs[0], xs[xs.len() - 1]);
+        rect(mode, lo - 20.0, 200.0, hi - lo + 40.0, 200.0)
+    }
+
+    #[test]
+    fn with_no_include_zone_the_whole_search_area_is_used_less_the_excluded() {
+        let img = four_markers();
+        let p = project(AxisScale::Linear, &[]);
+        let all = vec![200.0, 300.0, 400.0, 500.0];
+        assert_eq!(marker_xs(&img, &p, &[]), all);
+        // No zones at all is the plain auto_trace.
+        let plain = trace(&img, &p, RED, TraceKind::Markers, None).unwrap();
+        assert_eq!(plain.points.len(), 4);
+        // Exclude only: those markers drop out and the rest stay.
+        let ex = [around(ZoneMode::Exclude, &[300.0, 400.0])];
+        assert_eq!(marker_xs(&img, &p, &ex), vec![200.0, 500.0]);
+        // A disc and a stroke exclude too.
+        let ex = [circle(ZoneMode::Exclude, 200.0, 300.0, 10.0)];
+        assert_eq!(marker_xs(&img, &p, &ex), vec![300.0, 400.0, 500.0]);
+        let ex = [brush(
+            ZoneMode::Exclude,
+            &[(380.0, 300.0), (520.0, 300.0)],
+            12.0,
+        )];
+        assert_eq!(marker_xs(&img, &p, &ex), vec![200.0, 300.0]);
+        // Excluding everything leaves nothing to find.
+        let ex = [rect(ZoneMode::Exclude, 0.0, 0.0, 800.0, 600.0)];
+        assert!(marker_xs(&img, &p, &ex).is_empty());
+    }
+
+    #[test]
+    fn with_an_include_zone_only_the_included_is_searched() {
+        let img = four_markers();
+        let p = project(AxisScale::Linear, &[]);
+        let inc = [around(ZoneMode::Include, &[300.0, 400.0])];
+        assert_eq!(marker_xs(&img, &p, &inc), vec![300.0, 400.0]);
+        // Two include zones add up.
+        let inc = [
+            circle(ZoneMode::Include, 200.0, 300.0, 10.0),
+            circle(ZoneMode::Include, 500.0, 300.0, 10.0),
+        ];
+        assert_eq!(marker_xs(&img, &p, &inc), vec![200.0, 500.0]);
+        // An include that holds none of the colour finds nothing, it does not fall back.
+        let inc = [rect(ZoneMode::Include, 220.0, 200.0, 40.0, 200.0)];
+        assert!(marker_xs(&img, &p, &inc).is_empty());
+    }
+
+    #[test]
+    fn an_exclude_zone_wins_over_an_include_zone_whichever_is_stamped_last() {
+        let img = four_markers();
+        let p = project(AxisScale::Linear, &[]);
+        let first_three = around(ZoneMode::Include, &[200.0, 300.0, 400.0]);
+        // The exclude is inside the include and stamped after it.
+        let zones = [
+            first_three.clone(),
+            circle(ZoneMode::Exclude, 300.0, 300.0, 10.0),
+        ];
+        assert_eq!(marker_xs(&img, &p, &zones), vec![200.0, 400.0]);
+        // Stamped before the include, the include replaces it on the overlap (stamp order)...
+        let zones = [
+            circle(ZoneMode::Exclude, 300.0, 300.0, 10.0),
+            first_three.clone(),
+        ];
+        assert_eq!(marker_xs(&img, &p, &zones), vec![200.0, 300.0, 400.0]);
+        // ...while an exclude stamped over the whole include removes the include altogether:
+        // no pixel is included any more, so only the exclusion limits the search.
+        let zones = [
+            first_three,
+            rect(ZoneMode::Exclude, 150.0, 200.0, 300.0, 200.0),
+        ];
+        assert_eq!(marker_xs(&img, &p, &zones), vec![500.0]);
+    }
+
+    #[test]
+    fn an_erased_include_leaves_no_include_so_the_whole_area_is_searched() {
+        let img = four_markers();
+        let p = project(AxisScale::Linear, &[]);
+        let inc = around(ZoneMode::Include, &[300.0, 400.0]);
+        let erase_all = rect(ZoneMode::Erase, 0.0, 0.0, 800.0, 600.0);
+        assert_eq!(
+            marker_xs(&img, &p, &[inc.clone(), erase_all]),
+            vec![200.0, 300.0, 400.0, 500.0]
+        );
+        // Erasing part of it keeps the rest included.
+        let erase_part = circle(ZoneMode::Erase, 300.0, 300.0, 10.0);
+        assert_eq!(marker_xs(&img, &p, &[inc.clone(), erase_part]), vec![400.0]);
+        // Erase also lifts an exclusion.
+        let ex = rect(ZoneMode::Exclude, 0.0, 0.0, 800.0, 600.0);
+        let lift = around(ZoneMode::Erase, &[300.0, 300.0]);
+        assert_eq!(marker_xs(&img, &p, &[ex, lift]), vec![300.0]);
+    }
+
+    #[test]
+    fn zones_outside_the_crop_region_do_not_count_as_includes() {
+        let img = four_markers();
+        let mut p = project(AxisScale::Linear, &[]);
+        p.crop = Some(CropRegion::new(120.0, 150.0, 400.0, 300.0).unwrap());
+        let elsewhere = [rect(ZoneMode::Include, 600.0, 100.0, 80.0, 80.0)];
+        // The only include is off the Crop region: the whole Crop region is searched.
+        assert_eq!(
+            marker_xs(&img, &p, &elsewhere),
+            vec![200.0, 300.0, 400.0, 500.0]
+        );
+    }
+
+    #[test]
+    fn a_line_stays_inside_its_include_zone() {
+        let img = wave_image();
+        let p = project(AxisScale::Linear, &[]);
+        let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
+        let zone = [rect(ZoneMode::Include, 300.0, 0.0, 200.0, 600.0)];
+        let r = auto_trace_with_zones(&img, &p, RED, TraceKind::Line, Some(9), settings, &zone)
+            .unwrap();
+        assert_eq!(r.points.len(), 9);
+        for pt in &r.points {
+            assert!((299.0..=501.0).contains(&pt.px), "{pt:?}");
+            near(pt.py, wave_y(pt.px), 1.0, "py");
+        }
+        near(r.points[0].px, 300.0, 1.5, "first");
+        near(r.points[8].px, 500.0, 1.5, "last");
+        // An exclusion cutting the line in two long pieces keeps the longer one.
+        let cut = [rect(ZoneMode::Exclude, 560.0, 0.0, 200.0, 600.0)];
+        let r =
+            auto_trace_with_zones(&img, &p, RED, TraceKind::Line, Some(9), settings, &cut).unwrap();
+        assert!(r.points.iter().all(|pt| pt.px <= 560.0), "{r:?}");
     }
 }

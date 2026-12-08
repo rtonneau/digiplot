@@ -259,7 +259,9 @@ fn digitises_a_synthetic_plot_over_stdio() {
         [
             "add_dataset",
             "add_points",
+            "add_zone",
             "auto_trace",
+            "clear_zones",
             "detect_axes",
             "export",
             "image_colours",
@@ -443,6 +445,150 @@ fn digitises_a_synthetic_plot_over_stdio() {
         read_json(&folder.join("project.json"))["datasets"][0]["tolerance"],
         10.0
     );
+
+    // Trace zones: stamps stored per dataset (saved at once), limiting auto_trace, drawn by view.
+    assert!(
+        read_json(&folder.join("project.json"))["datasets"][0]
+            .get("zones")
+            .is_none(),
+        "a dataset without zones stores none"
+    );
+    let max_px = |c: &mut Client| -> f64 {
+        let state = c.call("project_state", json!({})).json();
+        let xs: Vec<f64> = state["datasets"][0]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["px"].as_f64().unwrap())
+            .collect();
+        assert!(!xs.is_empty(), "{state}");
+        xs.into_iter().fold(f64::MIN, f64::max)
+    };
+    assert!(
+        max_px(&mut c) > 350.0,
+        "the unzoned trace reaches the right end"
+    );
+    let o = c
+        .call(
+            "add_zone",
+            json!({"dataset": "OH", "mode": "include", "shape": "rect",
+                   "x": 0, "y": 0, "width": 200, "height": 300}),
+        )
+        .json();
+    assert!(
+        o["message"].as_str().unwrap().contains("1 zone stamps"),
+        "{o}"
+    );
+    let zones = read_json(&folder.join("project.json"))["datasets"][0]["zones"].clone();
+    assert_eq!(
+        zones,
+        json!([{"mode": "include",
+                "shape": {"kind": "rect", "x": 0.0, "y": 0.0, "width": 200.0, "height": 300.0}}])
+    );
+    let o = c
+        .call(
+            "auto_trace",
+            json!({"dataset": "OH", "kind": "line", "n": 12, "replace": true}),
+        )
+        .json();
+    assert!(
+        o["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 trace zone stamps"),
+        "{o}"
+    );
+    assert!(max_px(&mut c) <= 200.5, "only the included part is traced");
+    c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "exclude", "shape": "circle",
+               "cx": 150, "cy": 190, "radius": 80}),
+    )
+    .json();
+    c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "erase", "shape": "stroke", "radius": 5,
+               "points": [{"px": 150, "py": 190}, {"px": 160, "py": 190}]}),
+    )
+    .json();
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(state["datasets"][0]["zone_stamps"], 3, "{state}");
+    // The view tints the zones of the dataset it is asked for, and only those.
+    let tinted = |c: &mut Client, args: Value| {
+        let view = c.call("view", args);
+        assert!(!view.is_error, "{}", view.text());
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(view.content[0]["data"].as_str().expect("image data"))
+            .expect("base64");
+        image::load_from_memory(&png).expect("PNG").to_rgba8()
+    };
+    let plain = tinted(&mut c, json!({"zoom": 1}));
+    let with_zones = tinted(&mut c, json!({"zoom": 1, "zones_of": "OH"}));
+    // Pixel (110, 110): included by the rectangle (green tint); (155, 191): erased, so open.
+    assert_ne!(plain.get_pixel(110, 110), with_zones.get_pixel(110, 110));
+    assert_eq!(plain.get_pixel(155, 191), with_zones.get_pixel(155, 191));
+    let p = with_zones.get_pixel(110, 110).0;
+    assert!(
+        p[1] > p[0] && p[1] > p[2],
+        "included pixels tint green: {p:?}"
+    );
+    let p = with_zones.get_pixel(130, 150).0;
+    assert!(
+        p[0] > p[1] && p[0] > p[2],
+        "excluded pixels tint red: {p:?}"
+    );
+    let err = c.call("view", json!({"zones_of": "nope"}));
+    assert!(err.error().contains("nope"), "{}", err.text());
+    // Refusals say what is wrong.
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "include", "shape": "circle", "cx": 1, "cy": 2}),
+    );
+    assert!(err.error().contains("radius"), "{}", err.text());
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "include", "shape": "rect",
+               "x": 1, "y": 2, "width": 3, "height": 4, "radius": 5}),
+    );
+    assert!(err.error().contains("not radius"), "{}", err.text());
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "include", "shape": "rect",
+               "x": 1, "y": 2, "width": 0, "height": 4}),
+    );
+    assert!(err.error().contains("positive width"), "{}", err.text());
+    let err = c.call(
+        "add_zone",
+        json!({"dataset": 0, "mode": "paint", "shape": "rect"}),
+    );
+    assert!(err.error().contains("paint"), "{}", err.text());
+    // clear_zones is one undo step: the trace reaches the end again, undo brings the zones back.
+    let o = c.call("clear_zones", json!({"dataset": "OH"})).json();
+    assert!(
+        o["message"].as_str().unwrap().contains("3 zone stamps"),
+        "{o}"
+    );
+    assert!(
+        read_json(&folder.join("project.json"))["datasets"][0]
+            .get("zones")
+            .is_none()
+    );
+    c.call(
+        "auto_trace",
+        json!({"dataset": "OH", "kind": "line", "n": 12, "replace": true}),
+    )
+    .json();
+    assert!(max_px(&mut c) > 350.0, "no zones: the whole curve again");
+    c.call("undo", json!({})).json();
+    c.call("undo", json!({})).json();
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(state["datasets"][0]["zone_stamps"], 3, "{state}");
+    c.call("clear_zones", json!({"dataset": "OH"})).json();
+    c.call(
+        "auto_trace",
+        json!({"dataset": "OH", "kind": "line", "n": 12, "replace": true}),
+    )
+    .json();
 
     // Metadata, then the export.
     c.call(

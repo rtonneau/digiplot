@@ -397,6 +397,67 @@ mod tests {
     }
 
     #[test]
+    fn trace_zones_are_saved_at_once_limit_auto_trace_and_show_in_the_view() {
+        use digiplot_core::{ZoneMode, ZoneShape};
+        let (dir, img) = image();
+        let mut h = Headless::new();
+        let folder = h.new_project(&img, dir.path()).unwrap().folder;
+        h.apply(Operation::AddDataset {
+            name: "blob".into(),
+            colour: Some(digiplot_core::ColourSpec::Hex("#e6194b".into())),
+        })
+        .unwrap();
+        let trace = |h: &mut Headless| {
+            h.apply(Operation::AutoTrace {
+                dataset: "blob".into(),
+                kind: digiplot_core::TraceKind::Markers,
+                n: None,
+                metric: None,
+                tolerance: None,
+                replace: true,
+            })
+        };
+        // The block sits at x 20..40: excluded, nothing is found; erased, it is found again.
+        let zone = |mode| Operation::AddZone {
+            dataset: 0.into(),
+            mode,
+            shape: ZoneShape::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 60.0,
+                height: 100.0,
+            },
+        };
+        h.apply(zone(ZoneMode::Exclude)).unwrap();
+        assert_eq!(on_disk(&folder).datasets[0].zones.len(), 1, "saved at once");
+        let err = trace(&mut h).unwrap_err();
+        assert!(err.contains("found no"), "{err}");
+        h.apply(zone(ZoneMode::Erase)).unwrap();
+        assert_eq!(trace(&mut h).unwrap().new_points, [0]);
+        // The view tints the zones of the dataset asked for.
+        let plain = h.view(ViewRequest::default()).unwrap();
+        let asked = ViewRequest {
+            zones_of: Some("blob".into()),
+            ..ViewRequest::default()
+        };
+        assert_eq!(h.view(asked).unwrap().info, plain.info);
+        let err = h
+            .view(ViewRequest {
+                zones_of: Some("nope".into()),
+                ..ViewRequest::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("nope"), "{err}");
+        // Undo takes the last stamp back, and the file follows.
+        h.undo().unwrap();
+        h.undo().unwrap();
+        assert_eq!(on_disk(&folder).datasets[0].zones.len(), 1);
+        h.apply(Operation::ClearZones { dataset: 0.into() })
+            .unwrap();
+        assert!(on_disk(&folder).datasets[0].zones.is_empty());
+    }
+
+    #[test]
     fn auto_trace_reads_the_loaded_image_and_export_writes_both_files() {
         let (dir, img) = image();
         let mut h = Headless::new();
