@@ -1,9 +1,9 @@
 ---
-status: planned
+status: promoted
 scope: project
 created: 2026-12-08
 reviews: 0
-promoted_to: null
+promoted_to: digiplot:2026-12-08__gui-workflow-improvements
 ---
 
 ## Problem
@@ -79,3 +79,4 @@ Using digiplot on a paper with several figures is slow, and Auto-trace is hard t
 
 - 2026-12-08 — grill
 - 2026-12-08 — plan
+- 2026-12-08 — promote
