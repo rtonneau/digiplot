@@ -186,6 +186,30 @@
         "ticket": "05-trace-zone-painting",
         "commit": "86239fa"
       }
+    },
+    {
+      "at": "2026-12-08T09:12:53.732Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-tabs.md",
+        "03-implement/06-tabs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-tabs"
+      }
+    },
+    {
+      "at": "2026-12-08T10:24:04.091Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-tabs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-tabs",
+        "commit": "dac31a0"
+      }
     }
   ],
   "current_phase": "ship",
