@@ -213,6 +213,30 @@
         "ticket": "06-side-toolbar-and-panels",
         "commit": "c1afca4"
       }
+    },
+    {
+      "at": "2026-12-08T18:00:05.637Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-project-panel-tree.md",
+        "03-implement/07-project-panel-tree/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-project-panel-tree"
+      }
+    },
+    {
+      "at": "2026-12-08T18:13:51.991Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-project-panel-tree/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-project-panel-tree",
+        "commit": "5d31ec3"
+      }
     }
   ],
   "current_phase": "ship",
