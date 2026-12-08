@@ -812,7 +812,7 @@ fn live_mode_forwards_the_tools_to_the_window() {
     // A stand-in window on an in-process Control port, with a Project that has unsaved changes.
     let mut history = digiplot_core::History::new(digiplot_core::Project::new("fig2"));
     history
-        .edit(|p| {
+        .edit_figure(0, |p| {
             p.image_width = 40;
             p.add_dataset("OH").map(|_| ())
         })
@@ -844,14 +844,14 @@ fn live_mode_forwards_the_tools_to_the_window() {
             }
             Some(p) if p.ends_with("other.digiplot") => {
                 let other = digiplot_core::History::new(digiplot_core::Project::new("other"));
-                Reply::Project(Box::new(ProjectInfo::new(&p, &other)))
+                Reply::Project(Box::new(ProjectInfo::new(&p, &other, 0).unwrap()))
             }
             _ => Reply::Project(Box::new(ProjectInfo {
                 unsaved: true,
-                ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history)
+                ..ProjectInfo::new(Path::new("/w/fig2.digiplot"), &history, 0).unwrap()
             })),
         },
-        Request::View(view) => match View::render(history.project(), &image, view) {
+        Request::View(view) => match View::render(&history.project().figures[0], &image, view) {
             Ok(view) => Reply::View(view),
             Err(e) => Reply::Error(e),
         },

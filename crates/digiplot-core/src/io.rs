@@ -1,4 +1,9 @@
 //! Project folder I/O: `<name>.digiplot/` holds `project.json` and a copy of the image (ADR 0002).
+//!
+//! Format 1 holds one image, so it holds one Figure: a Project of one Figure is written as the
+//! single `project.json` it always was (the Project's name with the Figure's fields), and a
+//! `project.json` is read as a Project of one Figure whose slug comes from the name. A Project of
+//! several Figures needs a later format and is refused on save.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -8,9 +13,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use image::RgbaImage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::project::Project;
+use crate::calibration::Calibration;
+use crate::metadata::Metadata;
+use crate::project::{CropRegion, Dataset, Figure, Project};
 
 /// Version written to, and required in, `project.json`.
 pub const FORMAT_VERSION: u32 = 1;
@@ -44,6 +51,8 @@ pub enum IoError {
     /// `project.json` was changed by someone else since this Project was opened or last saved
     /// (see [`ProjectFile`]); saving now would overwrite their work.
     ChangedOnDisk(PathBuf),
+    /// The Project has no Figure, or several: format 1 holds exactly one.
+    FigureCount(usize),
 }
 
 impl fmt::Display for IoError {
@@ -79,6 +88,11 @@ impl fmt::Display for IoError {
                  those changes, or drive the open window (Live mode) instead of the folder",
                 folder.display()
             ),
+            Self::FigureCount(n) => write!(
+                f,
+                "{PROJECT_FILE} format {FORMAT_VERSION} holds exactly one figure, and this \
+                 project has {n}"
+            ),
         }
     }
 }
@@ -98,11 +112,77 @@ impl From<io::Error> for IoError {
     }
 }
 
+/// `project.json` as format 1 writes it: the Project's name, then the fields of its one Figure.
+/// The field order is the file's order.
 #[derive(Serialize)]
 struct FileOut<'a> {
     format_version: u32,
-    #[serde(flatten)]
-    project: &'a Project,
+    name: &'a str,
+    image_file: &'a str,
+    image_width: u32,
+    image_height: u32,
+    crop: Option<CropRegion>,
+    calibration: &'a Calibration,
+    datasets: &'a [Dataset],
+    metadata: &'a Metadata,
+}
+
+impl<'a> FileOut<'a> {
+    /// The file of a Project of exactly one Figure; [`IoError::FigureCount`] otherwise.
+    fn of(project: &'a Project) -> Result<Self, IoError> {
+        let [figure] = project.figures.as_slice() else {
+            return Err(IoError::FigureCount(project.figures.len()));
+        };
+        Ok(Self {
+            format_version: FORMAT_VERSION,
+            name: &project.name,
+            image_file: &figure.image_file,
+            image_width: figure.image_width,
+            image_height: figure.image_height,
+            crop: figure.crop,
+            calibration: &figure.calibration,
+            datasets: &figure.datasets,
+            metadata: &figure.metadata,
+        })
+    }
+}
+
+/// `project.json` as format 1 is read (without its `format_version`): only the name is required.
+#[derive(Deserialize)]
+struct FileIn {
+    name: String,
+    #[serde(default)]
+    image_file: String,
+    #[serde(default)]
+    image_width: u32,
+    #[serde(default)]
+    image_height: u32,
+    #[serde(default)]
+    crop: Option<CropRegion>,
+    #[serde(default)]
+    calibration: Calibration,
+    #[serde(default)]
+    datasets: Vec<Dataset>,
+    #[serde(default)]
+    metadata: Metadata,
+}
+
+impl FileIn {
+    /// The Project of one Figure this file holds. The Figure's slug is that of the Project name,
+    /// else of the image's stem, so its Export and Overlay keep the names they always had.
+    fn into_project(self) -> Project {
+        let figure = Figure {
+            slug: Figure::slug_for(&self.name, &self.image_file),
+            image_file: self.image_file,
+            image_width: self.image_width,
+            image_height: self.image_height,
+            crop: self.crop,
+            calibration: self.calibration,
+            datasets: self.datasets,
+            metadata: self.metadata,
+        };
+        Project::from_figure(self.name, figure)
+    }
 }
 
 /// Fixed in-folder image name for a source extension (case-insensitive), if supported.
@@ -308,10 +388,11 @@ impl Project {
             Err(e) => return Err(e.into()),
         }
 
-        let mut project = Project::new(name);
-        project.image_file = image_file.to_string();
-        project.image_width = width;
-        project.image_height = height;
+        let mut figure = Figure::new(Figure::slug_for(name, image_file));
+        figure.image_file = image_file.to_string();
+        figure.image_width = width;
+        figure.image_height = height;
+        let project = Project::from_figure(name, figure);
 
         let result = write_image(&folder.join(image_file)).and_then(|()| project.save(&folder));
         if let Err(e) = result {
@@ -329,11 +410,7 @@ impl Project {
 
     /// [`Project::save`], returning the stamp of the bytes written.
     fn save_stamped(&self, folder: &Path) -> Result<ProjectStamp, IoError> {
-        let out = FileOut {
-            format_version: FORMAT_VERSION,
-            project: self,
-        };
-        let json = serde_json::to_string_pretty(&out)
+        let json = serde_json::to_string_pretty(&FileOut::of(self)?)
             .map_err(|e| IoError::BadProjectFile(e.to_string()))?;
         let tmp = folder.join(format!("{PROJECT_FILE}.tmp"));
         fs::write(&tmp, &json)?;
@@ -370,19 +447,24 @@ impl Project {
         if let Some(obj) = value.as_object_mut() {
             obj.remove("format_version");
         }
-        let mut project: Project =
+        let file: FileIn =
             serde_json::from_value(value).map_err(|e| IoError::BadProjectFile(e.to_string()))?;
-        if !matches!(project.image_file.as_str(), "image.png" | "image.jpg") {
-            return Err(IoError::BadImageName(project.image_file));
+        if !matches!(file.image_file.as_str(), "image.png" | "image.jpg") {
+            return Err(IoError::BadImageName(file.image_file));
         }
-        let image = folder.join(&project.image_file);
+        let image = folder.join(&file.image_file);
         if !image.is_file() {
             return Err(IoError::MissingImage(image));
         }
-        project.fill_missing_colours();
+        let mut project = file.into_project();
+        for figure in &mut project.figures {
+            figure.fill_missing_colours();
+        }
         Ok((project, stamp))
     }
+}
 
+impl Figure {
     /// Path of the image copy inside the Project's folder.
     pub fn image_path(&self, folder: &Path) -> PathBuf {
         folder.join(&self.image_file)
@@ -533,18 +615,26 @@ mod tests {
         assert_eq!(folder, tmp.path().join("fig 3.digiplot"));
         assert_eq!(p.name, "fig 3");
         assert_eq!(
-            (p.image_file.as_str(), p.image_width, p.image_height),
+            (
+                p.figures[0].image_file.as_str(),
+                p.figures[0].image_width,
+                p.figures[0].image_height
+            ),
             ("image.png", 40, 30)
         );
-        assert!(p.image_path(&folder).is_file());
+        assert!(p.figures[0].image_path(&folder).is_file());
         assert_eq!(Project::open(&folder).unwrap(), p);
 
-        p.calibration.set_point(X1, cp(1.0, 2.0, 0.5)).unwrap();
-        let d = p.add_dataset("OH").unwrap();
-        p.add_point(d, 10.5, 20.25).unwrap();
-        p.set_crop(Some(CropRegion::new(1.0, 2.0, 3.0, 4.0).unwrap()))
+        p.figures[0]
+            .calibration
+            .set_point(X1, cp(1.0, 2.0, 0.5))
             .unwrap();
-        p.metadata.figure = Some("Fig. 35".into());
+        let d = p.figures[0].add_dataset("OH").unwrap();
+        p.figures[0].add_point(d, 10.5, 20.25).unwrap();
+        p.figures[0]
+            .set_crop(Some(CropRegion::new(1.0, 2.0, 3.0, 4.0).unwrap()))
+            .unwrap();
+        p.figures[0].metadata.figure = Some("Fig. 35".into());
         p.save(&folder).unwrap();
         assert_eq!(Project::open(&folder).unwrap(), p);
         assert!(!folder.join("project.json.tmp").exists());
@@ -558,7 +648,7 @@ mod tests {
         fs::rename(&folder, &moved).unwrap();
         let q = Project::open(&moved).unwrap();
         assert_eq!(q, p);
-        let img = q.load_image(&moved).unwrap();
+        let img = q.figures[0].load_image(&moved).unwrap();
         assert_eq!((img.width(), img.height()), (40, 30));
     }
 
@@ -570,8 +660,11 @@ mod tests {
             .save_with_format(&src, image::ImageFormat::Jpeg)
             .unwrap();
         let (p, folder) = Project::create(&src, tmp.path()).unwrap();
-        assert_eq!(p.image_file, "image.jpg");
-        assert_eq!((p.image_width, p.image_height), (8, 6));
+        assert_eq!(p.figures[0].image_file, "image.jpg");
+        assert_eq!(
+            (p.figures[0].image_width, p.figures[0].image_height),
+            (8, 6)
+        );
         assert!(folder.join("image.jpg").is_file());
         assert_eq!(Project::open(&folder).unwrap(), p);
     }
@@ -622,9 +715,9 @@ mod tests {
     fn opening_an_older_project_fills_the_colours() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut p, folder) = sample(tmp.path());
-        p.add_dataset("A").unwrap();
-        p.add_dataset("B").unwrap();
-        p.set_dataset_colour(1, [7, 8, 9]).unwrap();
+        p.figures[0].add_dataset("A").unwrap();
+        p.figures[0].add_dataset("B").unwrap();
+        p.figures[0].set_dataset_colour(1, [7, 8, 9]).unwrap();
         p.save(&folder).unwrap();
         // Colours persist.
         assert_eq!(Project::open(&folder).unwrap(), p);
@@ -637,8 +730,14 @@ mod tests {
         }
         fs::write(&file, v.to_string()).unwrap();
         let opened = Project::open(&folder).unwrap();
-        assert_eq!(opened.datasets[0].colour, Some(crate::PALETTE[0]));
-        assert_eq!(opened.datasets[1].colour, Some(crate::PALETTE[1]));
+        assert_eq!(
+            opened.figures[0].datasets[0].colour,
+            Some(crate::PALETTE[0])
+        );
+        assert_eq!(
+            opened.figures[0].datasets[1].colour,
+            Some(crate::PALETTE[1])
+        );
     }
 
     #[test]
@@ -678,7 +777,7 @@ mod tests {
     fn image_name_must_be_one_of_the_fixed_names() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut p, folder) = sample(tmp.path());
-        p.image_file = "../evil.png".into();
+        p.figures[0].image_file = "../evil.png".into();
         p.save(&folder).unwrap();
         assert!(matches!(
             Project::open(&folder),
@@ -699,11 +798,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut file, mut p, folder) = project_file(tmp.path());
         assert!(!file.changed_on_disk().unwrap());
-        p.add_dataset("OH").unwrap();
+        p.figures[0].add_dataset("OH").unwrap();
         file.save_checked(&p).unwrap();
         assert_eq!(Project::open(&folder).unwrap(), p);
         // Our own write is not "another writer": a second checked save goes through.
-        p.add_dataset("H2O2").unwrap();
+        p.figures[0].add_dataset("H2O2").unwrap();
         file.save_checked(&p).unwrap();
         assert_eq!(Project::open(&folder).unwrap(), p);
         assert!(!file.changed_on_disk().unwrap());
@@ -713,7 +812,7 @@ mod tests {
     fn opening_records_the_stamp_of_what_was_read() {
         let tmp = tempfile::tempdir().unwrap();
         let (_, mut p, folder) = project_file(tmp.path());
-        p.add_dataset("OH").unwrap();
+        p.figures[0].add_dataset("OH").unwrap();
         p.save(&folder).unwrap();
         let (file, opened) = ProjectFile::open(&folder).unwrap();
         assert_eq!(opened, p);
@@ -727,11 +826,11 @@ mod tests {
         let (mut file, mut mine, folder) = project_file(tmp.path());
         // Another writer saves the folder after we opened it.
         let mut theirs = mine.clone();
-        theirs.add_dataset("theirs").unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
         theirs.save(&folder).unwrap();
         assert!(file.changed_on_disk().unwrap());
 
-        mine.add_dataset("mine").unwrap();
+        mine.figures[0].add_dataset("mine").unwrap();
         let err = file.save_checked(&mine).unwrap_err();
         assert!(
             matches!(&err, IoError::ChangedOnDisk(f) if *f == folder),
@@ -780,10 +879,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut file, mut mine, folder) = project_file(tmp.path());
         let mut theirs = mine.clone();
-        theirs.add_dataset("theirs").unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
         theirs.save(&folder).unwrap();
 
-        mine.add_dataset("mine").unwrap();
+        mine.figures[0].add_dataset("mine").unwrap();
         file.save_overwriting(&mine).unwrap();
         assert_eq!(Project::open(&folder).unwrap(), mine);
         assert!(!file.changed_on_disk().unwrap());
@@ -791,7 +890,7 @@ mod tests {
 
         // The GUI's plain save never looks at the stamp (until ticket 6), but the guard then
         // sees that write as foreign.
-        mine.add_dataset("more").unwrap();
+        mine.figures[0].add_dataset("more").unwrap();
         mine.save(&folder).unwrap();
         assert!(file.changed_on_disk().unwrap());
     }
@@ -801,7 +900,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut stale, _, folder) = project_file(tmp.path());
         let (mut fresh, mut p) = ProjectFile::open(&folder).unwrap();
-        p.add_dataset("OH").unwrap();
+        p.figures[0].add_dataset("OH").unwrap();
         fresh.save_checked(&p).unwrap();
         assert!(stale.changed_on_disk().unwrap());
         assert!(stale.save_checked(&p).is_err());
@@ -834,7 +933,11 @@ mod tests {
         assert_eq!(folder, tmp.path().join("pasted-20261208-114532.digiplot"));
         assert_eq!(p.name, "pasted-20261208-114532");
         assert_eq!(
-            (p.image_file.as_str(), p.image_width, p.image_height),
+            (
+                p.figures[0].image_file.as_str(),
+                p.figures[0].image_width,
+                p.figures[0].image_height
+            ),
             ("image.png", 5, 3)
         );
         assert_eq!(Project::open(&folder).unwrap(), p);
@@ -1014,5 +1117,171 @@ mod tests {
         ));
         assert!(taken.join("keep.txt").is_file());
         assert!(tmp.path().join("mine-99.digiplot").is_dir());
+    }
+
+    /// What format 1 wrote before Projects held Figures (made by that build: a Project from
+    /// `Fig 3.png` with one Dataset, one Point and the metadata figure `Fig. 3`).
+    const FORMAT_1_TEXT: &str = r#"{
+  "format_version": 1,
+  "name": "Fig 3",
+  "image_file": "image.png",
+  "image_width": 8,
+  "image_height": 6,
+  "crop": null,
+  "calibration": {
+    "x_scale": "linear",
+    "y_scale": "linear",
+    "x1": null,
+    "x2": null,
+    "y1": null,
+    "y2": null,
+    "rotation_correction": false
+  },
+  "datasets": [
+    {
+      "name": "OH",
+      "points": [
+        {
+          "px": 2.5,
+          "py": 3.0
+        }
+      ],
+      "colour": [
+        230,
+        25,
+        75
+      ]
+    }
+  ],
+  "metadata": {
+    "paper": null,
+    "page": null,
+    "source": null,
+    "figure": "Fig. 3",
+    "record_type": null,
+    "x_condition": null,
+    "x_unit": null,
+    "y_unit": null,
+    "note": null,
+    "snap_x": []
+  }
+}"#;
+
+    #[test]
+    fn a_project_of_one_figure_is_still_written_as_format_1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Fig 3.png");
+        write_png(&src, 8, 6);
+        let (mut project, folder) = Project::create(&src, tmp.path()).unwrap();
+        let figure = &mut project.figures[0];
+        let a = figure.add_dataset("OH").unwrap();
+        figure.add_point(a, 2.5, 3.0).unwrap();
+        figure.metadata.figure = Some("Fig. 3".into());
+        project.save(&folder).unwrap();
+        let text = fs::read_to_string(folder.join("project.json")).unwrap();
+        assert_eq!(text, FORMAT_1_TEXT);
+
+        // Reading it gives the same Project back, and writing that again the same bytes.
+        let reopened = Project::open(&folder).unwrap();
+        assert_eq!(reopened, project);
+        let again = tmp.path().join("again.digiplot");
+        fs::create_dir(&again).unwrap();
+        reopened.save(&again).unwrap();
+        assert_eq!(
+            fs::read_to_string(again.join("project.json")).unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn a_format_1_file_opens_as_a_project_of_one_figure_named_after_the_old_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("old.digiplot");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("image.jpg"), b"").unwrap();
+        let file = folder.join("project.json");
+        let read = |name: &str| {
+            let text = FORMAT_1_TEXT
+                .replace("\"name\": \"Fig 3\"", &format!("\"name\": {name:?}"))
+                .replace("image.png", "image.jpg");
+            fs::write(&file, text).unwrap();
+            Project::open(&folder).unwrap()
+        };
+
+        let project = read("My Scan 2");
+        assert_eq!(project.name, "My Scan 2");
+        assert_eq!(project.figures.len(), 1);
+        assert_eq!(project.shared, crate::SharedMetadata::default());
+        let figure = &project.figures[0];
+        assert_eq!(figure.slug, "my-scan-2");
+        assert_eq!(
+            (
+                figure.image_file.as_str(),
+                figure.image_width,
+                figure.image_height
+            ),
+            ("image.jpg", 8, 6)
+        );
+        assert_eq!(figure.datasets[0].name, "OH");
+        assert_eq!(figure.metadata.figure.as_deref(), Some("Fig. 3"));
+        assert_eq!(figure.image_path(&folder), folder.join("image.jpg"));
+
+        // A name with no letter or digit: the slug is the image's stem.
+        assert_eq!(read("图").figures[0].slug, "image");
+    }
+
+    #[test]
+    fn a_new_project_names_its_figure_after_the_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Fig. 7 (b).png");
+        write_png(&src, 4, 4);
+        let (project, _) = Project::create(&src, tmp.path()).unwrap();
+        assert_eq!(project.name, "Fig. 7 (b)");
+        assert_eq!(project.figures[0].slug, "fig-7-b");
+        let (pasted, _) = Project::create_pasted(&pasted_image(), tmp.path(), 0).unwrap();
+        assert_eq!(pasted.figures[0].slug, "pasted-19700101-000000");
+        // Without a letter or digit in the name, the image file's stem.
+        let (named, _) = Project::create_from_image(&pasted_image(), "图", tmp.path()).unwrap();
+        assert_eq!(named.figures[0].slug, "image");
+    }
+
+    #[test]
+    fn format_1_holds_exactly_one_figure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, folder) = sample(tmp.path());
+        let before = fs::read(folder.join("project.json")).unwrap();
+
+        project.figures.push(Figure::new("second"));
+        assert!(matches!(
+            project.save(&folder),
+            Err(IoError::FigureCount(2))
+        ));
+        project.figures.clear();
+        let err = project.save(&folder).unwrap_err();
+        assert!(matches!(err, IoError::FigureCount(0)), "{err}");
+        assert!(err.to_string().contains("exactly one figure"), "{err}");
+        // Nothing was written, not even a temp file; a checked save refuses the same way.
+        assert_eq!(fs::read(folder.join("project.json")).unwrap(), before);
+        assert!(!folder.join("project.json.tmp").exists());
+        let (mut file, _) = ProjectFile::open(&folder).unwrap();
+        assert!(matches!(
+            file.save_checked(&project),
+            Err(IoError::FigureCount(0))
+        ));
+        assert!(!file.changed_on_disk().unwrap());
+    }
+
+    #[test]
+    fn the_shared_metadata_is_not_part_of_format_1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut project, folder) = sample(tmp.path());
+        project.shared.paper = Some("Doe2020".into());
+        project.save(&folder).unwrap();
+        let text = fs::read_to_string(folder.join("project.json")).unwrap();
+        assert!(
+            !text.contains("Doe2020") && !text.contains("shared"),
+            "{text}"
+        );
+        assert_eq!(Project::open(&folder).unwrap().shared, Default::default());
     }
 }

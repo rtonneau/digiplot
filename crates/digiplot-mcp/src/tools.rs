@@ -1472,7 +1472,7 @@ mod tests {
     #[test]
     fn export_notes_say_when_the_window_has_unsaved_changes() {
         let history = digiplot_core::History::new(digiplot_core::Project::new("fig"));
-        let mut info = ProjectInfo::new(Path::new("fig.digiplot"), &history);
+        let mut info = ProjectInfo::new(Path::new("fig.digiplot"), &history, 0).unwrap();
         assert!(!export_notes(&info).iter().any(|n| n.contains("unsaved")));
         info.unsaved = true;
         let notes = export_notes(&info);

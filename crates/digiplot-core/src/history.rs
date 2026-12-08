@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::project::Project;
+use crate::project::{Figure, Project, ProjectError};
 
 /// The current Project with its undo and redo stacks of snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,6 +43,16 @@ impl History {
         self.apply(f)
     }
 
+    /// [`History::edit`] on the Figure at `figure`; `Err` (with the History untouched) if there is
+    /// no such Figure.
+    pub fn edit_figure<R, E: From<ProjectError>>(
+        &mut self,
+        figure: usize,
+        f: impl FnOnce(&mut Figure) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.edit(|p| f(p.figure_mut(figure)?))
+    }
+
     /// Like [`History::edit`], but consecutive merging edits with the same `key` share one undo
     /// step (a run of arrow-key nudges). The run ends at any other edit, an undo or redo, a
     /// different key or [`History::end_run`]. A refused or no-op edit leaves the run as it was.
@@ -63,6 +73,17 @@ impl History {
             self.run = Some(key.to_string());
         }
         result
+    }
+
+    /// [`History::edit_merged`] on the Figure at `figure`; `Err` (with the History untouched) if
+    /// there is no such Figure.
+    pub fn edit_figure_merged<R, E: From<ProjectError>>(
+        &mut self,
+        figure: usize,
+        key: &str,
+        f: impl FnOnce(&mut Figure) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.edit_merged(key, |p| f(p.figure_mut(figure)?))
     }
 
     /// End the run of merging edits: the next one starts a new undo step.
@@ -127,7 +148,7 @@ mod tests {
     use crate::project::ProjectError;
 
     fn names(h: &History) -> Vec<String> {
-        h.project()
+        h.project().figures[0]
             .datasets
             .iter()
             .map(|d| d.name.clone())
@@ -139,8 +160,8 @@ mod tests {
         let mut h = History::new(Project::new("fig"));
         assert!(!h.can_undo() && !h.can_redo());
         assert!(!h.undo() && !h.redo());
-        h.edit(|p| p.add_dataset("A")).unwrap();
-        h.edit(|p| p.add_dataset("B")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("B")).unwrap();
         assert_eq!(names(&h), ["A", "B"]);
         assert!(h.undo());
         assert_eq!(names(&h), ["A"]);
@@ -157,11 +178,11 @@ mod tests {
     #[test]
     fn a_new_edit_clears_redo() {
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
-        h.edit(|p| p.add_dataset("B")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("B")).unwrap();
         h.undo();
         assert!(h.can_redo());
-        h.edit(|p| p.add_dataset("C")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("C")).unwrap();
         assert!(!h.can_redo());
         assert_eq!(names(&h), ["A", "C"]);
         assert!(!h.redo());
@@ -170,16 +191,16 @@ mod tests {
     #[test]
     fn a_refused_edit_changes_nothing() {
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
         h.undo();
         h.redo();
         h.undo();
         assert!(h.can_redo());
         let before = h.clone();
         // Half-applied edit that fails: the Project is restored, the redo stack kept.
-        let r: Result<(), ProjectError> = h.edit(|p| {
-            p.add_dataset("B")?;
-            p.add_dataset("")?;
+        let r: Result<(), ProjectError> = h.edit_figure(0, |f| {
+            f.add_dataset("B")?;
+            f.add_dataset("")?;
             Ok(())
         });
         assert_eq!(r, Err(ProjectError::BlankName));
@@ -189,7 +210,7 @@ mod tests {
     #[test]
     fn a_no_op_edit_adds_no_step() {
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
         h.undo();
         h.edit(|_| Ok::<_, ProjectError>(())).unwrap();
         assert!(!h.can_undo());
@@ -199,10 +220,13 @@ mod tests {
     #[test]
     fn merged_edits_with_the_same_key_are_one_step() {
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
-        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
-        h.edit_merged("k", |p| p.add_dataset("C")).unwrap();
-        h.edit_merged("k", |p| p.add_dataset("D")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("B"))
+            .unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("C"))
+            .unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("D"))
+            .unwrap();
         assert_eq!(names(&h), ["A", "B", "C", "D"]);
         assert!(h.undo());
         assert_eq!(names(&h), ["A"]);
@@ -215,11 +239,15 @@ mod tests {
     #[test]
     fn a_different_key_or_other_edit_ends_the_run() {
         let mut h = History::new(Project::new("fig"));
-        h.edit_merged("a", |p| p.add_dataset("A")).unwrap();
-        h.edit_merged("b", |p| p.add_dataset("B")).unwrap();
-        h.edit_merged("b", |p| p.add_dataset("C")).unwrap();
-        h.edit(|p| p.add_dataset("D")).unwrap();
-        h.edit_merged("b", |p| p.add_dataset("E")).unwrap();
+        h.edit_figure_merged(0, "a", |f| f.add_dataset("A"))
+            .unwrap();
+        h.edit_figure_merged(0, "b", |f| f.add_dataset("B"))
+            .unwrap();
+        h.edit_figure_merged(0, "b", |f| f.add_dataset("C"))
+            .unwrap();
+        h.edit_figure(0, |f| f.add_dataset("D")).unwrap();
+        h.edit_figure_merged(0, "b", |f| f.add_dataset("E"))
+            .unwrap();
         // Steps: A | B+C | D | E.
         h.undo();
         assert_eq!(names(&h), ["A", "B", "C", "D"]);
@@ -235,16 +263,21 @@ mod tests {
     #[test]
     fn undo_redo_and_end_run_end_the_run() {
         let mut h = History::new(Project::new("fig"));
-        h.edit_merged("k", |p| p.add_dataset("A")).unwrap();
-        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("A"))
+            .unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("B"))
+            .unwrap();
         h.undo();
         h.redo();
-        h.edit_merged("k", |p| p.add_dataset("C")).unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("C"))
+            .unwrap();
         h.undo();
         assert_eq!(names(&h), ["A", "B"]);
-        h.edit_merged("k", |p| p.add_dataset("D")).unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("D"))
+            .unwrap();
         h.end_run();
-        h.edit_merged("k", |p| p.add_dataset("E")).unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("E"))
+            .unwrap();
         h.undo();
         assert_eq!(names(&h), ["A", "B", "D"]);
     }
@@ -252,11 +285,14 @@ mod tests {
     #[test]
     fn a_refused_or_no_op_merged_edit_keeps_the_run() {
         let mut h = History::new(Project::new("fig"));
-        h.edit_merged("k", |p| p.add_dataset("A")).unwrap();
-        let r: Result<(), ProjectError> = h.edit_merged("k", |p| p.add_dataset("").map(|_| ()));
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("A"))
+            .unwrap();
+        let r: Result<(), ProjectError> =
+            h.edit_figure_merged(0, "k", |f| f.add_dataset("").map(|_| ()));
         assert_eq!(r, Err(ProjectError::BlankName));
         h.edit_merged("k", |_| Ok::<_, ProjectError>(())).unwrap();
-        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("B"))
+            .unwrap();
         h.undo();
         assert!(names(&h).is_empty());
     }
@@ -264,16 +300,17 @@ mod tests {
     #[test]
     fn a_merged_edit_clears_redo_when_it_starts_a_step() {
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
         h.undo();
-        h.edit_merged("k", |p| p.add_dataset("B")).unwrap();
+        h.edit_figure_merged(0, "k", |f| f.add_dataset("B"))
+            .unwrap();
         assert!(!h.can_redo());
     }
 
     #[test]
     fn reset_forgets_history() {
         let mut h = History::new(Project::new("a"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
         h.reset(Project::new("b"));
         assert_eq!(h.project().name, "b");
         assert!(!h.can_undo() && !h.can_redo());
@@ -282,10 +319,60 @@ mod tests {
     #[test]
     fn history_serde_round_trip() {
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
-        h.edit(|p| p.add_dataset("B")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("B")).unwrap();
         h.undo();
         let back: History = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
         assert_eq!(back, h);
+    }
+
+    fn two_figures() -> History {
+        let mut p = Project::new("fig");
+        p.figures.push(Figure::new("second"));
+        History::new(p)
+    }
+
+    #[test]
+    fn an_edit_of_one_figure_leaves_the_other_and_is_one_undo_step() {
+        let mut h = two_figures();
+        h.edit_figure(1, |f| f.add_dataset("B")).unwrap();
+        h.edit_figure_merged(1, "k", |f| f.add_dataset("C"))
+            .unwrap();
+        h.edit_figure_merged(1, "k", |f| f.add_dataset("D"))
+            .unwrap();
+        let datasets = |h: &History, i: usize| -> Vec<String> {
+            h.project().figures[i]
+                .datasets
+                .iter()
+                .map(|d| d.name.clone())
+                .collect()
+        };
+        assert_eq!(datasets(&h, 1), ["B", "C", "D"]);
+        assert!(datasets(&h, 0).is_empty());
+        // The merged run is one step, the first edit another.
+        assert!(h.undo());
+        assert_eq!(datasets(&h, 1), ["B"]);
+        assert!(h.undo() && !h.undo());
+        assert!(datasets(&h, 1).is_empty() && datasets(&h, 0).is_empty());
+        assert!(h.redo() && h.redo());
+        assert_eq!(datasets(&h, 1), ["B", "C", "D"]);
+    }
+
+    #[test]
+    fn editing_a_figure_that_is_not_there_is_refused_and_changes_nothing() {
+        let mut h = two_figures();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
+        h.undo();
+        let before = h.clone();
+        assert_eq!(
+            h.edit_figure(2, |f| f.add_dataset("X")),
+            Err(ProjectError::NoSuchFigure(2))
+        );
+        assert_eq!(
+            h.edit_figure_merged(5, "k", |f| f.add_dataset("X")),
+            Err(ProjectError::NoSuchFigure(5))
+        );
+        assert_eq!(h, before);
+        assert!(h.can_redo(), "the redo stack is kept");
     }
 }

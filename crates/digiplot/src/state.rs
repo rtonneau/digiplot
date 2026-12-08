@@ -3,14 +3,14 @@
 //! Points and Calibration crosses, the click-versus-drag threshold, the Calibration run,
 //! the selection, and the text of the side panel's fields (values, snap-x, metadata).
 //!
-//! Nothing here changes a Project: a release returns an [`Action`] that `main.rs` applies through
+//! Nothing here changes a Figure: a release returns an [`Action`] that `main.rs` applies through
 //! core's `History`. Screen positions are logical pixels from the canvas's top-left corner;
 //! image positions are pixels of the full source image (see [`View`]).
 
 use digiplot_core::{
-    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, DetectedAxes,
-    History, Metadata, OpError, OpOutcome, Operation, Point, Project, ProjectError, TraceKind,
-    ZoneMode, ZoneShape, ZoneStamp, apply, export_order, format_value,
+    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, DetectedAxes, Figure,
+    History, Metadata, OpError, OpOutcome, Operation, Point, ProjectError, TraceKind, ZoneMode,
+    ZoneShape, ZoneStamp, apply, export_order, format_value,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use digiplot_core::{
@@ -30,7 +30,7 @@ pub const CLICK_SLOP: f64 = 4.0;
 pub const BUTTON_LEFT: i32 = 0;
 pub const BUTTON_RIGHT: i32 = 2;
 
-/// Name of the Dataset created by the first Point picked in a Project without one.
+/// Name of the Dataset created by the first Point picked in a Figure without one.
 pub const FIRST_DATASET: &str = "dataset 1";
 
 /// What a left press on the canvas does.
@@ -106,14 +106,17 @@ pub fn stroke_stamp(brush: Brush, points: Vec<Point>) -> ZoneStamp {
     }
 }
 
-/// Add a Trace zone stamp to a Dataset through the shared Operation: one undo step.
+/// Add a Trace zone stamp to a Dataset of the Figure at index `figure` through the shared
+/// Operation: one undo step.
 pub fn add_zone_stamp(
     history: &mut History,
+    figure: usize,
     dataset: usize,
     stamp: ZoneStamp,
 ) -> Result<OpOutcome, OpError> {
     apply(
         history,
+        figure,
         Operation::AddZone {
             dataset: DatasetRef::Index(dataset),
             mode: stamp.mode,
@@ -122,10 +125,16 @@ pub fn add_zone_stamp(
     )
 }
 
-/// Remove every Trace zone stamp of a Dataset through the shared Operation: one undo step.
-pub fn clear_zone_stamps(history: &mut History, dataset: usize) -> Result<OpOutcome, OpError> {
+/// Remove every Trace zone stamp of a Dataset of the Figure at index `figure` through the shared
+/// Operation: one undo step.
+pub fn clear_zone_stamps(
+    history: &mut History,
+    figure: usize,
+    dataset: usize,
+) -> Result<OpOutcome, OpError> {
     apply(
         history,
+        figure,
         Operation::ClearZones {
             dataset: DatasetRef::Index(dataset),
         },
@@ -167,8 +176,8 @@ pub fn value_texts(cal: &Calibration) -> [String; 4] {
 /// Calibrate mode: the Calibration run and the Calibration cross selected for the arrow keys.
 ///
 /// A run is the four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of their
-/// four typed values. Until Apply the placed positions are `pending` and not in the Project, so
-/// a refused Apply leaves the Project and the run as they were. Without a run, the Calibration
+/// four typed values. Until Apply the placed positions are `pending` and not in the Figure, so
+/// a refused Apply leaves the Figure and the run as they were. Without a run, the Calibration
 /// is only edited in place: a cross is dragged or nudged, or the four values are re-typed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Calibrate {
@@ -187,7 +196,7 @@ pub struct Calibrate {
 }
 
 impl Calibrate {
-    /// Entering Calibrate mode: a run is active when the Project has no Calibration points.
+    /// Entering Calibrate mode: a run is active when the Figure has no Calibration points.
     pub fn start(cal: &Calibration) -> Self {
         Self {
             slot: None,
@@ -213,7 +222,7 @@ impl Calibrate {
         self.typed = Some(texts);
     }
 
-    /// Start a run over an existing Calibration: its crosses stay in the Project until Apply, and
+    /// Start a run over an existing Calibration: its crosses stay in the Figure until Apply, and
     /// the value fields start with the current values.
     pub fn recalibrate(&mut self, cal: &Calibration) {
         self.slot = None;
@@ -267,7 +276,7 @@ impl Calibrate {
     }
 
     /// After an undo or redo: the pending positions are dropped, and a run goes on only while the
-    /// Project has no Calibration points (undoing the first Calibration places it again).
+    /// Figure has no Calibration points (undoing the first Calibration places it again).
     pub fn after_history(&mut self, cal: &Calibration) {
         self.pending.clear();
         self.run = point_count(cal) == 0;
@@ -435,9 +444,9 @@ pub fn slider_tolerance(metric: ColourMetric, value: f64) -> f64 {
 }
 
 /// Add a Dataset that starts with the Auto-trace defaults of the Settings (`trace` is
-/// `Settings::new_dataset_trace`), in one Project edit, so one undo step removes it.
+/// `Settings::new_dataset_trace`), in one Figure edit, so one undo step removes it.
 pub fn add_dataset_with_trace_defaults(
-    p: &mut Project,
+    p: &mut Figure,
     name: &str,
     image_colours: &[[u8; 3]],
     trace: (ColourMetric, f64),
@@ -565,17 +574,13 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// Make the selection valid for `project` (after an edit, undo or redo): an active Dataset
+    /// Make the selection valid for `figure` (after an edit, undo or redo): an active Dataset
     /// whenever there is one, the selected Point only if it exists in the active Dataset.
-    pub fn normalise(&mut self, project: &Project) {
-        let n = project.datasets.len();
+    pub fn normalise(&mut self, figure: &Figure) {
+        let n = figure.datasets.len();
         self.active = (n > 0).then(|| self.active.unwrap_or(0).min(n - 1));
         self.point = self.point.filter(|&(d, p)| {
-            Some(d) == self.active
-                && project
-                    .datasets
-                    .get(d)
-                    .is_some_and(|ds| p < ds.points.len())
+            Some(d) == self.active && figure.datasets.get(d).is_some_and(|ds| p < ds.points.len())
         });
     }
 
@@ -606,7 +611,7 @@ pub fn is_click(start: (f64, f64), end: (f64, f64)) -> bool {
 /// active Dataset if one is in reach, else the nearest of the others. Of Points equally near, the
 /// later one (drawn on top).
 pub fn hit_point(
-    project: &Project,
+    figure: &Figure,
     view: &View,
     at: (f64, f64),
     active: Option<usize>,
@@ -615,7 +620,7 @@ pub fn hit_point(
     let nearest = |datasets: &mut dyn Iterator<Item = usize>| {
         let mut best: Option<((usize, usize), f64)> = None;
         for d in datasets {
-            for (i, p) in project.datasets[d].points.iter().enumerate() {
+            for (i, p) in figure.datasets[d].points.iter().enumerate() {
                 let dist = distance(view.image_to_screen(p.px, p.py), at);
                 if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
                     best = Some(((d, i), dist));
@@ -624,7 +629,7 @@ pub fn hit_point(
         }
         best.map(|(hit, _)| hit)
     };
-    let n = project.datasets.len();
+    let n = figure.datasets.len();
     let active = active.filter(|a| *a < n);
     active
         .and_then(|a| nearest(&mut std::iter::once(a)))
@@ -752,7 +757,7 @@ pub enum Action {
 pub struct Scene<'a> {
     pub mode: Mode,
     pub view: &'a View,
-    pub project: &'a Project,
+    pub figure: &'a Figure,
     pub active: Option<usize>,
     /// A Calibration run is active: every click is for it, even on a cross (X1 and Y1 often
     /// share the origin), so crosses are not hit-tested.
@@ -784,11 +789,11 @@ impl Drag {
             // empty canvas is a click (Deselect) unless it moves, then a pan.
             Mode::Navigate => {
                 if let Some((dataset, point)) =
-                    hit_point(scene.project, view, at, scene.active, scene.marker_scale)
+                    hit_point(scene.figure, view, at, scene.active, scene.marker_scale)
                 {
                     (pan_drag, Action::SelectPoint { dataset, point })
                 } else if let Some(slot) =
-                    hit_cross(&scene.project.calibration, view, at, scene.marker_scale)
+                    hit_cross(&scene.figure.calibration, view, at, scene.marker_scale)
                 {
                     (pan_drag, Action::SelectSlot(slot))
                 } else {
@@ -803,9 +808,9 @@ impl Drag {
                 Action::None,
             ),
             Mode::Pick => {
-                match hit_point(scene.project, view, at, scene.active, scene.marker_scale) {
+                match hit_point(scene.figure, view, at, scene.active, scene.marker_scale) {
                     Some((dataset, point)) => {
-                        let p = scene.project.datasets[dataset].points[point];
+                        let p = scene.figure.datasets[dataset].points[point];
                         (
                             Drag::MovePoint {
                                 dataset,
@@ -844,10 +849,10 @@ impl Drag {
             },
             Mode::Calibrate if scene.placing => (Drag::Click { start: at }, Action::None),
             Mode::Calibrate => {
-                match hit_cross(&scene.project.calibration, view, at, scene.marker_scale) {
+                match hit_cross(&scene.figure.calibration, view, at, scene.marker_scale) {
                     Some(slot) => {
                         let p = scene
-                            .project
+                            .figure
                             .calibration
                             .point(slot)
                             .expect("a hit cross is set");
@@ -961,13 +966,8 @@ impl Drag {
                 match (scene.mode, button, moved) {
                     // A right click on a Point (any Dataset) deletes it.
                     (Mode::Pick, BUTTON_RIGHT, false) => {
-                        match hit_point(
-                            scene.project,
-                            view,
-                            start,
-                            scene.active,
-                            scene.marker_scale,
-                        ) {
+                        match hit_point(scene.figure, view, start, scene.active, scene.marker_scale)
+                        {
                             Some((dataset, point)) => Action::DeletePoint { dataset, point },
                             None => Action::None,
                         }
@@ -1083,11 +1083,11 @@ pub const NO_VALUE: &str = "—";
 
 /// The point list of a Dataset: with a complete Calibration, the Points in Export order with
 /// their values as the Export writes them; without one, in pick order with [`NO_VALUE`].
-pub fn point_rows(project: &Project, dataset: usize) -> Vec<PointRow> {
-    let Ok(d) = project.dataset(dataset) else {
+pub fn point_rows(figure: &Figure, dataset: usize) -> Vec<PointRow> {
+    let Ok(d) = figure.dataset(dataset) else {
         return Vec::new();
     };
-    match project.dataset_values(dataset) {
+    match figure.dataset_values(dataset) {
         Ok(values) => export_order(&values)
             .into_iter()
             .map(|i| PointRow {
@@ -1110,7 +1110,7 @@ pub fn point_rows(project: &Project, dataset: usize) -> Vec<PointRow> {
 mod tests {
     use super::*;
     use CalibrationSlot::*;
-    use digiplot_core::{AxisScale, History};
+    use digiplot_core::{AxisScale, History, Project};
 
     fn ticks() -> DetectedAxes {
         let region = digiplot_core::CropRegion::new(0.0, 0.0, 400.0, 300.0).unwrap();
@@ -1207,15 +1207,17 @@ mod tests {
         settings.set_trace_metric(ColourMetric::Rgb);
         settings.trace_tolerance = 90.0;
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| add_dataset_with_trace_defaults(p, "OH", &[], settings.new_dataset_trace()))
-            .unwrap();
-        let d = &h.project().datasets[0];
+        h.edit_figure(0, |p| {
+            add_dataset_with_trace_defaults(p, "OH", &[], settings.new_dataset_trace())
+        })
+        .unwrap();
+        let d = &h.project().figures[0].datasets[0];
         assert_eq!(
             (d.effective_metric(), d.effective_tolerance()),
             (ColourMetric::Rgb, 90.0)
         );
         assert!(h.undo());
-        assert!(h.project().datasets.is_empty());
+        assert!(h.project().figures[0].datasets.is_empty());
         assert!(h.redo());
 
         // The Trace control's operation (no metric, no tolerance) reads the Dataset's values;
@@ -1223,6 +1225,7 @@ mod tests {
         let set = |h: &mut History, metric, tolerance| {
             apply(
                 h,
+                0,
                 Operation::SetTraceSettings {
                     dataset: DatasetRef::Index(0),
                     metric,
@@ -1233,15 +1236,24 @@ mod tests {
         };
         let o = set(&mut h, Some(ColourMetric::DeltaE), None);
         assert!(o.changed);
-        assert_eq!(h.project().datasets[0].effective_tolerance(), 10.0);
+        assert_eq!(
+            h.project().figures[0].datasets[0].effective_tolerance(),
+            10.0
+        );
         set(
             &mut h,
             None,
             Some(slider_tolerance(ColourMetric::DeltaE, 4.4)),
         );
-        assert_eq!(h.project().datasets[0].effective_tolerance(), 4.0);
+        assert_eq!(
+            h.project().figures[0].datasets[0].effective_tolerance(),
+            4.0
+        );
         assert!(h.undo());
-        assert_eq!(h.project().datasets[0].effective_tolerance(), 10.0);
+        assert_eq!(
+            h.project().figures[0].datasets[0].effective_tolerance(),
+            10.0
+        );
 
         // A pale marker 9 delta E from the Dataset colour is found with tolerance 12 only.
         let mut img = RgbaImage::from_pixel(60, 60, [255, 255, 255, 255].into());
@@ -1250,10 +1262,12 @@ mod tests {
                 img.put_pixel(x, y, [90, 215, 215, 255].into());
             }
         }
-        h.edit(|p| p.set_dataset_colour(0, [0, 200, 200])).unwrap();
+        h.edit_figure(0, |p| p.set_dataset_colour(0, [0, 200, 200]))
+            .unwrap();
         let trace = |h: &mut History| {
             apply_with_image(
                 h,
+                0,
                 Operation::AutoTrace {
                     dataset: DatasetRef::Index(0),
                     kind: TraceKind::Markers,
@@ -1275,7 +1289,7 @@ mod tests {
             "{}",
             o.message
         );
-        assert_eq!(h.project().datasets[0].points.len(), 1);
+        assert_eq!(h.project().figures[0].datasets[0].points.len(), 1);
     }
 
     #[test]
@@ -1332,8 +1346,8 @@ mod tests {
     }
 
     /// x: px 100 → 0, px 500 → 100; y: py 400 → 0, py 100 → 30. Datasets A (2 Points), B (1).
-    fn project() -> Project {
-        let mut p = Project::new("fig");
+    fn figure() -> Figure {
+        let mut p = Figure::new("fig");
         let c = &mut p.calibration;
         c.set_point(X1, cp(100.0, 400.0, 0.0)).unwrap();
         c.set_point(X2, cp(500.0, 400.0, 100.0)).unwrap();
@@ -1359,11 +1373,11 @@ mod tests {
         v.image_to_screen(px, py)
     }
 
-    fn scene<'a>(mode: Mode, view: &'a View, project: &'a Project) -> Scene<'a> {
+    fn scene<'a>(mode: Mode, view: &'a View, figure: &'a Figure) -> Scene<'a> {
         Scene {
             mode,
             view,
-            project,
+            figure,
             active: Some(0),
             placing: false,
             marker_scale: 1.0,
@@ -1374,7 +1388,7 @@ mod tests {
     /// Drag from `from` to `to` (image pixels, at zoom 1 and no offset: screen = image) in Zone
     /// mode with `brush`, returning what the release asks for.
     fn paint(
-        project: &Project,
+        figure: &Figure,
         active: Option<usize>,
         brush: Brush,
         path: &[(f64, f64)],
@@ -1384,7 +1398,7 @@ mod tests {
         let s = Scene {
             active,
             brush,
-            ..scene(Mode::Zone, &shown, project)
+            ..scene(Mode::Zone, &shown, figure)
         };
         let (mut d, action) = Drag::press(&s, false, BUTTON_LEFT, path[0]);
         assert_eq!(action, Action::None);
@@ -1408,7 +1422,7 @@ mod tests {
             }
         }
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| {
+        h.edit_figure(0, |p| {
             let d = p.add_dataset("OH")?;
             p.set_dataset_colour(d, [0, 200, 200])
         })
@@ -1416,6 +1430,7 @@ mod tests {
         let trace = |h: &mut History| {
             apply_with_image(
                 h,
+                0,
                 Operation::AutoTrace {
                     dataset: DatasetRef::Index(0),
                     kind: TraceKind::Markers,
@@ -1438,7 +1453,7 @@ mod tests {
             radius: 8.0,
         };
         let path = [(42.0, 45.0), (45.0, 45.0), (48.0, 45.0)];
-        let (d, action) = paint(h.project(), Some(0), brush, &path);
+        let (d, action) = paint(&h.project().figures[0], Some(0), brush, &path);
         assert_eq!(d, Drag::None);
         let Action::Paint { dataset, stamp } = action else {
             panic!("a stroke was expected: {action:?}");
@@ -1452,14 +1467,14 @@ mod tests {
                 radius: 8.0,
             }
         );
-        let o = add_zone_stamp(&mut h, dataset, stamp.clone()).unwrap();
+        let o = add_zone_stamp(&mut h, 0, dataset, stamp.clone()).unwrap();
         assert!(o.changed && o.message.contains("include"), "{o:?}");
-        assert_eq!(h.project().datasets[0].zones, [stamp]);
+        assert_eq!(h.project().figures[0].datasets[0].zones, [stamp]);
 
         // Trace now searches only the painted marker.
         let o = trace(&mut h);
         assert_eq!(o.new_points.len(), 1);
-        let p = h.project().datasets[0].points[0];
+        let p = h.project().figures[0].datasets[0].points[0];
         assert!(
             (40.0..50.0).contains(&p.px) && (40.0..50.0).contains(&p.py),
             "{p:?}"
@@ -1468,17 +1483,17 @@ mod tests {
         // The stroke was one step: undoing the trace and then the stamp restores the whole line.
         assert!(h.undo());
         assert!(h.undo());
-        assert!(h.project().datasets[0].zones.is_empty());
+        assert!(h.project().figures[0].datasets[0].zones.is_empty());
         assert_eq!(trace(&mut h).new_points.len(), 2);
         assert!(h.undo());
         assert!(h.redo());
         assert!(h.redo());
-        assert_eq!(h.project().datasets[0].zones.len(), 1);
+        assert_eq!(h.project().figures[0].datasets[0].zones.len(), 1);
 
         // An Exclude stroke over the include replaces it: the other marker is the one found.
         let click = |h: &History, mode, at: (f64, f64)| {
             let brush = Brush { mode, radius: 12.0 };
-            match paint(h.project(), Some(0), brush, &[at]) {
+            match paint(&h.project().figures[0], Some(0), brush, &[at]) {
                 (_, Action::Paint { dataset: 0, stamp }) => stamp,
                 other => panic!("a click paints a disc: {other:?}"),
             }
@@ -1491,9 +1506,9 @@ mod tests {
                 radius: 12.0,
             }
         );
-        add_zone_stamp(&mut h, 0, stamp).unwrap();
+        add_zone_stamp(&mut h, 0, 0, stamp).unwrap();
         assert_eq!(trace(&mut h).new_points.len(), 1);
-        let p = h.project().datasets[0].points[0];
+        let p = h.project().figures[0].datasets[0].points[0];
         assert!(
             (20.0..30.0).contains(&p.px) && (20.0..30.0).contains(&p.py),
             "{p:?}"
@@ -1501,28 +1516,28 @@ mod tests {
 
         // Painting the include back over the exclude replaces it again.
         let stamp = click(&h, ZoneMode::Include, (45.0, 45.0));
-        add_zone_stamp(&mut h, 0, stamp).unwrap();
+        add_zone_stamp(&mut h, 0, 0, stamp).unwrap();
         assert_eq!(trace(&mut h).new_points.len(), 1);
-        let p = h.project().datasets[0].points[0];
+        let p = h.project().figures[0].datasets[0].points[0];
         assert!((40.0..50.0).contains(&p.px), "{p:?}");
 
         // The Eraser removes either colour: with the zones erased the whole line is traced.
         let stamp = click(&h, ZoneMode::Erase, (45.0, 45.0));
-        add_zone_stamp(&mut h, 0, stamp).unwrap();
-        assert_eq!(h.project().datasets[0].zones.len(), 4);
+        add_zone_stamp(&mut h, 0, 0, stamp).unwrap();
+        assert_eq!(h.project().figures[0].datasets[0].zones.len(), 4);
         assert_eq!(trace(&mut h).new_points.len(), 2);
 
         // Clear zones empties the list in one undo step.
-        let o = clear_zone_stamps(&mut h, 0).unwrap();
+        let o = clear_zone_stamps(&mut h, 0, 0).unwrap();
         assert!(o.message.contains("4 zone stamps"), "{o:?}");
-        assert!(h.project().datasets[0].zones.is_empty());
+        assert!(h.project().figures[0].datasets[0].zones.is_empty());
         assert!(h.undo());
-        assert_eq!(h.project().datasets[0].zones.len(), 4);
+        assert_eq!(h.project().figures[0].datasets[0].zones.len(), 4);
     }
 
     #[test]
     fn painting_needs_an_active_dataset_and_a_point_on_the_image() {
-        let p = project();
+        let p = figure();
         let v = View::new(60.0, 60.0);
         let none = Scene {
             active: None,
@@ -1577,7 +1592,7 @@ mod tests {
     #[test]
     fn a_run_clicks_through_crosses() {
         // X1 is set at the origin; a run places Y1 there too.
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         p.calibration.set_point(X1, cp(60.0, 360.0, 0.0)).unwrap();
         let v = view();
         let origin = screen(&v, 60.0, 360.0);
@@ -1608,7 +1623,7 @@ mod tests {
 
     #[test]
     fn hit_point_prefers_the_active_dataset_then_the_nearest() {
-        let p = project();
+        let p = figure();
         let v = view();
         // A's first Point and B's are 4 screen px apart; both in reach.
         let at = screen(&v, 301.5, 200.0);
@@ -1625,12 +1640,12 @@ mod tests {
         assert_eq!(hit_point(&p, &v, screen(&v, 200.0, 305.0), None, 1.0), None);
         // An out-of-range active index is ignored.
         assert_eq!(hit_point(&p, &v, near_a2, Some(9), 1.0), Some((0, 1)));
-        assert_eq!(hit_point(&Project::new("e"), &v, at, Some(0), 1.0), None);
+        assert_eq!(hit_point(&Figure::new("e"), &v, at, Some(0), 1.0), None);
     }
 
     #[test]
     fn hit_radius_follows_the_marker_scale() {
-        let p = project();
+        let p = figure();
         let v = view();
         // 5 image px at zoom 2 is 10 screen px: out at 1.0, in at 1.5 (radius 12).
         let at = screen(&v, 200.0, 305.0);
@@ -1648,7 +1663,7 @@ mod tests {
 
     #[test]
     fn hit_point_takes_the_later_of_equal_points() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let d = p.add_dataset("A").unwrap();
         p.add_point(d, 50.0, 50.0).unwrap();
         p.add_point(d, 50.0, 50.0).unwrap();
@@ -1658,7 +1673,7 @@ mod tests {
 
     #[test]
     fn hit_cross_finds_the_nearest_set_point() {
-        let p = project();
+        let p = figure();
         let v = view();
         // X1 and Y1 coincide at (100, 400): the later slot wins.
         assert_eq!(
@@ -1680,7 +1695,7 @@ mod tests {
         v.map(String::from)
     }
 
-    /// A run with the four positions of `project()` placed.
+    /// A run with the four positions of `figure()` placed.
     fn placed_run() -> Calibrate {
         let mut cal = Calibrate::start(&Calibration::new());
         for at in [
@@ -1713,7 +1728,7 @@ mod tests {
         );
         assert_eq!(cal.next_slot(), None);
         // Points present: no run, and a click is refused with a hint.
-        let mut set = Calibrate::start(&project().calibration);
+        let mut set = Calibrate::start(&figure().calibration);
         assert!(!set.run && !set.placing());
         assert!(set.place((1.0, 1.0)).unwrap_err().contains("Recalibrate"));
         assert!(set.pending.is_empty());
@@ -1749,39 +1764,42 @@ mod tests {
     #[test]
     fn apply_builds_the_four_points_in_one_edit() {
         let mut history = History::new(Project::new("fig"));
-        let mut cal = Calibrate::start(&history.project().calibration);
+        let mut cal = Calibrate::start(&history.project().figures[0].calibration);
         let early = texts(["0", "100", "0", "30"]);
-        assert!(!cal.can_apply(&history.project().calibration));
+        assert!(!cal.can_apply(&history.project().figures[0].calibration));
         assert!(
-            cal.apply(&history.project().calibration, &early)
+            cal.apply(&history.project().figures[0].calibration, &early)
                 .unwrap_err()
                 .contains("0 of 4")
         );
         cal = placed_run();
-        assert!(cal.can_apply(&history.project().calibration));
+        assert!(cal.can_apply(&history.project().figures[0].calibration));
         let built = cal
-            .apply(&history.project().calibration, &early)
+            .apply(&history.project().figures[0].calibration, &early)
             .expect("a usable Calibration");
         history
             .edit(|p| {
-                p.calibration = built;
+                p.figures[0].calibration = built;
                 Ok::<_, std::convert::Infallible>(())
             })
             .unwrap();
-        assert_eq!(history.project().calibration, project().calibration);
-        assert!(history.project().calibration.is_complete());
-        cal.applied(&history.project().calibration);
+        assert_eq!(
+            history.project().figures[0].calibration,
+            figure().calibration
+        );
+        assert!(history.project().figures[0].calibration.is_complete());
+        cal.applied(&history.project().figures[0].calibration);
         assert!(!cal.run && cal.pending.is_empty());
         assert_eq!(cal.values, texts(["0", "100", "0", "30"]));
         // One undo step brings back the empty Calibration.
         assert!(history.undo());
-        assert_eq!(history.project().calibration, Calibration::new());
+        assert_eq!(history.project().figures[0].calibration, Calibration::new());
         assert!(!history.can_undo());
     }
 
     #[test]
     fn recalibrate_prefills_the_values_and_keeps_the_old_points() {
-        let p = project();
+        let p = figure();
         let mut cal = Calibrate::start(&p.calibration);
         cal.slot = Some(X2);
         assert_eq!(cal.values, texts(["0", "100", "0", "30"]));
@@ -1809,7 +1827,7 @@ mod tests {
 
     #[test]
     fn apply_without_a_run_changes_only_the_values() {
-        let p = project();
+        let p = figure();
         let cal = Calibrate::start(&p.calibration);
         assert!(cal.can_apply(&p.calibration));
         let built = cal
@@ -1886,7 +1904,7 @@ mod tests {
 
     #[test]
     fn undo_or_redo_drops_the_pending_positions() {
-        let p = project();
+        let p = figure();
         let mut cal = Calibrate::start(&Calibration::new());
         cal.place((1.0, 1.0)).unwrap();
         // The undone Calibration is empty: a fresh run.
@@ -1908,7 +1926,7 @@ mod tests {
 
     #[test]
     fn typed_value_texts_are_kept_until_the_fields_start_afresh() {
-        let p = project();
+        let p = figure();
         let typed = texts(["1", "2", "3", "4"]);
         let mut cal = Calibrate::start(&p.calibration);
         // Nothing typed: the Calibration's own values.
@@ -1972,11 +1990,11 @@ mod tests {
             calibration_status(&c),
             "Calibration incomplete: Recalibrate (missing X2, Y1, Y2)."
         );
-        assert_eq!(calibration_status(&project().calibration), "Complete.");
-        let mut bad = project().calibration;
+        assert_eq!(calibration_status(&figure().calibration), "Complete.");
+        let mut bad = figure().calibration;
         bad.x2 = bad.x1;
         assert!(calibration_status(&bad).starts_with("Not usable: "));
-        let mut log = project().calibration;
+        let mut log = figure().calibration;
         assert!(log.set_y_scale(AxisScale::Log10).is_err());
         log.x_scale = AxisScale::Log10; // hand-edited: X1 is 0 on a log axis
         assert!(calibration_status(&log).contains("greater than 0"));
@@ -2028,7 +2046,7 @@ mod tests {
 
     #[test]
     fn selection_stays_valid() {
-        let mut p = project();
+        let mut p = figure();
         let mut s = Selection::default();
         s.normalise(&p);
         assert_eq!(
@@ -2074,7 +2092,7 @@ mod tests {
 
     #[test]
     fn pick_click_adds_and_drag_on_empty_pans() {
-        let p = project();
+        let p = figure();
         let mut v = view();
         let at = screen(&v, 400.0, 150.0);
         let (drag, action) = Drag::press(&scene(Mode::Pick, &v, &p), false, BUTTON_LEFT, at);
@@ -2104,7 +2122,7 @@ mod tests {
 
     #[test]
     fn click_off_the_image_is_reported() {
-        let p = project();
+        let p = figure();
         let v = view();
         let at = screen(&v, -20.0, 100.0);
         for mode in [Mode::Pick, Mode::Calibrate] {
@@ -2118,7 +2136,7 @@ mod tests {
 
     #[test]
     fn pick_drag_on_a_point_moves_it() {
-        let p = project();
+        let p = figure();
         let mut v = view();
         // Grab 2 image px off the Point's centre: it keeps that offset (no jump).
         let at = screen(&v, 202.0, 300.0);
@@ -2159,7 +2177,7 @@ mod tests {
 
     #[test]
     fn right_click_on_a_point_deletes_it_and_right_drag_pans() {
-        let p = project();
+        let p = figure();
         let mut v = view();
         let on = screen(&v, 300.0, 200.0);
         let s = scene(Mode::Pick, &v, &p);
@@ -2203,7 +2221,7 @@ mod tests {
 
     #[test]
     fn a_release_of_another_button_keeps_the_drag() {
-        let p = project();
+        let p = figure();
         let v = view();
         let at = (50.0, 50.0);
         let (d, _) = Drag::press(&scene(Mode::Navigate, &v, &p), true, 1, at);
@@ -2222,7 +2240,7 @@ mod tests {
 
     #[test]
     fn calibrate_click_places_and_drag_on_a_cross_moves_it() {
-        let p = project();
+        let p = figure();
         let mut v = view();
         let s = scene(Mode::Calibrate, &v, &p);
         let empty = screen(&v, 250.0, 250.0);
@@ -2256,7 +2274,7 @@ mod tests {
 
     #[test]
     fn navigate_selects_and_never_adds() {
-        let p = project();
+        let p = figure();
         let mut v = view();
         let s = scene(Mode::Navigate, &v, &p);
 
@@ -2320,7 +2338,7 @@ mod tests {
 
     #[test]
     fn navigate_and_crop_presses() {
-        let p = project();
+        let p = figure();
         let v = view();
         let at = screen(&v, 10.0, 20.0);
         let (d, _) = Drag::press(&scene(Mode::Navigate, &v, &p), false, BUTTON_LEFT, at);
@@ -2344,7 +2362,7 @@ mod tests {
 
     #[test]
     fn point_list_follows_the_export_order() {
-        let mut p = project();
+        let mut p = figure();
         let rows = point_rows(&p, 0);
         assert_eq!(
             rows,

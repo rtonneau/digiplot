@@ -11,13 +11,16 @@ use std::path::{Path, PathBuf};
 
 use digiplot_core::control::unknown_project;
 use digiplot_core::{
-    CropRegion, DetectedAxes, History, IoError, OpOutcome, Operation, ProjectFile, RgbaImage,
-    apply_with_image, detect_axes, image_colours,
+    CropRegion, DetectedAxes, Figure, History, IoError, OpOutcome, Operation, ProjectFile,
+    RgbaImage, apply_with_image, detect_axes, image_colours,
 };
 
 use crate::tools::{
     ExecResult, Executor, Exported, Mode, ProjectInfo, Saved, Step, TabInfo, View, ViewRequest,
 };
+
+/// The Figure every tool acts on, until a tool can name another one.
+const FIGURE: usize = 0;
 
 /// One open Project.
 struct Session {
@@ -27,11 +30,18 @@ struct Session {
 }
 
 impl Session {
-    fn info(&self, note: Option<String>) -> ProjectInfo {
-        ProjectInfo {
-            note,
-            ..ProjectInfo::new(self.file.folder(), &self.history)
-        }
+    /// The Figure the tools act on.
+    fn figure(&self) -> ExecResult<&Figure> {
+        self.history
+            .project()
+            .figure(FIGURE)
+            .map_err(|e| e.to_string())
+    }
+
+    fn info(&self, note: Option<String>) -> ExecResult<ProjectInfo> {
+        let info = ProjectInfo::new(self.file.folder(), &self.history, FIGURE)
+            .map_err(|e| e.to_string())?;
+        Ok(ProjectInfo { note, ..info })
     }
 
     /// Save after a change; on failure put `before` back, so memory and disk agree.
@@ -86,6 +96,8 @@ fn absolute(path: &Path) -> PathBuf {
 
 fn load(file: ProjectFile, project: digiplot_core::Project) -> ExecResult<Session> {
     let image = project
+        .figure(FIGURE)
+        .map_err(|e| e.to_string())?
         .load_image(file.folder())
         .map_err(|e| e.to_string())?
         .to_rgba8();
@@ -142,11 +154,11 @@ impl Headless {
         key: PathBuf,
         session: Session,
         note: Option<String>,
-    ) -> ProjectInfo {
-        let info = session.info(note);
+    ) -> ExecResult<ProjectInfo> {
+        let info = session.info(note)?;
         self.sessions.insert(key.clone(), session);
         self.current = Some(key);
-        info
+        Ok(info)
     }
 }
 
@@ -164,7 +176,7 @@ impl Executor for Headless {
                 let note = "this Project was already open here and project.json is unchanged on \
                             disk: it is current again, with its undo history"
                     .to_string();
-                let info = open.info(Some(note));
+                let info = open.info(Some(note))?;
                 self.current = Some(key);
                 return Ok(info);
             }
@@ -177,7 +189,7 @@ impl Executor for Headless {
              of this Project is dropped"
                 .to_string()
         });
-        Ok(self.make_current(key, session, note))
+        self.make_current(key, session, note)
     }
 
     fn new_project(&mut self, image: &Path, parent: &Path) -> ExecResult<ProjectInfo> {
@@ -192,7 +204,7 @@ impl Executor for Headless {
             })?;
         let key = key(file.folder());
         let session = load(file, project)?;
-        Ok(self.make_current(key, session, None))
+        self.make_current(key, session, None)
     }
 
     fn list_tabs(&mut self) -> ExecResult<Vec<TabInfo>> {
@@ -200,14 +212,14 @@ impl Executor for Headless {
     }
 
     fn state(&mut self, project: Option<&Path>) -> ExecResult<ProjectInfo> {
-        Ok(self.session(project)?.info(None))
+        self.session(project)?.info(None)
     }
 
     fn apply(&mut self, project: Option<&Path>, op: Operation) -> ExecResult<OpOutcome> {
         let s = self.session(project)?;
         let before = s.history.clone();
-        let outcome =
-            apply_with_image(&mut s.history, op, Some(&s.image)).map_err(|e| e.to_string())?;
+        let outcome = apply_with_image(&mut s.history, FIGURE, op, Some(&s.image))
+            .map_err(|e| e.to_string())?;
         if outcome.changed {
             s.save_or_roll_back(before)?;
         }
@@ -216,7 +228,7 @@ impl Executor for Headless {
 
     fn view(&mut self, request: ViewRequest) -> ExecResult<View> {
         let s = self.session(request.project.as_deref())?;
-        View::render(s.history.project(), &s.image, request)
+        View::render(s.figure()?, &s.image, request)
     }
 
     fn detect_axes(
@@ -225,7 +237,7 @@ impl Executor for Headless {
         region: Option<CropRegion>,
     ) -> ExecResult<DetectedAxes> {
         let s = self.session(project)?;
-        Ok(detect_axes(&s.image, region.or(s.history.project().crop)))
+        Ok(detect_axes(&s.image, region.or(s.figure()?.crop)))
     }
 
     fn image_colours(
@@ -234,7 +246,7 @@ impl Executor for Headless {
         region: Option<CropRegion>,
     ) -> ExecResult<Vec<[u8; 3]>> {
         let s = self.session(project)?;
-        Ok(image_colours(&s.image, region.or(s.history.project().crop)))
+        Ok(image_colours(&s.image, region.or(s.figure()?.crop)))
     }
 
     fn undo(&mut self, project: Option<&Path>) -> ExecResult<Step> {
@@ -283,7 +295,7 @@ impl Executor for Headless {
                 s.file.folder().to_path_buf(),
             )));
         }
-        Exported::write(s.history.project(), s.file.folder())
+        Exported::write(s.figure()?, s.file.folder())
     }
 }
 
@@ -349,12 +361,12 @@ mod tests {
         );
 
         add(&mut h, "OH").unwrap();
-        assert_eq!(on_disk(&info.folder).datasets.len(), 1);
+        assert_eq!(on_disk(&info.folder).figures[0].datasets.len(), 1);
         h.undo(None).unwrap();
-        assert!(on_disk(&info.folder).datasets.is_empty());
+        assert!(on_disk(&info.folder).figures[0].datasets.is_empty());
         let step = h.redo(None).unwrap();
         assert!(step.can_undo && !step.can_redo);
-        assert_eq!(on_disk(&info.folder).datasets.len(), 1);
+        assert_eq!(on_disk(&info.folder).figures[0].datasets.len(), 1);
         assert_eq!(h.redo(None).unwrap_err(), "nothing to redo");
         h.save(None).unwrap();
     }
@@ -368,7 +380,7 @@ mod tests {
 
         // Someone else (the window) saves the Project.
         let mut theirs = on_disk(&folder);
-        theirs.add_dataset("theirs").unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
         theirs.save(&folder).unwrap();
         let bytes = std::fs::read(folder.join("project.json")).unwrap();
 
@@ -436,8 +448,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(on_disk(&first).datasets.len(), 1);
-        assert!(on_disk(&second).datasets.is_empty());
+        assert_eq!(on_disk(&first).figures[0].datasets.len(), 1);
+        assert!(on_disk(&second).figures[0].datasets.is_empty());
         assert_eq!(h.state(Some(&first)).unwrap().state.datasets.len(), 1);
         assert!(h.state(None).unwrap().state.datasets.is_empty());
         assert!(
@@ -447,7 +459,7 @@ mod tests {
                 .any(|t| t.active && t.name == "second")
         );
         h.undo(Some(&first)).unwrap();
-        assert!(on_disk(&first).datasets.is_empty());
+        assert!(on_disk(&first).figures[0].datasets.is_empty());
 
         let nowhere = dir.path().join("nowhere.digiplot");
         let err = h.state(Some(&nowhere)).unwrap_err();
@@ -530,7 +542,11 @@ mod tests {
             },
         };
         h.apply(None, zone(ZoneMode::Exclude)).unwrap();
-        assert_eq!(on_disk(&folder).datasets[0].zones.len(), 1, "saved at once");
+        assert_eq!(
+            on_disk(&folder).figures[0].datasets[0].zones.len(),
+            1,
+            "saved at once"
+        );
         let err = trace(&mut h).unwrap_err();
         assert!(err.contains("found no"), "{err}");
         h.apply(None, zone(ZoneMode::Erase)).unwrap();
@@ -552,10 +568,10 @@ mod tests {
         // Undo takes the last stamp back, and the file follows.
         h.undo(None).unwrap();
         h.undo(None).unwrap();
-        assert_eq!(on_disk(&folder).datasets[0].zones.len(), 1);
+        assert_eq!(on_disk(&folder).figures[0].datasets[0].zones.len(), 1);
         h.apply(None, Operation::ClearZones { dataset: 0.into() })
             .unwrap();
-        assert!(on_disk(&folder).datasets[0].zones.is_empty());
+        assert!(on_disk(&folder).figures[0].datasets[0].zones.is_empty());
     }
 
     #[test]

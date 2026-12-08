@@ -32,9 +32,9 @@ use std::time::Duration;
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
-    IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, apply, apply_with_image,
-    classify_dropped, detect_axes, digitise_command, export_file_name, format_value,
-    overlay_file_name, save_export, save_overlay,
+    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, apply,
+    apply_with_image, classify_dropped, detect_axes, digitise_command, export_file_name,
+    format_value, overlay_file_name, save_export, save_overlay,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -106,6 +106,16 @@ struct ZoneView {
     dataset: usize,
     stamps: Vec<ZoneStamp>,
     crop: Option<CropRegion>,
+}
+
+/// An edit that came to nothing, as the status line says it (see `App::edit`): the refusal of
+/// the edit itself, or of the History for a Figure that is not there.
+struct Refused(String);
+
+impl From<ProjectError> for Refused {
+    fn from(e: ProjectError) -> Self {
+        Self(e.to_string())
+    }
 }
 
 struct App {
@@ -318,7 +328,7 @@ impl App {
             .tab()
             .selection
             .active
-            .and_then(|d| self.project()?.datasets.get(d))
+            .and_then(|d| self.figure()?.datasets.get(d))
             .map(|d| d.effective_metric());
         let Some(metric) = metric else {
             return;
@@ -339,7 +349,7 @@ impl App {
             metric,
             tolerance,
         };
-        match apply(&mut s.history, op) {
+        match apply(&mut s.history, s.active_figure, op) {
             Ok(outcome) if outcome.changed => {
                 self.info(format!("{}. Ctrl+Z undoes it.", outcome.message))
             }
@@ -387,15 +397,15 @@ impl App {
         self.tabs.session_mut()
     }
 
-    fn project(&self) -> Option<&Project> {
-        self.session().map(Session::project)
+    fn figure(&self) -> Option<&Figure> {
+        self.session().map(Session::figure)
     }
 
     /// The detected axes of the image within the Project's Crop region, cached until either
     /// the image (a new Session) or the Crop region changes.
     fn axes(&mut self) -> Option<&DetectedAxes> {
         let s = self.session_mut()?;
-        let crop = s.history.project().crop;
+        let crop = s.figure().crop;
         if s.axes
             .as_ref()
             .is_none_or(|(for_crop, _)| *for_crop != crop)
@@ -409,7 +419,7 @@ impl App {
     /// (or they never were). Every Crop change and every load goes through [`App::frame`].
     fn refresh_colours(&mut self) {
         if let Some(s) = self.session_mut() {
-            let crop = s.project().crop;
+            let crop = s.figure().crop;
             if s.colours_for != Some(crop) {
                 s.image_colours = digiplot_core::image_colours(&s.image, crop);
                 s.colours_for = Some(crop);
@@ -432,7 +442,7 @@ impl App {
         if let Some(s) = self.session_mut() {
             let crop = match mode {
                 state::Mode::Crop => None,
-                _ => s.project().crop.map(Rect::from),
+                _ => s.figure().crop.map(Rect::from),
             };
             s.view.set_crop(crop);
             fit(ui, s);
@@ -451,7 +461,7 @@ impl App {
         let tab = self.tabs.active_mut();
         tab.mode = mode;
         tab.drag = Drag::None;
-        tab.calibrate = match tab.session.as_ref().map(Session::project) {
+        tab.calibrate = match tab.session.as_ref().map(Session::figure) {
             Some(p) if mode == state::Mode::Calibrate => Calibrate::start(&p.calibration),
             _ => Calibrate::default(),
         };
@@ -462,16 +472,19 @@ impl App {
         self.info(mode_hint(mode));
     }
 
-    /// Apply a Project edit through the History; a refusal from core goes to the status line.
-    fn edit<R, E: Display>(&mut self, f: impl FnOnce(&mut Project) -> Result<R, E>) -> Option<R> {
+    /// Apply an edit of the tab's Figure through the History; a refusal from core goes to the
+    /// status line.
+    fn edit<R, E: Display>(&mut self, f: impl FnOnce(&mut Figure) -> Result<R, E>) -> Option<R> {
         let tab = self.tabs.active_mut();
         let s = tab.session.as_mut()?;
-        match s.history.edit(f) {
+        match s.history.edit_figure(s.active_figure, |p| {
+            f(p).map_err(|e| Refused(e.to_string()))
+        }) {
             Ok(r) => {
-                tab.selection.normalise(s.project());
+                tab.selection.normalise(s.figure());
                 Some(r)
             }
-            Err(e) => {
+            Err(Refused(e)) => {
                 self.error(format!("Refused: {e}"));
                 None
             }
@@ -487,20 +500,20 @@ impl App {
         let Some(s) = tab.session.as_mut() else {
             return;
         };
-        let crop = s.project().crop;
+        let crop = s.figure().crop;
         let done = if back {
             s.history.undo()
         } else {
             s.history.redo()
         };
-        let crop_changed = s.project().crop != crop;
+        let crop_changed = s.figure().crop != crop;
         // Indexes may now name other Points: drop the selected one.
         tab.selection.point = None;
-        tab.selection.normalise(s.project());
+        tab.selection.normalise(s.figure());
         // A run's pending crosses are dropped (the value fields follow the Calibration again).
         tab.calibrate.typed = None;
         if tab.mode == state::Mode::Calibrate {
-            tab.calibrate.after_history(&s.project().calibration);
+            tab.calibrate.after_history(&s.figure().calibration);
         }
         self.force_cal_values = true;
         if crop_changed {
@@ -549,7 +562,7 @@ impl App {
             let Some(slot) = tab.calibrate.slot else {
                 return;
             };
-            let Some(old) = s.project().calibration.point(slot) else {
+            let Some(old) = s.figure().calibration.point(slot) else {
                 return;
             };
             let point = CalibrationPoint {
@@ -558,10 +571,11 @@ impl App {
                 value: old.value,
             };
             let key = format!("nudge:cal:{}", slot_name(slot));
-            match s
-                .history
-                .edit_merged(&key, |p| p.calibration.set_point(slot, point))
-            {
+            match s.history.edit_figure_merged(s.active_figure, &key, |p| {
+                p.calibration
+                    .set_point(slot, point)
+                    .map_err(ProjectError::from)
+            }) {
                 Ok(()) => self.info(format!(
                     "{} moved to px {:.1}, py {:.1}.",
                     slot_name(slot),
@@ -575,14 +589,14 @@ impl App {
         let Some((d, i)) = tab.selection.point else {
             return;
         };
-        let Some(old) = s.project().datasets.get(d).and_then(|ds| ds.points.get(i)) else {
+        let Some(old) = s.figure().datasets.get(d).and_then(|ds| ds.points.get(i)) else {
             return;
         };
         let to = (old.px + delta.0, old.py + delta.1);
         let key = format!("nudge:point:{d}:{i}");
         match s
             .history
-            .edit_merged(&key, |p| p.move_point(d, i, to.0, to.1))
+            .edit_figure_merged(s.active_figure, &key, |p| p.move_point(d, i, to.0, to.1))
         {
             Ok(()) => {
                 let text = self.point_text(d, i);
@@ -613,7 +627,7 @@ impl App {
         let scene = Scene {
             mode: tab.mode,
             view: &s.view,
-            project: s.project(),
+            figure: s.figure(),
             active: tab.selection.active,
             placing,
             marker_scale,
@@ -653,7 +667,7 @@ impl App {
         let scene = Scene {
             mode: tab.mode,
             view: &s.view,
-            project: s.project(),
+            figure: s.figure(),
             active: tab.selection.active,
             placing,
             marker_scale,
@@ -717,9 +731,9 @@ impl App {
             ZoneMode::Exclude => "exclude",
             ZoneMode::Erase => "erase",
         };
-        match state::add_zone_stamp(&mut s.history, dataset, stamp) {
+        match state::add_zone_stamp(&mut s.history, s.active_figure, dataset, stamp) {
             Ok(outcome) => {
-                tab.selection.normalise(s.project());
+                tab.selection.normalise(s.figure());
                 self.info(format!(
                     "Painted {what} zone: {}. Ctrl+Z undoes it.",
                     outcome.message
@@ -749,7 +763,7 @@ impl App {
         let Some(s) = self.session_mut() else {
             return;
         };
-        match state::clear_zone_stamps(&mut s.history, d) {
+        match state::clear_zone_stamps(&mut s.history, s.active_figure, d) {
             Ok(outcome) => self.info(format!("{}. Ctrl+Z undoes it.", outcome.message)),
             Err(e) => self.error(format!("Refused: {e}")),
         }
@@ -757,7 +771,7 @@ impl App {
 
     /// `point 3 of OH (x 1.5, y 20.0)`, values while the Calibration is complete.
     fn point_text(&self, dataset: usize, point: usize) -> String {
-        let Some(p) = self.project() else {
+        let Some(p) = self.figure() else {
             return String::new();
         };
         let name = p.dataset(dataset).map(|d| d.name.as_str()).unwrap_or("?");
@@ -881,7 +895,7 @@ impl App {
     /// stay until Apply and whose values fill the fields.
     fn recalibrate(&mut self, ui: &AppWindow) {
         self.set_mode(ui, state::Mode::Calibrate);
-        let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
+        let Some(cal) = self.figure().map(|p| p.calibration.clone()) else {
             return;
         };
         self.tab_mut().calibrate.recalibrate(&cal);
@@ -893,7 +907,7 @@ impl App {
     /// edit; without, the values at the current positions. A refusal shows the error and keeps
     /// the run and the Project.
     fn apply_calibration(&mut self, texts: [String; 4]) {
-        let Some(p) = self.project() else {
+        let Some(p) = self.figure() else {
             return;
         };
         let was_run = self.tab().calibrate.run;
@@ -934,7 +948,7 @@ impl App {
     }
 
     fn move_cross(&mut self, slot: CalibrationSlot, to: (f64, f64)) {
-        let Some(old) = self.project().and_then(|p| p.calibration.point(slot)) else {
+        let Some(old) = self.figure().and_then(|p| p.calibration.point(slot)) else {
             return;
         };
         let point = CalibrationPoint {
@@ -991,7 +1005,7 @@ impl App {
     fn select_dataset(&mut self, index: usize) {
         self.end_nudge_run();
         let Some(name) = self
-            .project()
+            .figure()
             .and_then(|p| p.datasets.get(index))
             .map(|d| d.name.clone())
         else {
@@ -1035,10 +1049,10 @@ impl App {
             replace,
             sampling,
         };
-        match apply_with_image(&mut s.history, op, Some(&s.image)) {
+        match apply_with_image(&mut s.history, s.active_figure, op, Some(&s.image)) {
             Ok(outcome) => {
                 tab.selection.point = None;
-                tab.selection.normalise(s.project());
+                tab.selection.normalise(s.figure());
                 self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
             }
             Err(e) => self.error(format!("Refused: {e}")),
@@ -1054,7 +1068,7 @@ impl App {
             self.tab_mut().selection.select_dataset(i);
             self.clear_dataset_name = true;
             self.apply_trace_defaults = true;
-            let name = self.project().map(|p| p.datasets[i].name.clone());
+            let name = self.figure().map(|p| p.datasets[i].name.clone());
             self.info(format!(
                 "Added Dataset `{}`; it is the active one.",
                 name.unwrap_or_default()
@@ -1069,7 +1083,7 @@ impl App {
             return;
         };
         let name = self
-            .project()
+            .figure()
             .and_then(|p| p.datasets.get(d))
             .map(|d| d.name.clone());
         if self.edit(|p| p.set_dataset_colour(d, colour)).is_some() {
@@ -1100,7 +1114,7 @@ impl App {
         };
         self.refresh_hex = true;
         match state::parse_hex(text) {
-            Ok(c) if self.project().is_some_and(|p| p.colour_of(d) == c) => {}
+            Ok(c) if self.figure().is_some_and(|p| p.colour_of(d) == c) => {}
             Ok(c) => self.set_colour(c),
             Err(message) => self.error(message),
         }
@@ -1142,10 +1156,10 @@ impl App {
         let Some(d) = self.tab().selection.active else {
             return;
         };
-        let old = self.project().map(|p| p.datasets[d].name.clone());
+        let old = self.figure().map(|p| p.datasets[d].name.clone());
         if self.edit(|p| p.rename_dataset(d, name)).is_some() {
             self.clear_dataset_name = true;
-            let new = self.project().map(|p| p.datasets[d].name.clone());
+            let new = self.figure().map(|p| p.datasets[d].name.clone());
             self.info(format!(
                 "Renamed `{}` to `{}`.",
                 old.unwrap_or_default(),
@@ -1172,7 +1186,7 @@ impl App {
         self.end_nudge_run();
         if let Some(d) = self.tab().selection.active
             && self
-                .project()
+                .figure()
                 .is_some_and(|p| point < p.datasets[d].points.len())
         {
             self.tab_mut().selection.select_point(d, point);
@@ -1188,7 +1202,7 @@ impl App {
         let Some(field) = MetaField::from_key(key) else {
             return;
         };
-        let Some(before) = self.project().map(|p| p.metadata.clone()) else {
+        let Some(before) = self.figure().map(|p| p.metadata.clone()) else {
             return;
         };
         if state::field_text(&before, field) == text {
@@ -1199,10 +1213,10 @@ impl App {
         if self
             .edit(|p| state::set_field(&mut p.metadata, field, text))
             .is_some()
-            && self.project().is_some_and(|p| p.metadata != before)
+            && self.figure().is_some_and(|p| p.metadata != before)
         {
             let shown = self
-                .project()
+                .figure()
                 .map(|p| state::field_text(&p.metadata, field))
                 .unwrap_or_default();
             if shown.is_empty() || shown == state::UNSET {
@@ -1217,7 +1231,7 @@ impl App {
         let Some(s) = self.session() else {
             return;
         };
-        match save_export(s.project(), s.folder()) {
+        match save_export(s.figure(), s.folder()) {
             Ok(path) => self.info(format!("Exported {}.", path.display())),
             Err(e) => self.error(e.to_string()),
         }
@@ -1227,7 +1241,7 @@ impl App {
         let Some(s) = self.session() else {
             return;
         };
-        match save_overlay(s.project(), s.folder()) {
+        match save_overlay(s.figure(), s.folder()) {
             Ok(path) => self.info(format!("Overlay written to {}.", path.display())),
             Err(e) => self.error(format!("Could not write the Overlay: {e}")),
         }
@@ -1266,7 +1280,7 @@ impl App {
             ));
             return;
         }
-        let Some(cal) = self.project().map(|p| p.calibration.clone()) else {
+        let Some(cal) = self.figure().map(|p| p.calibration.clone()) else {
             return;
         };
         if state::point_count(&cal) > 0 {
@@ -1301,7 +1315,7 @@ impl App {
     }
 
     fn clear_crop(&mut self, ui: &AppWindow) {
-        let has_crop = self.project().is_some_and(|p| p.crop.is_some());
+        let has_crop = self.figure().is_some_and(|p| p.crop.is_some());
         if has_crop && self.edit(|p| p.set_crop(None)).is_some() {
             self.frame(ui);
             self.info("Crop region cleared.");
@@ -1371,7 +1385,7 @@ impl App {
         if let Some(s) = tab.session.as_mut() {
             let crop = match mode {
                 state::Mode::Crop => None,
-                _ => s.project().crop.map(Rect::from),
+                _ => s.figure().crop.map(Rect::from),
             };
             s.view.set_crop(crop);
             s.view.set_viewport(
@@ -1521,9 +1535,9 @@ impl App {
                     // Indexes may now name other Points: drop the selected one.
                     tab.selection.point = None;
                     if let Some(s) = &tab.session {
-                        tab.selection.normalise(s.project());
+                        tab.selection.normalise(s.figure());
                         if calibration {
-                            let cal = &s.project().calibration;
+                            let cal = &s.figure().calibration;
                             tab.calibrate.typed = None;
                             if tab.mode == state::Mode::Calibrate {
                                 tab.calibrate.after_history(cal);
@@ -1638,13 +1652,13 @@ fn rgb_color([r, g, b]: [u8; 3]) -> Color {
     Color::from_rgb_u8(r, g, b)
 }
 
-fn colour(p: &Project, index: usize) -> Color {
+fn colour(p: &Figure, index: usize) -> Color {
     rgb_color(p.colour_of(index))
 }
 
 /// The Points to draw: every Dataset in its colour, the active one last (on top), the Point
 /// being dragged where it is dragged.
-fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
+fn markers(p: &Figure, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
     let moving = drag.moving_point();
     let n = p.datasets.len();
     let order = (0..n)
@@ -1673,7 +1687,7 @@ fn markers(p: &Project, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
 /// The Calibration crosses to draw: each set point tagged with its value (the old ones stay
 /// during a run, until Apply), the one being dragged where it is dragged, and the run's pending
 /// crosses, still waiting for their values.
-fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -> Vec<CalCross> {
+fn crosses(p: &Figure, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -> Vec<CalCross> {
     let cal = &p.calibration;
     let moving = drag.moving_cross();
     let mut out = Vec::new();
@@ -1706,7 +1720,7 @@ fn crosses(p: &Project, calibrate: &Calibrate, mode: state::Mode, drag: &Drag) -
     out
 }
 
-fn calibration_prompt(app: &App, p: &Project) -> String {
+fn calibration_prompt(app: &App, p: &Figure) -> String {
     let cal = &app.tab().calibrate;
     if app.tab().mode == state::Mode::Calibrate && cal.run {
         return match cal.next_slot() {
@@ -1744,7 +1758,7 @@ fn set_meta_text(ui: &AppWindow, field: MetaField, text: SharedString) {
 
 /// Set the metadata fields from the Project: text fields only where their text changed (or the
 /// user just edited them), combo boxes always.
-fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Project>) {
+fn push_metadata(ui: &AppWindow, app: &mut App, p: Option<&Figure>) {
     app.fields_owner.set(app.tab().id);
     let meta = p.map(|p| p.metadata.clone()).unwrap_or_default();
     let texts: Vec<String> = MetaField::TEXT
@@ -1789,7 +1803,7 @@ fn push_zones(
     shown_zones: &mut Option<ZoneView>,
     shown_radius: &mut Option<f64>,
 ) {
-    let p = s.project();
+    let p = s.figure();
     let active = app.selection.active.filter(|d| *d < p.datasets.len());
     ui.set_has_zones(active.is_some_and(|d| !p.datasets[d].zones.is_empty()));
     ui.set_zone_info(
@@ -1998,10 +2012,16 @@ fn push(ui: &AppWindow, app: &mut App) {
         return;
     };
     let tab = app.tabs.active();
-    let p = s.project();
+    let project = s.project();
+    let p = s.figure();
     let dirty = if s.is_dirty() { "*" } else { "" };
     ui.set_window_title(
-        format!("{}{dirty} - digiplot{}", p.name, port_tag(app.control_port)).into(),
+        format!(
+            "{}{dirty} - digiplot{}",
+            project.name,
+            port_tag(app.control_port)
+        )
+        .into(),
     );
     ui.set_has_project(true);
     ui.set_can_undo(s.history.can_undo());
@@ -2583,7 +2603,7 @@ impl Ctx {
             let tab = app.tab();
             let dataset = tab.selection.active;
             let existing = dataset
-                .and_then(|d| app.project()?.datasets.get(d))
+                .and_then(|d| app.figure()?.datasets.get(d))
                 .map(|d| (d.name.clone(), d.points.len()));
             (tab.id, dataset, existing)
         };

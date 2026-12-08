@@ -1,14 +1,19 @@
-//! The Project model: Crop region, Calibration, Datasets of Points, Metadata.
+//! The Project model: a [`Project`] of ordered [`Figure`]s, each holding a Crop region, Calibration,
+//! Datasets of Points and Metadata.
 //!
 //! Disk I/O lives in `io`. Points are stored as pixels in the full image's space (y down); their data values
 //! are computed from the Calibration, and only when it is complete.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{Calibration, CalibrationError};
-use crate::metadata::Metadata;
+use crate::export::slug;
+use crate::metadata::{Metadata, RecordType, Source, XCondition};
 use crate::overlay::PALETTE;
 use crate::trace::ColourMetric;
 
@@ -210,6 +215,7 @@ pub enum ProjectError {
     BlankName,
     DuplicateName(String),
     NoSuchDataset(usize),
+    NoSuchFigure(usize),
     NoSuchPoint {
         dataset: usize,
         point: usize,
@@ -229,6 +235,7 @@ impl fmt::Display for ProjectError {
             Self::BlankName => f.write_str("a dataset name must not be blank"),
             Self::DuplicateName(n) => write!(f, "a dataset named `{n}` already exists"),
             Self::NoSuchDataset(i) => write!(f, "no dataset at index {i}"),
+            Self::NoSuchFigure(i) => write!(f, "no figure at index {i}"),
             Self::NoSuchPoint { dataset, point } => {
                 write!(f, "no point {point} in dataset {dataset}")
             }
@@ -253,12 +260,99 @@ impl From<CalibrationError> for ProjectError {
     }
 }
 
-/// Everything a digitisation holds, apart from the image file itself.
+/// The Project metadata a new [`Figure`] starts from (Paper, Source, Record type, X condition, X
+/// unit, Y unit). A Figure copies it and then owns its copy: a later edit here does not reach the
+/// Figures already made.
+///
+/// Format 1 has no place for it, so it is not written to disk yet and reads back empty.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedMetadata {
+    pub paper: Option<String>,
+    pub source: Option<Source>,
+    pub record_type: Option<RecordType>,
+    pub x_condition: Option<XCondition>,
+    pub x_unit: Option<String>,
+    pub y_unit: Option<String>,
+}
+
+/// A digitisation project: a name, the Shared metadata and one or more Figures in order (never
+/// none).
+///
+/// Per-image work (Crop region, Calibration, Datasets, Metadata, Export, Overlay) belongs to a
+/// [`Figure`]. Disk I/O lives in `io`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
+    #[serde(default)]
+    pub shared: SharedMetadata,
+    pub figures: Vec<Figure>,
+}
+
+impl Project {
+    /// A Project of one empty Figure, whose slug is the slug of the name (empty when the name
+    /// has no ASCII letter or digit).
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let figure = Figure::new(slug(&name));
+        Self::from_figure(name, figure)
+    }
+
+    /// A Project of one Figure, with no Shared metadata.
+    pub fn from_figure(name: impl Into<String>, figure: Figure) -> Self {
+        Self {
+            name: name.into(),
+            shared: SharedMetadata::default(),
+            figures: vec![figure],
+        }
+    }
+
+    /// The Figure at `index`.
+    pub fn figure(&self, index: usize) -> Result<&Figure, ProjectError> {
+        self.figures
+            .get(index)
+            .ok_or(ProjectError::NoSuchFigure(index))
+    }
+
+    /// The Figure at `index`, to change.
+    pub fn figure_mut(&mut self, index: usize) -> Result<&mut Figure, ProjectError> {
+        self.figures
+            .get_mut(index)
+            .ok_or(ProjectError::NoSuchFigure(index))
+    }
+}
+
+/// A one-Figure shorthand: a Project reads and writes as its first Figure, so code written for
+/// one image per Project (and `tests/literarthur_import.rs`, which stays as it was) works on a
+/// Project of one Figure as before. Code that can meet several Figures names the one it means
+/// with [`Project::figure`] or an index into `figures`.
+///
+/// Panics if `figures` is empty, which a Project never is.
+impl Deref for Project {
+    type Target = Figure;
+
+    fn deref(&self) -> &Figure {
+        &self.figures[0]
+    }
+}
+
+impl DerefMut for Project {
+    fn deref_mut(&mut self) -> &mut Figure {
+        &mut self.figures[0]
+    }
+}
+
+/// Everything one digitised image holds, apart from the image file itself: its Crop region,
+/// Calibration, Datasets and Metadata. The per-image methods of the model are here.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Figure {
+    /// The Figure's name in file names: lower-case ASCII letters, digits and `-` (see
+    /// [`crate::export::slug`]). The Export and Overlay are named after it when the metadata
+    /// names no figure.
+    #[serde(default)]
+    pub slug: String,
     /// Fixed name of the image copy inside the Project folder (`image.png` or `image.jpg`);
-    /// empty for a Project not yet created on disk.
+    /// empty for a Figure not yet created on disk.
     #[serde(default)]
     pub image_file: String,
     /// Pixel size of the image.
@@ -276,12 +370,25 @@ pub struct Project {
     pub metadata: Metadata,
 }
 
-impl Project {
-    pub fn new(name: impl Into<String>) -> Self {
+impl Figure {
+    /// An empty Figure with this slug.
+    pub fn new(slug: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
+            slug: slug.into(),
             ..Self::default()
         }
+    }
+
+    /// The slug of a Figure made from a Project `name` (the Project name of a format-1 file) and
+    /// the in-folder image name: the slug of the name, else that of the image's stem, else empty.
+    pub fn slug_for(name: &str, image_file: &str) -> String {
+        let stem = Path::new(image_file)
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        Some(slug(name))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| slug(stem))
     }
 
     /// Set or clear the Crop region.
@@ -298,7 +405,7 @@ impl Project {
         self.add_dataset_with_image_colours(name, &[])
     }
 
-    /// Like [`Project::add_dataset`], but the starting colour is the first of `image_colours`
+    /// Like [`Figure::add_dataset`], but the starting colour is the first of `image_colours`
     /// no other Dataset uses (see [`crate::colours::starting_colour`]).
     pub fn add_dataset_with_image_colours(
         &mut self,
@@ -328,7 +435,7 @@ impl Project {
             .unwrap_or(PALETTE[self.datasets.len() % PALETTE.len()])
     }
 
-    /// Give every Dataset without a colour `PALETTE[index % 8]` (Projects from before colours).
+    /// Give every Dataset without a colour `PALETTE[index % 8]` (Figures from before colours).
     pub fn fill_missing_colours(&mut self) {
         for (i, d) in self.datasets.iter_mut().enumerate() {
             d.colour.get_or_insert(PALETTE[i % PALETTE.len()]);
@@ -494,7 +601,7 @@ mod tests {
         CalibrationPoint { px, py, value }
     }
 
-    fn calibrate(p: &mut Project) {
+    fn calibrate(p: &mut Figure) {
         let c = &mut p.calibration;
         c.set_point(X1, cp(100.0, 400.0, 0.0)).unwrap();
         c.set_point(X2, cp(300.0, 400.0, 10.0)).unwrap();
@@ -504,7 +611,7 @@ mod tests {
 
     #[test]
     fn trace_settings_default_to_delta_e_10_and_resolve_per_metric() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let a = p.add_dataset("OH").unwrap();
         let d = p.dataset(a).unwrap();
         assert_eq!(d.metric, None);
@@ -609,15 +716,15 @@ mod tests {
         assert!(d.zones.is_empty());
         assert!(!serde_json::to_string(&d).unwrap().contains("zones"));
 
-        // A whole Project from before zones loads too, and its Datasets stay as they were.
-        let project = r#"{"name": "fig", "datasets": [{"name": "OH", "points": []}]}"#;
-        let p: Project = serde_json::from_str(project).unwrap();
+        // A whole Figure from before zones loads too, and its Datasets stay as they were.
+        let figure = r#"{"datasets": [{"name": "OH", "points": []}]}"#;
+        let p: Figure = serde_json::from_str(figure).unwrap();
         assert!(p.datasets[0].zones.is_empty());
     }
 
     #[test]
     fn zone_stamps_round_trip_in_order_with_their_documented_json() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let a = p.add_dataset("OH").unwrap();
         let stamps = [
             rect_stamp(ZoneMode::Include),
@@ -671,7 +778,7 @@ mod tests {
 
     #[test]
     fn unusable_zone_numbers_are_refused() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let a = p.add_dataset("OH").unwrap();
         let rect = |x: f64, width: f64| ZoneShape::Rect {
             x,
@@ -722,7 +829,7 @@ mod tests {
 
     #[test]
     fn dataset_names_are_unique_and_non_blank() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         assert_eq!(p.add_dataset("OH").unwrap(), 0);
         assert_eq!(p.add_dataset("  H2O2 ").unwrap(), 1);
         assert_eq!(p.datasets[1].name, "H2O2");
@@ -743,7 +850,7 @@ mod tests {
 
     #[test]
     fn new_datasets_take_unused_palette_colours_then_cycle() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         for i in 0..9 {
             p.add_dataset(&format!("d{i}")).unwrap();
         }
@@ -765,20 +872,21 @@ mod tests {
     fn set_colour_is_refused_out_of_range_and_undoable() {
         use crate::history::History;
         let mut h = History::new(Project::new("fig"));
-        h.edit(|p| p.add_dataset("A")).unwrap();
+        h.edit_figure(0, |f| f.add_dataset("A")).unwrap();
         assert_eq!(
-            h.edit(|p| p.set_dataset_colour(3, [1, 2, 3])),
+            h.edit_figure(0, |f| f.set_dataset_colour(3, [1, 2, 3])),
             Err(ProjectError::NoSuchDataset(3))
         );
-        h.edit(|p| p.set_dataset_colour(0, [9, 8, 7])).unwrap();
-        assert_eq!(h.project().datasets[0].colour, Some([9, 8, 7]));
+        h.edit_figure(0, |f| f.set_dataset_colour(0, [9, 8, 7]))
+            .unwrap();
+        assert_eq!(h.project().figures[0].datasets[0].colour, Some([9, 8, 7]));
         assert!(h.undo());
-        assert_eq!(h.project().datasets[0].colour, Some(PALETTE[0]));
+        assert_eq!(h.project().figures[0].datasets[0].colour, Some(PALETTE[0]));
     }
 
     #[test]
     fn deleting_a_dataset_keeps_the_other_colours() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         for n in ["A", "B", "C"] {
             p.add_dataset(n).unwrap();
         }
@@ -792,7 +900,7 @@ mod tests {
 
     #[test]
     fn missing_colours_are_filled_by_index() {
-        let mut p: Project = serde_json::from_str(
+        let mut p: Figure = serde_json::from_str(
             r#"{"name":"x","datasets":[{"name":"a","points":[]},{"name":"b","points":[],"colour":[5,6,7]},{"name":"c","points":[]}]}"#,
         )
         .unwrap();
@@ -805,7 +913,7 @@ mod tests {
 
     #[test]
     fn rename_keeps_the_rules() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         p.add_dataset("A").unwrap();
         p.add_dataset("B").unwrap();
         assert_eq!(
@@ -826,7 +934,7 @@ mod tests {
 
     #[test]
     fn points_are_pixels_and_values_need_a_complete_calibration() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let d = p.add_dataset("OH").unwrap();
         let i = p.add_point(d, 200.0, 300.0).unwrap();
         assert_eq!(
@@ -857,7 +965,7 @@ mod tests {
 
     #[test]
     fn values_follow_a_recalibration() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let d = p.add_dataset("OH").unwrap();
         p.add_point(d, 200.0, 300.0).unwrap();
         calibrate(&mut p);
@@ -868,7 +976,7 @@ mod tests {
 
     #[test]
     fn move_and_remove_points() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let d = p.add_dataset("OH").unwrap();
         p.add_point(d, 1.0, 2.0).unwrap();
         p.add_point(d, 3.0, 4.0).unwrap();
@@ -899,7 +1007,7 @@ mod tests {
 
     #[test]
     fn crop_region_is_a_full_image_rectangle() {
-        let mut p = Project::new("fig");
+        let mut p = Figure::new("fig");
         let c = CropRegion::new(10.0, 20.0, 300.0, 200.0).unwrap();
         p.set_crop(Some(c)).unwrap();
         assert_eq!(p.crop, Some(c));
@@ -929,8 +1037,8 @@ mod tests {
     }
 
     #[test]
-    fn project_serde_round_trip() {
-        let mut p = Project::new("fig");
+    fn figure_serde_round_trip() {
+        let mut p = Figure::new("fig");
         calibrate(&mut p);
         p.calibration.set_y_scale(AxisScale::Linear).unwrap();
         let d = p.add_dataset("OH").unwrap();
@@ -939,10 +1047,63 @@ mod tests {
             .unwrap();
         p.metadata.figure = Some("Fig. 35".into());
         let json = serde_json::to_string_pretty(&p).unwrap();
-        let back: Project = serde_json::from_str(&json).unwrap();
+        let back: Figure = serde_json::from_str(&json).unwrap();
         assert_eq!(back, p);
-        // Only the name is required.
-        let min: Project = serde_json::from_str(r#"{"name":"x"}"#).unwrap();
-        assert_eq!(min, Project::new("x"));
+        // Every field has a default.
+        let min: Figure = serde_json::from_str("{}").unwrap();
+        assert_eq!(min, Figure::default());
+        let named: Figure = serde_json::from_str(r#"{"slug":"x"}"#).unwrap();
+        assert_eq!(named, Figure::new("x"));
+    }
+
+    #[test]
+    fn a_project_holds_ordered_figures_and_never_none() {
+        let mut p = Project::new("My Scan 2");
+        assert_eq!(p.name, "My Scan 2");
+        assert_eq!(p.figures.len(), 1);
+        assert_eq!(p.figures[0].slug, "my-scan-2");
+        assert_eq!(p.shared, SharedMetadata::default());
+        // A name without a letter or digit gives a Figure without a slug.
+        assert_eq!(Project::new("图").figures[0].slug, "");
+
+        p.figures.push(Figure::new("second"));
+        assert_eq!(p.figure(1).unwrap().slug, "second");
+        p.figure_mut(1).unwrap().add_dataset("OH").unwrap();
+        assert_eq!(p.figures[1].datasets.len(), 1);
+        assert!(p.figures[0].datasets.is_empty());
+        assert_eq!(p.figure(2), Err(ProjectError::NoSuchFigure(2)));
+        assert_eq!(p.figure_mut(2), Err(ProjectError::NoSuchFigure(2)));
+        assert_eq!(
+            ProjectError::NoSuchFigure(2).to_string(),
+            "no figure at index 2"
+        );
+
+        let one = Project::from_figure("scan", Figure::new("fig-1"));
+        assert_eq!(one.figures, [Figure::new("fig-1")]);
+    }
+
+    #[test]
+    fn the_slug_of_a_figure_follows_the_project_name_then_the_image() {
+        assert_eq!(Figure::slug_for("My Scan 2", "image.png"), "my-scan-2");
+        assert_eq!(Figure::slug_for("Fig. 35", "image.jpg"), "fig-35");
+        // No letter or digit in the name: the image's stem.
+        assert_eq!(Figure::slug_for("图", "image.png"), "image");
+        assert_eq!(Figure::slug_for("", "image.jpg"), "image");
+        // Neither: no slug.
+        assert_eq!(Figure::slug_for("图", ""), "");
+    }
+
+    #[test]
+    fn project_serde_round_trip() {
+        let mut p = Project::new("fig");
+        p.shared.paper = Some("Doe2020".into());
+        p.shared.x_unit = Some("Gy".into());
+        p.figures.push(Figure::new("second"));
+        p.figures[1].add_dataset("OH").unwrap();
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), p);
+        // The Shared metadata may be left out.
+        let bare: Project = serde_json::from_str(r#"{"name":"x","figures":[{}]}"#).unwrap();
+        assert_eq!(bare.shared, SharedMetadata::default());
     }
 }

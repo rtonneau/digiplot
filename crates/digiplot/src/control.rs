@@ -83,24 +83,24 @@ pub fn dispatch(tabs: &mut Tabs, request: Request) -> Handled {
         Request::NewProject { image, parent } => new_project(tabs, &image, &parent),
         Request::ListTabs => Handled::reply(Reply::Tabs(list_tabs(tabs))),
         Request::State { project } => with(tabs, project.as_deref(), |s, _| {
-            Handled::reply(Reply::Project(Box::new(info(s, None))))
+            Handled::reply(project_reply(s, None))
         }),
         Request::Apply { op, project } => with(tabs, project.as_deref(), |s, at| apply(s, at, op)),
         Request::View(request) => {
             let project = request.project.clone();
             with(tabs, project.as_deref(), |s, _| {
-                match View::render(s.project(), &s.image, request) {
+                match View::render(s.figure(), &s.image, request) {
                     Ok(view) => Handled::reply(Reply::View(view)),
                     Err(e) => Handled::error(e),
                 }
             })
         }
         Request::DetectAxes { region, project } => with(tabs, project.as_deref(), |s, _| {
-            let region = region.or(s.project().crop);
+            let region = region.or(s.figure().crop);
             Handled::reply(Reply::Axes(detect_axes(&s.image, region)))
         }),
         Request::ImageColours { region, project } => with(tabs, project.as_deref(), |s, _| {
-            let region = region.or(s.project().crop);
+            let region = region.or(s.figure().crop);
             Handled::reply(Reply::Colours(image_colours(&s.image, region)))
         }),
         Request::Undo { project } => with(tabs, project.as_deref(), |s, at| step(s, at, true)),
@@ -173,22 +173,26 @@ fn agent_status(s: &Session, at: Place, what: &str) -> String {
     }
 }
 
-fn info(s: &Session, note: Option<String>) -> ProjectInfo {
-    ProjectInfo {
-        unsaved: s.is_dirty(),
-        note,
-        ..ProjectInfo::new(&absolute(s.folder()), &s.history)
+/// The reply that describes the Figure the tab shows.
+fn project_reply(s: &Session, note: Option<String>) -> Reply {
+    match ProjectInfo::new(&absolute(s.folder()), &s.history, s.active_figure) {
+        Ok(info) => Reply::Project(Box::new(ProjectInfo {
+            unsaved: s.is_dirty(),
+            note,
+            ..info
+        })),
+        Err(e) => Reply::Error(e.to_string()),
     }
 }
 
 fn apply(s: &mut Session, at: Place, op: Operation) -> Handled {
-    let (crop, calibration) = (s.project().crop, s.project().calibration.clone());
-    match apply_with_image(&mut s.history, op, Some(&s.image)) {
+    let (crop, calibration) = (s.figure().crop, s.figure().calibration.clone());
+    match apply_with_image(&mut s.history, s.active_figure, op, Some(&s.image)) {
         Ok(outcome) if outcome.changed => Handled {
             change: Change::Edited {
                 tab: at.id,
-                crop: s.project().crop != crop,
-                calibration: s.project().calibration != calibration,
+                crop: s.figure().crop != crop,
+                calibration: s.figure().calibration != calibration,
             },
             status: Some(agent_status(s, at, &outcome.message)),
             reply: Reply::Outcome(outcome),
@@ -200,7 +204,7 @@ fn apply(s: &mut Session, at: Place, op: Operation) -> Handled {
 
 /// Undo (`back`) or redo one step of the tab's History, whoever made it.
 fn step(s: &mut Session, at: Place, back: bool) -> Handled {
-    let (crop, calibration) = (s.project().crop, s.project().calibration.clone());
+    let (crop, calibration) = (s.figure().crop, s.figure().calibration.clone());
     let done = if back {
         s.history.undo()
     } else {
@@ -231,8 +235,8 @@ fn step(s: &mut Session, at: Place, back: bool) -> Handled {
         }),
         change: Change::Edited {
             tab: at.id,
-            crop: s.project().crop != crop,
-            calibration: s.project().calibration != calibration,
+            crop: s.figure().crop != crop,
+            calibration: s.figure().calibration != calibration,
         },
         status: Some(match (back, at.active) {
             (true, true) => "Agent: undone. Ctrl+Y redoes it.".into(),
@@ -285,7 +289,7 @@ fn save(s: &mut Session) -> Handled {
 }
 
 fn export(s: &Session) -> Handled {
-    match Exported::write(s.project(), &absolute(s.folder())) {
+    match Exported::write(s.figure(), &absolute(s.folder())) {
         Ok(exported) => Handled {
             status: Some(format!("Agent exported {}.", exported.export.display())),
             reply: Reply::Exported(exported),
@@ -327,7 +331,7 @@ fn open_project(tabs: &mut Tabs, folder: &Path) -> Handled {
             (false, true) => None,
         };
         if let Some(kept) = kept {
-            let reply = Reply::Project(Box::new(info(s, Some(kept.into()))));
+            let reply = project_reply(s, Some(kept.into()));
             let name = s.project().name.clone();
             let switched = tabs.activate(index);
             return Handled {
@@ -386,7 +390,7 @@ fn load(
             }
             match tabs.session() {
                 Some(s) => Handled {
-                    reply: Reply::Project(Box::new(info(s, note))),
+                    reply: project_reply(s, note),
                     change: Change::Loaded,
                     status: Some(format!("{verb} {}.", folder.display())),
                 },
@@ -581,12 +585,16 @@ mod tests {
         let state = dispatch(&mut session, state());
         assert!(project_info(&state).unsaved);
         // Nothing written yet: the agent's edit is saved like a user's, by Save.
-        assert!(on_disk(s(&mut session).folder()).datasets.is_empty());
+        assert!(
+            on_disk(s(&mut session).folder()).figures[0]
+                .datasets
+                .is_empty()
+        );
 
         // Ctrl+Z in the window (App::history_step) takes it back in one step.
         let s0 = s(&mut session);
         assert!(s0.history.undo());
-        assert!(s0.project().datasets.is_empty());
+        assert!(s0.figure().datasets.is_empty());
         assert!(!s0.is_dirty());
         assert!(!s0.history.can_undo());
         assert!(s0.history.redo());
@@ -661,7 +669,7 @@ mod tests {
             error(dispatch(&mut session, Request::Redo { project: None })),
             "nothing to redo"
         );
-        assert_eq!(s(&mut session).project().datasets.len(), 1);
+        assert_eq!(s(&mut session).figure().datasets.len(), 1);
     }
 
     #[test]
@@ -677,11 +685,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(!s(&mut session).is_dirty());
-        assert_eq!(on_disk(&folder).datasets.len(), 1);
+        assert_eq!(on_disk(&folder).figures[0].datasets.len(), 1);
 
         // Another writer (digiplot-mcp in Headless mode) saves the folder; the window edits on.
         let mut theirs = on_disk(&folder);
-        theirs.add_dataset("theirs").unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
         theirs.save(&folder).unwrap();
         let bytes = std::fs::read(folder.join("project.json")).unwrap();
         dispatch(&mut session, add("H2O2"));
@@ -764,7 +772,7 @@ mod tests {
                 .unwrap()
                 .contains("unsaved")
         );
-        assert_eq!(s(&mut session).project().datasets.len(), 1);
+        assert_eq!(s(&mut session).figure().datasets.len(), 1);
         // Already the active tab: nothing to show.
         let handled = dispatch(
             &mut session,
@@ -777,7 +785,7 @@ mod tests {
         // Saved, then changed on disk by another writer: opening it again reloads that tab.
         dispatch(&mut session, Request::Save { project: None });
         let mut theirs = on_disk(&folder);
-        theirs.add_dataset("theirs").unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
         theirs.save(&folder).unwrap();
         let handled = dispatch(
             &mut session,
@@ -849,14 +857,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
         dispatch(&mut tabs, add("H2O2"));
-        assert_eq!(s(&mut tabs).project().datasets[0].name, "H2O2");
+        assert_eq!(s(&mut tabs).figure().datasets[0].name, "H2O2");
         assert_eq!(
             tabs.get(1)
                 .unwrap()
                 .session
                 .as_ref()
                 .unwrap()
-                .project()
+                .figure()
                 .datasets[0]
                 .name,
             "OH"
@@ -999,7 +1007,7 @@ mod tests {
         }
         assert_eq!(tabs.active_index(), 1, "no tab switch");
         assert!(tabs.get(0).unwrap().is_dirty() && !tabs.get(1).unwrap().is_dirty());
-        assert!(s(&mut tabs).project().datasets.is_empty());
+        assert!(s(&mut tabs).figure().datasets.is_empty());
 
         // The other requests follow the same Project, and the active tab's are left alone.
         match dispatch(&mut tabs, named(&a, |project| Request::State { project })).reply {
@@ -1067,8 +1075,8 @@ mod tests {
             Reply::Saved(saved) => assert_eq!(saved.folder, absolute(&a)),
             other => panic!("{other:?}"),
         }
-        assert_eq!(on_disk(&a).datasets.len(), 1);
-        assert!(on_disk(&b).datasets.is_empty());
+        assert_eq!(on_disk(&a).figures[0].datasets.len(), 1);
+        assert!(on_disk(&b).figures[0].datasets.is_empty());
         let err = error(dispatch(
             &mut tabs,
             named(&a, |project| Request::Export { project }),
@@ -1339,7 +1347,7 @@ mod tests {
         let saved = remote.save(None).unwrap();
         assert_eq!(saved.folder, folder);
         assert!(!remote.state(None).unwrap().unsaved);
-        assert_eq!(on_disk(&folder).datasets[0].points.len(), 1);
+        assert_eq!(on_disk(&folder).figures[0].datasets[0].points.len(), 1);
         let step = remote.undo(None).unwrap();
         assert!(step.message.contains("not saved yet"), "{}", step.message);
         assert!(remote.export(None).unwrap_err().contains("cannot export"));
@@ -1381,7 +1389,7 @@ mod tests {
             folder,
             "a background tab is saved by its folder"
         );
-        assert_eq!(on_disk(&folder).datasets.len(), 2);
+        assert_eq!(on_disk(&folder).figures[0].datasets.len(), 2);
     }
 
     fn parse(args: &[&str]) -> Result<CommandLine, String> {

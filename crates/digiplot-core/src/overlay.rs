@@ -14,7 +14,7 @@ use image::{DynamicImage, Rgba, RgbaImage};
 use crate::calibration::{AxisScale, CalibrationSlot};
 use crate::export::{export_name, format_value};
 use crate::io::IoError;
-use crate::project::Project;
+use crate::project::Figure;
 
 /// Per-Dataset colours, cycled.
 pub const PALETTE: [[u8; 3]; 8] = [
@@ -40,21 +40,21 @@ pub fn dataset_colour(index: usize) -> Rgba<u8> {
     Rgba([r, g, b, 255])
 }
 
-/// Colour of the Dataset at `index` as the Project stores it.
-fn stored_colour(project: &Project, index: usize) -> Rgba<u8> {
-    let [r, g, b] = project.colour_of(index);
+/// Colour of the Dataset at `index` as the Figure stores it.
+fn stored_colour(figure: &Figure, index: usize) -> Rgba<u8> {
+    let [r, g, b] = figure.colour_of(index);
     Rgba([r, g, b, 255])
 }
 
 /// File name of the Overlay: `<export_name>.overlay.png`.
-pub fn overlay_file_name(project: &Project) -> String {
-    format!("{}.overlay.png", export_name(project))
+pub fn overlay_file_name(figure: &Figure) -> String {
+    format!("{}.overlay.png", export_name(figure))
 }
 
 /// The image part the Overlay shows: the Crop region rounded outwards to whole pixels and
 /// limited to the image; the whole image if there is no Crop region or it misses the image.
-fn view_rect(project: &Project, width: u32, height: u32) -> (u32, u32, u32, u32) {
-    if let Some(c) = project.crop {
+fn view_rect(figure: &Figure, width: u32, height: u32) -> (u32, u32, u32, u32) {
+    if let Some(c) = figure.crop {
         let x0 = c.x.floor().clamp(0.0, f64::from(width)) as u32;
         let y0 = c.y.floor().clamp(0.0, f64::from(height)) as u32;
         let x1 = (c.x + c.width).ceil().clamp(0.0, f64::from(width)) as u32;
@@ -66,33 +66,33 @@ fn view_rect(project: &Project, width: u32, height: u32) -> (u32, u32, u32, u32)
     (0, 0, width, height)
 }
 
-/// Draw the Overlay of `project` over `image` (the Project's full source image). The result has
+/// Draw the Overlay of `figure` over `image` (the Figure's full source image). The result has
 /// image area (the Crop region, or the whole image without one) at the top-left, with a white
 /// band below it holding the Calibration values and the legend; the band is as wide as the area,
 /// or wider when its text needs it. Nothing is drawn over the image area but crosses, tags,
 /// markers and polylines.
-pub fn render_overlay(project: &Project, image: &RgbaImage) -> RgbaImage {
-    let (vx, vy, vw, vh) = view_rect(project, image.width(), image.height());
+pub fn render_overlay(figure: &Figure, image: &RgbaImage) -> RgbaImage {
+    let (vx, vy, vw, vh) = view_rect(figure, image.width(), image.height());
     let mut area = image::imageops::crop_imm(image, vx, vy, vw, vh).to_image();
     let (ox, oy) = (f64::from(vx), f64::from(vy));
     let to_canvas = |px: f64, py: f64| (px - ox, py - oy);
 
-    draw_marks(&mut area, project, to_canvas);
+    draw_marks(&mut area, figure, to_canvas);
 
-    compose_with_band(project, &area)
+    compose_with_band(figure, &area)
 }
 
 /// Draw the Datasets (polylines in x order, then markers on top) and the Calibration points
-/// (crosses with short tags) of `project` on `img`; `to_canvas` maps full-image pixels to
+/// (crosses with short tags) of `figure` on `img`; `to_canvas` maps full-image pixels to
 /// positions on `img`. Shared by the Overlay and the Agent view.
 pub(crate) fn draw_marks(
     img: &mut RgbaImage,
-    project: &Project,
+    figure: &Figure,
     to_canvas: impl Fn(f64, f64) -> (f64, f64),
 ) {
     // Datasets: polyline in x order (stable), then the markers on top of every line.
-    for (i, d) in project.datasets.iter().enumerate() {
-        let colour = stored_colour(project, i);
+    for (i, d) in figure.datasets.iter().enumerate() {
+        let colour = stored_colour(figure, i);
         let mut pts: Vec<(f64, f64)> = d
             .points
             .iter()
@@ -106,8 +106,8 @@ pub(crate) fn draw_marks(
             draw_line(img, w[0], w[1], colour);
         }
     }
-    for (i, d) in project.datasets.iter().enumerate() {
-        let colour = stored_colour(project, i);
+    for (i, d) in figure.datasets.iter().enumerate() {
+        let colour = stored_colour(figure, i);
         for p in d
             .points
             .iter()
@@ -123,7 +123,7 @@ pub(crate) fn draw_marks(
     let cal_colour = Rgba([r, g, b, 255]);
     let th = 8 * TEXT_SCALE;
     for (slot, tag) in CAL_SLOTS {
-        let Some(p) = project.calibration.point(slot) else {
+        let Some(p) = figure.calibration.point(slot) else {
             continue;
         };
         if !(p.px.is_finite() && p.py.is_finite()) {
@@ -163,8 +163,8 @@ fn scale_name(s: AxisScale) -> &'static str {
 
 /// The image area at the top-left of a white canvas, with a band below it listing the
 /// Calibration values and the legend. The band never overlaps the image area.
-fn compose_with_band(project: &Project, area: &RgbaImage) -> RgbaImage {
-    let cal = &project.calibration;
+fn compose_with_band(figure: &Figure, area: &RgbaImage) -> RgbaImage {
+    let cal = &figure.calibration;
     let mut lines: Vec<String> = Vec::new();
     for (slot, tag) in CAL_SLOTS {
         lines.push(match cal.point(slot) {
@@ -183,7 +183,7 @@ fn compose_with_band(project: &Project, area: &RgbaImage) -> RgbaImage {
         scale_name(cal.y_scale)
     ));
     let swatch = 8 * TEXT_SCALE;
-    let legend: Vec<String> = project
+    let legend: Vec<String> = figure
         .datasets
         .iter()
         .map(|d| {
@@ -221,7 +221,7 @@ fn compose_with_band(project: &Project, area: &RgbaImage) -> RgbaImage {
             y,
             swatch,
             swatch,
-            stored_colour(project, i),
+            stored_colour(figure, i),
         );
         draw_text(&mut out, BAND_PAD + swatch + 6, y, l, BLACK, false);
         y += ROW_H;
@@ -229,12 +229,12 @@ fn compose_with_band(project: &Project, area: &RgbaImage) -> RgbaImage {
     out
 }
 
-/// Render the Overlay of the Project saved in `folder` and write it there as
+/// Render the Overlay of the Figure saved in `folder` and write it there as
 /// [`overlay_file_name`], replacing an earlier one; returns its path.
-pub fn save_overlay(project: &Project, folder: &Path) -> Result<PathBuf, IoError> {
-    let image = project.load_image(folder)?.to_rgba8();
-    let overlay = render_overlay(project, &image);
-    let path = folder.join(overlay_file_name(project));
+pub fn save_overlay(figure: &Figure, folder: &Path) -> Result<PathBuf, IoError> {
+    let image = figure.load_image(folder)?.to_rgba8();
+    let overlay = render_overlay(figure, &image);
+    let path = folder.join(overlay_file_name(figure));
     DynamicImage::ImageRgba8(overlay)
         .save_with_format(&path, image::ImageFormat::Png)
         .map_err(|e| IoError::BadImage(path.clone(), e.to_string()))?;
@@ -400,15 +400,15 @@ fn draw_glyphs(img: &mut RgbaImage, x: i64, y: i64, text: &str, c: Rgba<u8>) {
 mod tests {
     use super::*;
     use crate::calibration::CalibrationPoint;
-    use crate::project::CropRegion;
+    use crate::project::{CropRegion, Project};
     use std::fs;
 
     fn grey(w: u32, h: u32) -> RgbaImage {
         RgbaImage::from_pixel(w, h, Rgba([200, 200, 200, 255]))
     }
 
-    fn project() -> Project {
-        let mut p = Project::new("Fig. 7");
+    fn figure() -> Figure {
+        let mut p = Figure::new("fig-7");
         let cal = &mut p.calibration;
         let pt = |px, py, value| CalibrationPoint { px, py, value };
         cal.set_point(CalibrationSlot::X1, pt(50.0, 180.0, 0.0))
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn size_is_the_image_or_the_crop() {
-        let mut p = project();
+        let mut p = figure();
         let img = grey(300, 220);
         let out = render_overlay(&p, &img);
         assert!(out.width() >= 300);
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn markers_carry_the_dataset_colour() {
-        let mut p = project();
+        let mut p = figure();
         let img = grey(300, 220);
         let out = render_overlay(&p, &img);
         assert_eq!(*out.get_pixel(150, 120), dataset_colour(0));
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn markers_and_legend_use_the_stored_colour() {
-        let mut p = project();
+        let mut p = figure();
         p.set_dataset_colour(0, [10, 200, 30]).unwrap();
         let img = grey(300, 220);
         let out = render_overlay(&p, &img);
@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn image_area_keeps_the_source_pixels_outside_the_marks() {
-        let p = project();
+        let p = figure();
         let img = grey(300, 220);
         let out = render_overlay(&p, &img);
         let changed = (0..220)
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn close_calibration_tags_do_not_overprint() {
-        let mut p = project();
+        let mut p = figure();
         let cp = |px, py, value| CalibrationPoint { px, py, value };
         p.calibration
             .set_point(CalibrationSlot::X2, cp(150.0, 180.0, 3.0))
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn calibration_crosses_are_drawn() {
-        let p = project();
+        let p = figure();
         let out = render_overlay(&p, &grey(300, 220));
         assert_eq!(*out.get_pixel(250 - 4, 180), Rgba([0, 0, 0, 255]));
         assert_eq!(*out.get_pixel(250, 180 - 4), Rgba([0, 0, 0, 255]));
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn works_without_calibration_and_clips_far_points() {
-        let mut p = Project::new("x");
+        let mut p = Figure::new("x");
         let a = p.add_dataset("d").unwrap();
         p.add_point(a, 1e12, -1e12).unwrap();
         p.add_point(a, 10.0, 10.0).unwrap();
@@ -558,15 +558,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("fig.png");
         grey(300, 220).save(&src).unwrap();
-        let (mut p, folder) = Project::create(&src, dir.path()).unwrap();
-        let q = project();
+        let (mut project, folder) = Project::create(&src, dir.path()).unwrap();
+        let q = figure();
+        let p = &mut project.figures[0];
         p.calibration = q.calibration;
         p.datasets = q.datasets;
         p.metadata.figure = Some("Fig. 7".into());
-        let path = save_overlay(&p, &folder).unwrap();
+        let path = save_overlay(p, &folder).unwrap();
         assert_eq!(path, folder.join("fig-7.overlay.png"));
         let first = fs::read(&path).unwrap();
-        save_overlay(&p, &folder).unwrap();
+        save_overlay(p, &folder).unwrap();
         assert_eq!(first, fs::read(&path).unwrap());
         assert!(image::open(&path).unwrap().width() >= 300);
     }
@@ -583,7 +584,7 @@ mod tests {
         for y in 0..450 {
             img.put_pixel(100, y, Rgba([60, 60, 60, 255]));
         }
-        let mut p = Project::new("Fig. 7");
+        let mut p = Figure::new("fig-7");
         let pt = |px, py, value| CalibrationPoint { px, py, value };
         let cal = &mut p.calibration;
         cal.set_point(CalibrationSlot::X1, pt(100.0, 420.0, 0.0))

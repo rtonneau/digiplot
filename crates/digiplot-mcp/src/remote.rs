@@ -106,10 +106,10 @@ mod tests {
                 Request::State { .. } | Request::OpenProject { .. } => {
                     Reply::Project(Box::new(ProjectInfo {
                         unsaved: true,
-                        ..ProjectInfo::new(Path::new("/w/fig.digiplot"), &history)
+                        ..ProjectInfo::new(Path::new("/w/fig.digiplot"), &history, 0).unwrap()
                     }))
                 }
-                Request::Apply { op, .. } => match digiplot_core::apply(&mut history, op) {
+                Request::Apply { op, .. } => match digiplot_core::apply(&mut history, 0, op) {
                     Ok(outcome) => Reply::Outcome(outcome),
                     Err(e) => Reply::Error(e.to_string()),
                 },

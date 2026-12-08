@@ -1,7 +1,7 @@
 //! Auto-trace: filling a Dataset with Points found from a colour in the image.
 //!
 //! Two kinds. [`TraceKind::Line`] follows a curve of the target colour and samples it where the
-//! caller wants it: at the Project's snap-x values when set, else at N points evenly spaced in
+//! caller wants it: at the Figure's snap-x values when set, else at N points evenly spaced in
 //! data x (log-even on a log x axis). [`TraceKind::Markers`] returns the centroid of each blob of
 //! the target colour that is the size of a marker symbol.
 //!
@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::axes::detect_axes;
 use crate::calibration::{AxisScale, CalibrationError};
 use crate::colours::format_hex;
-use crate::project::{CropRegion, Point, Project, ZoneMode, ZoneShape, ZoneStamp};
+use crate::project::{CropRegion, Figure, Point, ZoneMode, ZoneShape, ZoneStamp};
 
 /// Default tolerance of [`ColourMetric::Rgb`]: Euclidean distance in RGB, 0 to about 441.
 pub const DEFAULT_RGB_TOLERANCE: f64 = 60.0;
@@ -374,7 +374,7 @@ fn short(v: f64) -> String {
         .map_or_else(|_| v.to_string(), |r| r.to_string())
 }
 
-/// Trace `colour` in `image` for `project`: its Crop region, Calibration and snap-x values.
+/// Trace `colour` in `image` for `figure`: its Crop region, Calibration and snap-x values.
 /// A pixel matches within `tolerance` of `colour` by `metric` (use
 /// [`ColourMetric::default_tolerance`] for the metric's default; a Dataset's own settings are
 /// [`crate::Dataset::trace_settings`]). `n` (points of a line without snap-x values) defaults to
@@ -383,7 +383,7 @@ fn short(v: f64) -> String {
 /// [`LineSampling`]); snap-x values and markers ignore it.
 pub fn auto_trace(
     image: &RgbaImage,
-    project: &Project,
+    figure: &Figure,
     colour: [u8; 3],
     kind: TraceKind,
     (n, sampling): (Option<usize>, LineSampling),
@@ -392,7 +392,7 @@ pub fn auto_trace(
 ) -> Result<TraceResult, TraceError> {
     auto_trace_with_zones(
         image,
-        project,
+        figure,
         colour,
         kind,
         (n, sampling),
@@ -407,7 +407,7 @@ pub fn auto_trace(
 /// included pixels if any is included, else everything, and never an excluded pixel.
 pub fn auto_trace_with_zones(
     image: &RgbaImage,
-    project: &Project,
+    figure: &Figure,
     colour: [u8; 3],
     kind: TraceKind,
     (n, sampling): (Option<usize>, LineSampling),
@@ -419,17 +419,17 @@ pub fn auto_trace_with_zones(
     }
     let n = n.unwrap_or(DEFAULT_POINTS);
     if kind == TraceKind::Line {
-        if !(2..=MAX_POINTS).contains(&n) && project.metadata.snap_x.is_empty() {
+        if !(2..=MAX_POINTS).contains(&n) && figure.metadata.snap_x.is_empty() {
             return Err(TraceError::BadPointCount(n));
         }
-        project
+        figure
             .calibration
             .to_value(0.0, 0.0)
             .map_err(TraceError::Calibration)?;
     }
-    let bounds = search_bounds(image, project.crop)?;
+    let bounds = search_bounds(image, figure.crop)?;
     let mask = (!zones.is_empty())
-        .then(|| rasterise_zones(zones, project.crop, image.width(), image.height()));
+        .then(|| rasterise_zones(zones, figure.crop, image.width(), image.height()));
     let grid = Grid::new(image, bounds, colour, metric, tolerance, mask.as_ref())
         .ok_or(TraceError::NoRoom)?;
     let nothing = || TraceError::NothingMatched {
@@ -440,7 +440,7 @@ pub fn auto_trace_with_zones(
         searched: grid.region(),
     };
     match kind {
-        TraceKind::Line => trace_line(&grid, project, n, sampling)?.ok_or_else(nothing),
+        TraceKind::Line => trace_line(&grid, figure, n, sampling)?.ok_or_else(nothing),
         TraceKind::Markers => trace_markers(&grid).ok_or_else(nothing),
     }
 }
@@ -1016,7 +1016,7 @@ struct Read {
 /// lies on it.
 fn trace_line(
     grid: &Grid,
-    project: &Project,
+    figure: &Figure,
     n: usize,
     sampling: LineSampling,
 ) -> Result<Option<TraceResult>, TraceError> {
@@ -1024,7 +1024,7 @@ fn trace_line(
     if samples.len() < 2 {
         return Ok(None);
     }
-    let cal = &project.calibration;
+    let cal = &figure.calibration;
     let Some(reads) = samples
         .iter()
         .map(|s| {
@@ -1042,7 +1042,7 @@ fn trace_line(
 
     // Where the curve is read: the snap-x values, else N points over the curve's extent.
     let snap: Vec<f64> = {
-        let mut s = project.metadata.snap_x.clone();
+        let mut s = figure.metadata.snap_x.clone();
         s.sort_by(f64::total_cmp);
         s.dedup();
         s
@@ -1385,8 +1385,8 @@ mod tests {
         }
     }
 
-    fn project(x_scale: AxisScale, snap_x: &[f64]) -> Project {
-        let mut p = Project::new("t");
+    fn figure(x_scale: AxisScale, snap_x: &[f64]) -> Figure {
+        let mut p = Figure::new("t");
         p.image_width = 800;
         p.image_height = 600;
         p.calibration = calibration(x_scale, false);
@@ -1396,7 +1396,7 @@ mod tests {
 
     fn trace(
         img: &RgbaImage,
-        p: &Project,
+        p: &Figure,
         colour: [u8; 3],
         kind: TraceKind,
         n: Option<usize>,
@@ -1429,7 +1429,7 @@ mod tests {
     #[test]
     fn line_at_snap_x_on_linear_axes() {
         let img = wave_image();
-        let p = project(AxisScale::Linear, &[9.0, 1.0, 2.5, 5.0]);
+        let p = figure(AxisScale::Linear, &[9.0, 1.0, 2.5, 5.0]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert!(r.at_snap_x && r.skipped.is_empty(), "{r:?}");
         assert_eq!(r.points.len(), 4);
@@ -1445,7 +1445,7 @@ mod tests {
     fn line_at_snap_x_on_a_log_x_axis() {
         let mut img = blank();
         stroke(&mut img, &wave(150.0, 650.0), RED, 1.5);
-        let p = project(AxisScale::Log10, &[10.0, 100.0, 30.0, 500.0]);
+        let p = figure(AxisScale::Log10, &[10.0, 100.0, 30.0, 500.0]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert_eq!(r.points.len(), 4, "{r:?}");
         for (pt, x) in r.points.iter().zip([10.0f64, 30.0, 100.0, 500.0]) {
@@ -1458,7 +1458,7 @@ mod tests {
     #[test]
     fn n_points_even_in_data_x() {
         let img = wave_image();
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let r = trace(&img, &p, RED, TraceKind::Line, Some(11)).unwrap();
         assert!(!r.at_snap_x && r.skipped.is_empty());
         assert_eq!(r.points.len(), 11);
@@ -1483,7 +1483,7 @@ mod tests {
     #[test]
     fn n_points_log_even_on_a_log_x_axis() {
         let img = wave_image();
-        let p = project(AxisScale::Log10, &[]);
+        let p = figure(AxisScale::Log10, &[]);
         let r = trace(&img, &p, RED, TraceKind::Line, Some(6)).unwrap();
         assert_eq!(r.points.len(), 6);
         let xs: Vec<f64> = r
@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn a_reversed_x_axis_reads_the_same_curve() {
         let img = wave_image();
-        let mut p = project(AxisScale::Linear, &[2.0, 8.0]);
+        let mut p = figure(AxisScale::Linear, &[2.0, 8.0]);
         p.calibration = calibration(AxisScale::Linear, true);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert_eq!(r.points.len(), 2, "{r:?}");
@@ -1528,7 +1528,7 @@ mod tests {
             from += 22.0;
         }
         let snap = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
-        let p = project(AxisScale::Linear, &snap);
+        let p = figure(AxisScale::Linear, &snap);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert_eq!(r.points.len(), 9, "{r:?}");
         assert!(r.skipped.is_empty());
@@ -1550,7 +1550,7 @@ mod tests {
         // x = 0.5 is left of the curve (px 130), 4 is in the hole (px 340), 6 and 7 are on the
         // second stretch (px 460 is in the hole, 520 on it), 9.5 is past its end.
         let snap = [0.5, 1.0, 3.0, 4.0, 6.0, 7.0, 9.5];
-        let p = project(AxisScale::Linear, &snap);
+        let p = figure(AxisScale::Linear, &snap);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         // Hole px 330-500 is x 3.83 to 6.67: 4 and 6 are in it; 6.67..: 7 is px 520.
         assert_eq!(r.skipped, vec![0.5, 4.0, 6.0, 9.5], "{r:?}");
@@ -1568,7 +1568,7 @@ mod tests {
     fn snap_x_values_all_off_the_curve_are_named_not_a_colour_problem() {
         let mut img = blank();
         stroke(&mut img, &wave(150.0, 600.0), RED, 1.5);
-        let p = project(AxisScale::Linear, &[0.2, 1000.0]);
+        let p = figure(AxisScale::Linear, &[0.2, 1000.0]);
         let e = trace(&img, &p, RED, TraceKind::Line, None).unwrap_err();
         assert!(
             matches!(&e, TraceError::NoSnapXReached { skipped, .. } if skipped == &vec![0.2, 1000.0]),
@@ -1589,7 +1589,7 @@ mod tests {
             .collect();
         stroke(&mut img, &blue, BLUE, 1.5);
         let snap = [1.0, 3.0, 5.0, 7.0, 9.0];
-        let p = project(AxisScale::Linear, &snap);
+        let p = figure(AxisScale::Linear, &snap);
 
         let red = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         let blue_trace = trace(&img, &p, BLUE, TraceKind::Line, None).unwrap();
@@ -1614,7 +1614,7 @@ mod tests {
         // A steep blue line over the red curve near px 400, hiding some red columns.
         let cross: Vec<(f64, f64)> = vec![(398.0, 150.0), (402.0, 480.0)];
         stroke(&mut img, &cross, BLUE, 2.5);
-        let p = project(AxisScale::Linear, &[4.0, 5.0, 5.1]);
+        let p = figure(AxisScale::Linear, &[4.0, 5.0, 5.1]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert_eq!(r.points.len(), 3, "{r:?}");
         for (pt, x) in r.points.iter().zip([4.0, 5.0, 5.1]) {
@@ -1633,7 +1633,7 @@ mod tests {
         let mut img = wave_image();
         // A legend swatch in the plot, above the curve and inside its x range.
         stroke(&mut img, &[(300.0, 130.0), (340.0, 130.0)], RED, 1.5);
-        let p = project(AxisScale::Linear, &[3.0, 4.0]);
+        let p = figure(AxisScale::Linear, &[3.0, 4.0]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert_eq!(r.points.len(), 2);
         assert_eq!(r.ignored, 1, "{r:?}");
@@ -1652,7 +1652,7 @@ mod tests {
             (650.0, 150.0),
         ];
         stroke(&mut img, &pts, RED, 1.5);
-        let p = project(AxisScale::Linear, &[2.5, 3.5, 5.0, 8.0]);
+        let p = figure(AxisScale::Linear, &[2.5, 3.5, 5.0, 8.0]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert_eq!(r.points.len(), 4);
         near(r.points[0].py, 450.0, 1.0, "before the rise");
@@ -1661,7 +1661,7 @@ mod tests {
         near(r.points[1].py, 300.0, 15.0, "on the rise");
     }
 
-    fn trace_along(img: &RgbaImage, p: &Project, n: usize) -> Result<TraceResult, TraceError> {
+    fn trace_along(img: &RgbaImage, p: &Figure, n: usize) -> Result<TraceResult, TraceError> {
         auto_trace(
             img,
             p,
@@ -1683,7 +1683,7 @@ mod tests {
             (650.0, 150.0),
         ];
         stroke(&mut img, &pts, RED, 1.5);
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let r = trace_along(&img, &p, 21).unwrap();
         assert_eq!(r.points.len(), 21);
         assert_eq!(r.sampling, LineSampling::EvenAlongCurve);
@@ -1726,7 +1726,7 @@ mod tests {
         let mut img = blank();
         stroke(&mut img, &wave(150.0, 330.0), RED, 1.5);
         stroke(&mut img, &wave(500.0, 600.0), RED, 1.5);
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let r = trace_along(&img, &p, 15).unwrap();
         assert_eq!(r.points.len(), 15, "{r:?}");
         assert!(r.points.iter().all(|pt| pt.px < 332.5 || pt.px > 497.5));
@@ -1744,7 +1744,7 @@ mod tests {
             stroke(&mut img, &wave(from, (from + 14.0).min(650.0)), RED, 1.5);
             from += 22.0;
         }
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let r = trace_along(&img, &p, 30).unwrap();
         assert_eq!(r.points.len(), 30);
         assert!(r.bridged > 0, "{r:?}");
@@ -1754,7 +1754,7 @@ mod tests {
     #[test]
     fn snap_x_values_override_the_line_sampling() {
         let img = wave_image();
-        let p = project(AxisScale::Linear, &[1.0, 5.0]);
+        let p = figure(AxisScale::Linear, &[1.0, 5.0]);
         let r = trace_along(&img, &p, 11).unwrap();
         assert!(r.at_snap_x);
         assert_eq!(r.points.len(), 2);
@@ -1811,7 +1811,7 @@ mod tests {
         for (cx, cy) in circles {
             ring(&mut img, cx, cy, 4.0, BLUE);
         }
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let r = trace(&img, &p, BLUE, TraceKind::Line, Some(40)).unwrap();
         assert_eq!(r.points.len(), 40, "{r:?}");
         let (first, last) = (r.points[0], r.points[39]);
@@ -1858,7 +1858,7 @@ mod tests {
             .map(|x| (f64::from(x), 450.0 - 0.6 * f64::from(x - 150)))
             .collect();
         stroke(&mut img, &diag, [0, 0, 0], 1.5);
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         for colour in [BLACK, [40, 40, 40]] {
             let r = auto_trace(
                 &img,
@@ -1900,7 +1900,7 @@ mod tests {
     #[test]
     fn the_axes_alone_leave_nothing_to_trace() {
         let img = blank();
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let e = trace(&img, &p, BLACK, TraceKind::Line, None).unwrap_err();
         assert!(matches!(e, TraceError::NothingMatched { .. }), "{e}");
         let e = trace(&img, &p, BLACK, TraceKind::Markers, None).unwrap_err();
@@ -1935,7 +1935,7 @@ mod tests {
         // Other things: a blue marker, a one-pixel speck of red, a legend text-sized smudge.
         disc(&mut img, 250.0, 200.0, 4.5, BLUE);
         img.put_pixel(350, 420, Rgba([RED[0], RED[1], RED[2], 255]));
-        let p = project(AxisScale::Linear, &[1.0, 2.0]); // snap-x is for lines only
+        let p = figure(AxisScale::Linear, &[1.0, 2.0]); // snap-x is for lines only
         let r = trace(&img, &p, RED, TraceKind::Markers, Some(3)).unwrap();
         let mut expected = centres.to_vec();
         expected.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1961,7 +1961,7 @@ mod tests {
         // A big red disc (a swatch) and a tiny blob.
         disc(&mut img, 600.0, 200.0, 14.0, RED);
         disc(&mut img, 250.5, 420.5, 0.6, RED);
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let r = trace(&img, &p, RED, TraceKind::Markers, None).unwrap();
         assert_eq!(r.points.len(), 4, "{r:?}");
         assert_eq!(r.ignored, 1, "the swatch; the speck is below any marker");
@@ -1975,7 +1975,7 @@ mod tests {
     fn markers_need_no_calibration() {
         let mut img = blank();
         disc(&mut img, 300.0, 300.0, 4.5, RED);
-        let mut p = project(AxisScale::Linear, &[]);
+        let mut p = figure(AxisScale::Linear, &[]);
         p.calibration = Calibration::new();
         let r = trace(&img, &p, RED, TraceKind::Markers, None).unwrap();
         assert_eq!(r.points.len(), 1);
@@ -1984,7 +1984,7 @@ mod tests {
     #[test]
     fn the_crop_region_limits_the_search() {
         let img = wave_image();
-        let mut p = project(AxisScale::Linear, &[1.0, 3.0, 7.0]);
+        let mut p = figure(AxisScale::Linear, &[1.0, 3.0, 7.0]);
         // The left half of the plot: px 100 to 400 is x 0 to 5.
         p.crop = Some(CropRegion::new(100.0, 50.0, 300.0, 500.0).unwrap());
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
@@ -2001,7 +2001,7 @@ mod tests {
     #[test]
     fn a_tight_tolerance_still_finds_the_core_of_an_antialiased_line() {
         let img = wave_image();
-        let p = project(AxisScale::Linear, &[5.0]);
+        let p = figure(AxisScale::Linear, &[5.0]);
         let r = auto_trace(
             &img,
             &p,
@@ -2031,7 +2031,7 @@ mod tests {
     fn rotation_correction_with_straight_axes_gives_the_same_points() {
         let img = wave_image();
         let snap = [2.0, 5.5, 8.0];
-        let plain = project(AxisScale::Linear, &snap);
+        let plain = figure(AxisScale::Linear, &snap);
         let mut rotated = plain.clone();
         rotated.calibration.rotation_correction = true;
         let a = trace(&img, &plain, RED, TraceKind::Line, None).unwrap();
@@ -2045,7 +2045,7 @@ mod tests {
     #[test]
     fn refusals_are_readable() {
         let img = wave_image();
-        let mut p = project(AxisScale::Linear, &[]);
+        let mut p = figure(AxisScale::Linear, &[]);
         let say = |e: TraceError| e.to_string();
 
         p.calibration = Calibration::new();
@@ -2056,7 +2056,7 @@ mod tests {
         ));
         assert!(say(e).contains("calibration must be complete"));
 
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         for bad in [f64::NAN, -1.0, f64::INFINITY] {
             let e = auto_trace(
                 &img,
@@ -2076,7 +2076,7 @@ mod tests {
             assert_eq!(e, TraceError::BadPointCount(bad));
         }
         // With snap-x values n is not used, so a bad n is no reason to refuse.
-        let snapped = project(AxisScale::Linear, &[5.0]);
+        let snapped = figure(AxisScale::Linear, &[5.0]);
         assert!(trace(&img, &snapped, RED, TraceKind::Line, Some(0)).is_ok());
 
         let e = trace(&img, &p, [0, 200, 0], TraceKind::Line, None).unwrap_err();
@@ -2110,7 +2110,7 @@ mod tests {
             "{text}"
         );
 
-        let mut p = project(AxisScale::Linear, &[]);
+        let mut p = figure(AxisScale::Linear, &[]);
         p.crop = Some(CropRegion::new(2000.0, 2000.0, 10.0, 10.0).unwrap());
         assert_eq!(
             trace(&img, &p, RED, TraceKind::Line, None),
@@ -2155,7 +2155,7 @@ mod tests {
         assert!(rgb_distance > DEFAULT_RGB_TOLERANCE);
 
         let img = wave_image_of(LIGHT_CYAN);
-        let p = project(AxisScale::Linear, &[5.0]);
+        let p = figure(AxisScale::Linear, &[5.0]);
         let r = trace(&img, &p, CYAN, TraceKind::Line, None).unwrap();
         near(r.points[0].py, wave_y(400.0), 1.0, "py");
 
@@ -2183,7 +2183,7 @@ mod tests {
 
     #[test]
     fn delta_e_does_not_match_a_different_hue() {
-        let p = project(AxisScale::Linear, &[5.0]);
+        let p = figure(AxisScale::Linear, &[5.0]);
         // The wave is red; the target is cyan, then green, then blue.
         let img = wave_image();
         for target in [CYAN, [0, 200, 0], [60, 60, 255]] {
@@ -2207,7 +2207,7 @@ mod tests {
     #[test]
     fn a_bad_tolerance_names_the_metric() {
         let img = wave_image();
-        let p = project(AxisScale::Linear, &[5.0]);
+        let p = figure(AxisScale::Linear, &[5.0]);
         for metric in [ColourMetric::DeltaE, ColourMetric::Rgb] {
             let e = auto_trace(
                 &img,
@@ -2231,7 +2231,7 @@ mod tests {
     #[test]
     fn a_snap_x_value_off_a_log_axis_is_skipped() {
         let img = wave_image();
-        let p = project(AxisScale::Log10, &[-5.0, 0.0, 10.0]);
+        let p = figure(AxisScale::Log10, &[-5.0, 0.0, 10.0]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         assert_eq!(r.skipped, vec![-5.0, 0.0]);
         assert_eq!(r.points.len(), 1);
@@ -2245,7 +2245,7 @@ mod tests {
                 *pixel = Rgba([0, 0, 0, 0]);
             }
         }
-        let p = project(AxisScale::Linear, &[5.0]);
+        let p = figure(AxisScale::Linear, &[5.0]);
         let r = trace(&img, &p, RED, TraceKind::Line, None).unwrap();
         near(r.points[0].py, wave_y(400.0), 1.0, "py");
     }
@@ -2431,7 +2431,7 @@ mod tests {
     }
 
     /// The x of each marker found with these zones (None: the search failed).
-    fn marker_xs(img: &RgbaImage, p: &Project, zones: &[ZoneStamp]) -> Vec<f64> {
+    fn marker_xs(img: &RgbaImage, p: &Figure, zones: &[ZoneStamp]) -> Vec<f64> {
         let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
         match auto_trace_with_zones(
             img,
@@ -2457,7 +2457,7 @@ mod tests {
     #[test]
     fn with_no_include_zone_the_whole_search_area_is_used_less_the_excluded() {
         let img = four_markers();
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let all = vec![200.0, 300.0, 400.0, 500.0];
         assert_eq!(marker_xs(&img, &p, &[]), all);
         // No zones at all is the plain auto_trace.
@@ -2483,7 +2483,7 @@ mod tests {
     #[test]
     fn with_an_include_zone_only_the_included_is_searched() {
         let img = four_markers();
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let inc = [around(ZoneMode::Include, &[300.0, 400.0])];
         assert_eq!(marker_xs(&img, &p, &inc), vec![300.0, 400.0]);
         // Two include zones add up.
@@ -2500,7 +2500,7 @@ mod tests {
     #[test]
     fn an_exclude_zone_wins_over_an_include_zone_whichever_is_stamped_last() {
         let img = four_markers();
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let first_three = around(ZoneMode::Include, &[200.0, 300.0, 400.0]);
         // The exclude is inside the include and stamped after it.
         let zones = [
@@ -2526,7 +2526,7 @@ mod tests {
     #[test]
     fn an_erased_include_leaves_no_include_so_the_whole_area_is_searched() {
         let img = four_markers();
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let inc = around(ZoneMode::Include, &[300.0, 400.0]);
         let erase_all = rect(ZoneMode::Erase, 0.0, 0.0, 800.0, 600.0);
         assert_eq!(
@@ -2545,7 +2545,7 @@ mod tests {
     #[test]
     fn zones_outside_the_crop_region_do_not_count_as_includes() {
         let img = four_markers();
-        let mut p = project(AxisScale::Linear, &[]);
+        let mut p = figure(AxisScale::Linear, &[]);
         p.crop = Some(CropRegion::new(120.0, 150.0, 400.0, 300.0).unwrap());
         let elsewhere = [rect(ZoneMode::Include, 600.0, 100.0, 80.0, 80.0)];
         // The only include is off the Crop region: the whole Crop region is searched.
@@ -2558,7 +2558,7 @@ mod tests {
     #[test]
     fn a_line_stays_inside_its_include_zone() {
         let img = wave_image();
-        let p = project(AxisScale::Linear, &[]);
+        let p = figure(AxisScale::Linear, &[]);
         let settings = (ColourMetric::DeltaE, DEFAULT_DELTA_E_TOLERANCE);
         let zone = [rect(ZoneMode::Include, 300.0, 0.0, 200.0, 600.0)];
         let r = auto_trace_with_zones(

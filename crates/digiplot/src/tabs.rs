@@ -10,17 +10,20 @@
 
 use std::path::{Path, PathBuf};
 
-use digiplot_core::{CropRegion, DetectedAxes, History, IoError, Project, ProjectFile};
+use digiplot_core::{CropRegion, DetectedAxes, Figure, History, IoError, Project, ProjectFile};
 
 use crate::state::{Calibrate, Drag, Mode, Selection};
 use crate::view::View;
 
 /// An open Project: its folder (with the stamp of `project.json` as last read or written, for
-/// the two-writer guard), its History, the state last saved, and the view of its image.
+/// the two-writer guard), its History, the state last saved, the Figure shown (its image, view and
+/// edits) and the view of that image.
 pub struct Session {
     pub file: ProjectFile,
     pub history: History,
     pub saved: Project,
+    /// Index of the Figure the tab shows and edits: always 0 until a Project can hold several.
+    pub active_figure: usize,
     pub view: View,
     /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
     /// through transient sizes while the window opens, so one fit at load time is not enough.
@@ -37,14 +40,18 @@ pub struct Session {
 }
 
 impl Session {
-    /// A Project as opened or created, with its image decoded.
+    /// A Project as opened or created, with the image of its first Figure decoded.
     pub fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
-        let image = project.load_image(file.folder())?.to_rgba8();
+        let active_figure = 0;
+        let image = project.figures[active_figure]
+            .load_image(file.folder())?
+            .to_rgba8();
         let (w, h) = image.dimensions();
         Ok(Self {
             file,
             history: History::new(project.clone()),
             saved: project,
+            active_figure,
             view: View::new(f64::from(w), f64::from(h)),
             auto_fit: true,
             image,
@@ -60,6 +67,11 @@ impl Session {
 
     pub fn project(&self) -> &Project {
         self.history.project()
+    }
+
+    /// The Figure the tab shows and edits (see [`Session::active_figure`]).
+    pub fn figure(&self) -> &Figure {
+        &self.history.project().figures[self.active_figure]
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -118,7 +130,7 @@ impl Tab {
     fn new(id: u64, session: Option<Session>) -> Self {
         let mut selection = Selection::default();
         if let Some(s) = &session {
-            selection.normalise(s.project());
+            selection.normalise(s.figure());
         }
         Self {
             id,
@@ -514,7 +526,7 @@ mod tests {
     fn make_dirty(session: &mut Session) {
         session
             .history
-            .edit(|p| p.add_dataset("OH").map(|_| ()))
+            .edit_figure(0, |f| f.add_dataset("OH").map(|_| ()))
             .unwrap();
         assert!(session.is_dirty());
     }
@@ -639,7 +651,7 @@ mod tests {
         let b = tabs.get(1).unwrap();
         assert!(!b.eyedropper && b.drag == Drag::None && b.is_dirty());
         assert_eq!(tabs.active().mode, Mode::Pick);
-        assert_eq!(tabs.session().unwrap().project().datasets.len(), 0);
+        assert_eq!(tabs.session().unwrap().figure().datasets.len(), 0);
 
         // Calibration values typed and not applied stay with their tab across switches.
         let typed = ["1", "2", "3", "4"].map(String::from);
@@ -697,7 +709,7 @@ mod tests {
         make_dirty(tabs.get_mut(1).unwrap().session.as_mut().unwrap());
         for folder in [&a, &b] {
             let mut theirs = Project::open(folder).unwrap();
-            theirs.add_dataset("theirs").unwrap();
+            theirs.figures[0].add_dataset("theirs").unwrap();
             theirs.save(folder).unwrap();
         }
         assert!(again(&tabs, &a).unwrap().reload);
@@ -707,7 +719,7 @@ mod tests {
         let (file, project) = ProjectFile::open(&a).unwrap();
         tabs.reopen(0, Session::new(file, project).unwrap());
         assert_eq!(tabs.active_index(), 0);
-        assert_eq!(tabs.session().unwrap().project().datasets[0].name, "theirs");
+        assert_eq!(tabs.session().unwrap().figure().datasets[0].name, "theirs");
         assert!(!again(&tabs, &a).unwrap().reload, "up to date now");
     }
 
@@ -720,7 +732,7 @@ mod tests {
 
         // Another writer saves the folder: a clean tab is stale, so opening it again reloads it.
         let mut theirs = Project::open(&folder).unwrap();
-        theirs.add_dataset("theirs").unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
         theirs.save(&folder).unwrap();
         assert!(session.is_stale().unwrap());
 
@@ -855,7 +867,7 @@ mod tests {
         let c = project(dir.path(), "c");
         // `a` was saved with a Dataset, then edited again without saving.
         a.history
-            .edit(|p| p.add_dataset("saved").map(|_| ()))
+            .edit_figure(0, |f| f.add_dataset("saved").map(|_| ()))
             .unwrap();
         let saved = a.project().clone();
         a.file.save_checked(&saved).unwrap();
@@ -869,8 +881,8 @@ mod tests {
         assert_eq!(tabs.active_index(), 1);
         // The unsaved Dataset is gone; the saved one is there; no undo history, not dirty.
         let a = tabs.get(0).unwrap().session.as_ref().unwrap();
-        assert_eq!(a.project().datasets.len(), 1);
-        assert_eq!(a.project().datasets[0].name, "saved");
+        assert_eq!(a.figure().datasets.len(), 1);
+        assert_eq!(a.figure().datasets[0].name, "saved");
         assert!(!a.is_dirty() && !a.history.can_undo());
         // Every restored tab starts in Navigate mode with a fresh selection.
         assert!(
@@ -958,5 +970,29 @@ mod tests {
         assert_eq!((none.tabs.len(), none.skipped.len()), (1, 1));
         assert!(none.tabs.active().is_empty());
         assert_eq!(restore(&[], None).tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_session_shows_its_active_figure_which_is_the_first_one_for_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = project(dir.path(), "a");
+        assert_eq!(session.active_figure, 0);
+        assert!(std::ptr::eq(
+            session.figure(),
+            &session.project().figures[0]
+        ));
+        assert_eq!(session.figure().slug, "a");
+
+        // The Figure is the one the index names; the tab is named after the Project.
+        session
+            .history
+            .edit(|p| {
+                p.figures.push(Figure::new("other"));
+                Ok::<_, digiplot_core::ProjectError>(())
+            })
+            .unwrap();
+        session.active_figure = 1;
+        assert_eq!(session.figure().slug, "other");
+        assert_eq!(session.project().name, "a");
     }
 }

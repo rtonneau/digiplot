@@ -41,7 +41,7 @@ use crate::export::{digitise_command, save_export};
 use crate::history::History;
 use crate::ops::{DatasetRef, OpOutcome, Operation, ProjectState, resolve};
 use crate::overlay::save_overlay;
-use crate::project::{CropRegion, Project};
+use crate::project::{CropRegion, Figure, ProjectError};
 
 /// The Control port when `--control` / `--connect` are given without one.
 pub const DEFAULT_PORT: u16 = 7994;
@@ -88,14 +88,15 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl ProjectInfo {
-    /// The History's current Project in `folder`, saved (`unsaved` false), with no note.
-    pub fn new(folder: &Path, history: &History) -> Self {
-        Self {
+    /// The Figure at index `figure` of the History's current Project, in `folder`, saved
+    /// (`unsaved` false), with no note; `Err` if there is no such Figure.
+    pub fn new(folder: &Path, history: &History, figure: usize) -> Result<Self, ProjectError> {
+        Ok(Self {
             folder: folder.to_path_buf(),
-            state: ProjectState::of(history),
+            state: ProjectState::of(history, figure)?,
             unsaved: false,
             note: None,
-        }
+        })
     }
 }
 
@@ -127,20 +128,20 @@ pub struct View {
 }
 
 impl View {
-    /// Render the Agent view of `project` over its loaded source `image`, as PNG.
+    /// Render the Agent view of `figure` over its loaded source `image`, as PNG.
     pub fn render(
-        project: &Project,
+        figure: &Figure,
         image: &image::RgbaImage,
         request: ViewRequest,
     ) -> Result<Self, String> {
         let zones_of = request
             .zones_of
             .as_ref()
-            .map(|d| resolve(project, d))
+            .map(|d| resolve(figure, d))
             .transpose()
             .map_err(|e| format!("no view: {e}"))?;
         let (view, info) = render_agent_view_with_zones(
-            project,
+            figure,
             image,
             request.region,
             request.zoom,
@@ -182,13 +183,13 @@ pub struct Exported {
 }
 
 impl Exported {
-    /// Write the Export and the Overlay of `project` into its `folder`.
-    pub fn write(project: &Project, folder: &Path) -> Result<Self, String> {
-        let export = save_export(project, folder).map_err(|e| e.to_string())?;
+    /// Write the Export and the Overlay of `figure` into its `folder`.
+    pub fn write(figure: &Figure, folder: &Path) -> Result<Self, String> {
+        let export = save_export(figure, folder).map_err(|e| e.to_string())?;
         let overlay =
-            save_overlay(project, folder).map_err(|e| format!("cannot write the Overlay: {e}"))?;
+            save_overlay(figure, folder).map_err(|e| format!("cannot write the Overlay: {e}"))?;
         Ok(Self {
-            digitise_command: digitise_command(project, &export),
+            digitise_command: digitise_command(figure, &export),
             export,
             overlay,
         })
@@ -811,6 +812,7 @@ mod tests {
     use super::*;
     use crate::calibration::CalibrationPoint;
     use crate::ops::ColourSpec;
+    use crate::project::Project;
     use crate::trace::TraceKind;
     use serde_json::json;
     use std::sync::Mutex;
@@ -1056,10 +1058,12 @@ mod tests {
             json!({"error": "nothing to undo"})
         );
         let mut history = History::new(Project::new("fig"));
-        history.edit(|p| p.add_dataset("OH").map(|_| ())).unwrap();
+        history
+            .edit_figure(0, |f| f.add_dataset("OH").map(|_| ()))
+            .unwrap();
         let info = ProjectInfo {
             unsaved: true,
-            ..ProjectInfo::new(Path::new("/x/fig.digiplot"), &history)
+            ..ProjectInfo::new(Path::new("/x/fig.digiplot"), &history, 0).unwrap()
         };
         let reply = Reply::Project(Box::new(info));
         let value = serde_json::to_value(&reply).unwrap();
@@ -1067,7 +1071,7 @@ mod tests {
         assert_eq!(value["project"]["datasets"][0]["name"], "OH");
         assert_eq!(serde_json::from_value::<Reply>(value).unwrap(), reply);
         // `unsaved` is left out when false (Headless mode never sets it).
-        let saved = ProjectInfo::new(Path::new("f"), &history);
+        let saved = ProjectInfo::new(Path::new("f"), &history, 0).unwrap();
         assert!(
             serde_json::to_value(&saved)
                 .unwrap()
@@ -1326,12 +1330,13 @@ mod tests {
             .save(&image_path)
             .unwrap();
         let (mut project, folder) = Project::create(&image_path, dir.path()).unwrap();
-        let image = project.load_image(&folder).unwrap().to_rgba8();
-        let view = View::render(&project, &image, ViewRequest::default()).unwrap();
+        let figure = &mut project.figures[0];
+        let image = figure.load_image(&folder).unwrap().to_rgba8();
+        let view = View::render(figure, &image, ViewRequest::default()).unwrap();
         assert_eq!(&view.png[1..4], b"PNG");
         assert_eq!((view.info.width, view.info.height), (60, 40));
         let err = View::render(
-            &project,
+            figure,
             &image,
             ViewRequest {
                 zoom: Some(-1.0),
@@ -1342,7 +1347,7 @@ mod tests {
         assert!(err.starts_with("no view"), "{err}");
 
         assert!(
-            Exported::write(&project, &folder)
+            Exported::write(figure, &folder)
                 .unwrap_err()
                 .contains("cannot export")
         );
@@ -1353,11 +1358,11 @@ mod tests {
             (crate::CalibrationSlot::Y1, p(0.0, 40.0, 0.0)),
             (crate::CalibrationSlot::Y2, p(0.0, 0.0, 4.0)),
         ] {
-            project.calibration.set_point(slot, point).unwrap();
+            figure.calibration.set_point(slot, point).unwrap();
         }
-        let d = project.add_dataset("OH").unwrap();
-        project.add_point(d, 30.0, 20.0).unwrap();
-        let exported = Exported::write(&project, &folder).unwrap();
+        let d = figure.add_dataset("OH").unwrap();
+        figure.add_point(d, 30.0, 20.0).unwrap();
+        let exported = Exported::write(figure, &folder).unwrap();
         assert!(exported.export.is_file() && exported.overlay.is_file());
         assert!(
             exported
