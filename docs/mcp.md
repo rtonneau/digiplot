@@ -117,7 +117,7 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `add_points` | Append pixel points to a dataset. |
 | `move_point` | Move one point. |
 | `remove_point` | Remove one point. |
-| `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`; optional `n`, `sampling` (see Line sampling), `metric` and `tolerance` (see Colour metric). |
+| `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`; optional `n`, `sampling` (see Line sampling), `follow_hidden` (see Hidden stretches), `metric` and `tolerance` (see Colour metric). |
 | `set_trace_settings` | Store a dataset's colour `metric` and `tolerance` with the Project (one undo step). |
 | `add_zone` | Add a trace zone stamp (`rect`, `circle` or `stroke`; `include`, `exclude` or `erase`) to a dataset (one undo step; see Trace zones). |
 | `clear_zones` | Remove all trace zone stamps of a dataset (one undo step). |
@@ -218,6 +218,22 @@ With `snap_x` set, the line is sampled at those x values and `sampling` is ignor
 not evenly in x. Pass `"sampling": "even_x"` to get the old spacing. The window has the same choice
 (the Line sampling list beside N in the Trace control, and its default in Settings, stored as
 `trace_sampling` in `settings.json`).
+
+## Hidden stretches
+
+A curve can lie partly under another curve drawn on top of it, so that none of its colour shows
+there: a measured curve under a simulation, for example, on their common rise. With
+`follow_hidden` (default `true`), a `line` trace treats the other datasets' curves as covering
+curves, each matched by that dataset's own colour, metric and tolerance. Where the dataset's colour
+shows, the line keeps to it. Where it is hidden, the line runs along the covering curve, out to
+that curve's ends when the hidden stretch is at an end of the curve. The message names the
+curves followed and the columns read along each ("hidden under Sim over 132 columns").
+
+A covering curve is never the line by itself: the dataset's own colour must show somewhere. A
+curve that really ends beside a longer dataset curve is extended along it; pass
+`"follow_hidden": false` to trace the colour alone. `markers` ignore it. The window has the same
+switch (the "Follow other curves where hidden" checkbox under Line sampling in the Trace control,
+and its default in Settings, stored as `trace_follow_hidden` in `settings.json`).
 
 ## Trace zones
 
