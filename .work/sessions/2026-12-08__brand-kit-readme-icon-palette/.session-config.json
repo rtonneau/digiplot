@@ -84,6 +84,30 @@
         "ticket": "01-assets-readme",
         "commit": "cd05b86"
       }
+    },
+    {
+      "at": "2026-12-08T21:40:10.972Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-app-icon.md",
+        "03-implement/02-app-icon/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-app-icon"
+      }
+    },
+    {
+      "at": "2026-12-08T21:43:52.244Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-app-icon/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-app-icon",
+        "commit": "4324431"
+      }
     }
   ],
   "current_phase": "ship",
