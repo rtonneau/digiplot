@@ -303,10 +303,24 @@ export class CanvasView {
     }
     if (scene.snapPreview) {
       const s = scene.snapPreview;
+      const x = toX(s.x);
+      const y = toY(s.y);
       ctx.strokeStyle = "#2a9d8f";
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.arc(toX(s.x), toY(s.y), 6, 0, Math.PI * 2);
+      if (s.kind === "marker") {
+        // A Marker symbol centre: a square around the position.
+        ctx.rect(x - 6, y - 6, 12, 12);
+      } else if (s.kind === "curve") {
+        // A curve: a diamond.
+        ctx.moveTo(x, y - 7);
+        ctx.lineTo(x + 7, y);
+        ctx.lineTo(x, y + 7);
+        ctx.lineTo(x - 7, y);
+        ctx.closePath();
+      } else {
+        ctx.arc(x, y, 6, 0, Math.PI * 2);
+      }
       ctx.stroke();
     }
     const loupe = this.editor.loupe() as LoupeInfo | null;

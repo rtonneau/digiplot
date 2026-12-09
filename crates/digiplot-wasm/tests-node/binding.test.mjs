@@ -520,3 +520,98 @@ test("shortcut help and modes", () => {
   }
   editor.free();
 });
+
+/** A PNG (RGB, 8 bits) of `width` x `height` whose pixel (x, y) is `pixel(x, y)` as [r, g, b]. */
+function pixelPng(width, height, pixel) {
+  const crcOf = (buf) => Buffer.from(new Uint8Array(new Uint32Array([zlib.crc32(buf)]).buffer)).reverse();
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type), data]);
+    return Buffer.concat([len, body, crcOf(body)]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const [r, g, b] = pixel(x, y);
+      raw.set([r, g, b], y * stride + 1 + x * 3);
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", header),
+    chunk("IDAT", zlib.deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("Pick clicks and Point drags snap to a Marker symbol of the Dataset colour, Alt places freely", () => {
+  const editor = new Editor();
+  editor.setViewport(800, 800);
+  // 80 x 80 white, one red disk (radius 5) centred on pixel (40, 40), whose centre is (39.5, 39.5).
+  const image = pixelPng(80, 80, (x, y) =>
+    (x - 39.5) ** 2 + (y - 39.5) ** 2 <= 25 ? [255, 0, 0] : [255, 255, 255],
+  );
+  editor.openImage("marker.png", image, 0);
+  assert.ok(editor.addDataset("red"));
+  assert.ok(editor.setColourHex("#ff0000"));
+  assert.ok(editor.setMode("pick"));
+  const near = [43, 38];
+  const at = (editor, ix, iy, alt) => {
+    const [x, y] = screen(editor, ix, iy);
+    editor.pointerMove(x, y, alt);
+    return [x, y];
+  };
+
+  // Hovering near the symbol previews the snap, of kind "marker", on its centre.
+  at(editor, ...near, false);
+  const preview = editor.scene().snapPreview;
+  assert.equal(preview.kind, "marker");
+  assert.ok(Math.abs(preview.x - 39.5) < 1 && Math.abs(preview.y - 39.5) < 1, `preview at ${preview.x}, ${preview.y}`);
+  at(editor, ...near, true);
+  assert.equal(editor.scene().snapPreview, null, "no preview with Alt");
+
+  // A click lands on the centre.
+  let [x, y] = at(editor, ...near, false);
+  editor.pointerDown(0, x, y, false);
+  editor.pointerUp(0, x, y, false);
+  let points = editor.scene().points;
+  assert.equal(points.length, 1);
+  assert.ok(Math.abs(points[0].x - 39.5) < 1 && Math.abs(points[0].y - 39.5) < 1, `snapped to ${points[0].x}, ${points[0].y}`);
+
+  // With Alt it does not: the Point is where the pointer was.
+  [x, y] = at(editor, ...near, true);
+  editor.pointerDown(0, x, y, false); // the last argument is pan, Alt is given to pointerMove and pointerUp
+  editor.pointerUp(0, x, y, true);
+  points = editor.scene().points;
+  assert.equal(points.length, 2);
+  const free = points.find((p) => p.index === 1);
+  assert.ok(close(free.x, near[0], 1e-6) && close(free.y, near[1], 1e-6), `free at ${free.x}, ${free.y}`);
+
+  // With Snap off a click is free too.
+  editor.setSnap(false);
+  [x, y] = at(editor, 41, 42, false);
+  editor.pointerDown(0, x, y, false);
+  editor.pointerUp(0, x, y, false);
+  const off = editor.scene().points.find((p) => p.index === 2);
+  assert.ok(close(off.x, 41, 1e-6) && close(off.y, 42, 1e-6));
+  editor.setSnap(true);
+
+  // Dragging the free Point near the symbol shows it, and drops it, on the centre.
+  const [sx, sy] = screen(editor, near[0], near[1]);
+  editor.pointerDown(0, sx, sy, false);
+  const [tx, ty] = screen(editor, 36, 41);
+  editor.pointerMove(tx, ty, false);
+  const dragged = editor.scene().points.find((p) => p.index === 1);
+  assert.ok(Math.abs(dragged.x - 39.5) < 1 && Math.abs(dragged.y - 39.5) < 1, "shown snapped while dragging");
+  editor.pointerUp(0, tx, ty, false);
+  const dropped = editor.scene().points.find((p) => p.index === 1);
+  assert.ok(Math.abs(dropped.x - 39.5) < 1 && Math.abs(dropped.y - 39.5) < 1);
+  editor.free();
+});
