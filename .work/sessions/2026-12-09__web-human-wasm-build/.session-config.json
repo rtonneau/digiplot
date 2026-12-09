@@ -308,9 +308,33 @@
         "ticket": "10-web-figures-export-projectfile",
         "commit": "e984d30"
       }
+    },
+    {
+      "at": "2026-12-09T14:24:18.010Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/11-ci-vercel-deploy.md",
+        "03-implement/11-ci-vercel-deploy/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "11-ci-vercel-deploy"
+      }
+    },
+    {
+      "at": "2026-12-09T14:34:21.458Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/11-ci-vercel-deploy/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "11-ci-vercel-deploy",
+        "commit": "f85f19d"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/web-app-vercel",
     "base_branch": "main",
