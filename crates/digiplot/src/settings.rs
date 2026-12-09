@@ -128,6 +128,9 @@ pub struct Settings {
     pub loupe_factor: u8,
     /// Loupe "Always show".
     pub loupe_always: bool,
+    /// Snap: Calibration clicks and moves land on lines and crossings of the image (Alt places
+    /// freely). On by default.
+    pub snap: bool,
     /// The folder the Save dialog starts in when a Draft is first saved (none: the dialog's own
     /// start). New Projects are Drafts in the drafts directory, not created here (ADR 0009).
     pub default_folder: Option<PathBuf>,
@@ -164,6 +167,7 @@ impl Default for Settings {
         Self {
             loupe_factor: DEFAULT_LOUPE_FACTOR,
             loupe_always: false,
+            snap: true,
             default_folder: None,
             marker_size: MarkerSize::default(),
             theme: ThemeSetting::default(),
@@ -337,6 +341,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
         assert!(!s.loupe_always);
+        assert!(s.snap);
         assert_eq!(s.default_folder, None);
         assert_eq!(s.marker_size, MarkerSize::M);
         assert_eq!(s.csv_layout, CsvLayoutSetting::Long);
@@ -448,6 +453,7 @@ mod tests {
         let s = Settings {
             loupe_factor: 8,
             loupe_always: true,
+            snap: false,
             default_folder: Some(p("data")),
             marker_size: MarkerSize::L,
             theme: ThemeSetting::Dark,
@@ -507,6 +513,8 @@ mod tests {
         assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
         // A file from before the CSV layout was kept loads with the default one.
         assert_eq!(s.csv_layout, CsvLayoutSetting::Long);
+        // A file from before Snap was kept loads with it on.
+        assert!(s.snap);
         // A file from before the tabs loads with none to reopen.
         assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
     }

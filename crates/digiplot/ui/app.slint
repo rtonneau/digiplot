@@ -718,6 +718,32 @@ component SideItem inherits Rectangle {
     }
 }
 
+// A toggle of the View toolbar: a small button that stays highlighted while it is on. `hovered`
+// lets the window draw its tooltip above everything else.
+component ToolbarToggle inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    out property <bool> hovered: touch.has-hover;
+    callback toggled();
+    width: label.preferred-width + 20px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 24px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: root.on ? Brand.accent : Brand.border;
+        background: root.on ? Brand.selection : (touch.has-hover ? Palette.foreground.transparentize(90%) : transparent);
+        label := Text {
+            text: root.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        clicked => { root.toggled(); }
+    }
+}
+
 component Hint inherits Text {
     wrap: word-wrap;
     font-size: 11px;
@@ -813,6 +839,8 @@ export component AppWindow inherits Window {
     in property <float> loupe-iy;
     in property <int> loupe-factor;
     in-out property <bool> loupe-always;
+    // Snap of Calibration clicks and moves (View toolbar), from the settings.
+    in property <bool> snap;
 
     // Calibration panel.
     in property <[SlotItem]> cal-slots;
@@ -972,6 +1000,7 @@ export component AppWindow inherits Window {
     callback canvas-nudge(dx: int, dy: int, shift: bool);
     callback loupe-set-factor(factor: int);
     callback loupe-set-always(on: bool);
+    callback snap-set(on: bool);
     callback side-panel-click(index: int);
 
     callback cal-apply(x1: string, x2: string, y1: string, y2: string);
@@ -1194,6 +1223,11 @@ export component AppWindow inherits Window {
                     text: "always on";
                     checked <=> root.loupe-always;
                     toggled => { root.loupe-set-always(self.checked); root.focus-canvas(); }
+                }
+                snap-toggle := ToolbarToggle {
+                    text: "Snap";
+                    on: root.snap;
+                    toggled => { root.snap-set(!root.snap); root.focus-canvas(); }
                 }
             }
         }
@@ -2300,6 +2334,24 @@ export component AppWindow inherits Window {
                     color: Palette.foreground.transparentize(25%);
                 }
             }
+        }
+    }
+
+    // The tooltip of the Snap toggle, over the tab strip below the toolbar.
+    if snap-toggle.hovered: Rectangle {
+        x: snap-toggle.absolute-position.x;
+        y: snap-toggle.absolute-position.y + snap-toggle.height + 2px;
+        width: snap-tip.preferred-width + 16px;
+        height: snap-tip.preferred-height + 10px;
+        background: Brand.surface;
+        border-width: 1px;
+        border-color: Brand.border;
+        border-radius: 3px;
+        snap-tip := Text {
+            text: "Snap Calibration clicks to lines and crossings; hold Alt to place freely";
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 

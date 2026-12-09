@@ -34,12 +34,12 @@ use std::time::Duration;
 
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
-    ExportFormats, Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage,
-    add_figure, apply, apply_shared_field, apply_with_image, classify_dropped, detect_axes,
-    digitise_command, export_all, export_csv, export_file_name, export_name, export_to,
-    format_value, overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure,
-    save_export, save_overlay, set_shared_field,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, Dropped, ExportFormats,
+    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, SnapKind,
+    add_figure, apply, apply_shared_field, apply_with_image, classify_dropped, digitise_command,
+    export_all, export_csv, export_file_name, export_name, export_to, format_value,
+    overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure, save_export,
+    save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -336,6 +336,12 @@ impl App {
         self.save_settings();
     }
 
+    /// View toolbar: Snap of Calibration clicks and moves on or off. Saved, and applied now.
+    fn set_snap(&mut self, on: bool) {
+        self.settings.snap = on;
+        self.save_settings();
+    }
+
     /// Settings dialog: reopen the last tabs at the next start. Saved. The tabs are tracked
     /// whatever it is, so turning it on keeps the ones open now.
     fn set_reopen_tabs(&mut self, on: bool) {
@@ -498,18 +504,32 @@ impl App {
         self.session().map(Session::figure)
     }
 
-    /// The detected axes of the image within the Project's Crop region, cached until either
-    /// the image (a new Session) or the Crop region changes.
-    fn axes(&mut self) -> Option<&DetectedAxes> {
-        let s = self.session_mut()?;
-        let crop = s.figure().crop;
-        if s.axes
-            .as_ref()
-            .is_none_or(|(for_crop, _)| *for_crop != crop)
-        {
-            s.axes = Some((crop, detect_axes(&s.image, crop)));
-        }
-        s.axes.as_ref().map(|(_, a)| a)
+    /// Where a Calibration click or move of `slot` at image pixel `at` goes: through the Snap of
+    /// the image (see [`state::snap_calibration`]), unless Snap is off or Alt was held at the last
+    /// button release (`shared`: the position is the shared X1/Y1 cross's). Unchanged without a
+    /// Project.
+    fn snapped_calibration(
+        &self,
+        slot: CalibrationSlot,
+        shared: bool,
+        at: (f64, f64),
+    ) -> state::CalibrationSnap {
+        let Some(s) = self.session() else {
+            return state::CalibrationSnap {
+                at,
+                kind: SnapKind::None,
+            };
+        };
+        let rotation = s.figure().calibration.rotation_correction;
+        let reads = state::calibration_reads(slot, shared, rotation);
+        state::snap_calibration(
+            &s.image,
+            reads,
+            at,
+            s.view.zoom(),
+            self.settings.snap,
+            self.alt,
+        )
     }
 
     /// Recompute the cached Image colours if the Crop region changed since they were computed
@@ -929,16 +949,12 @@ impl App {
     /// value field takes the keyboard focus. Without a run (the Calibration is set) it does
     /// nothing but say what to do.
     fn place_calibration(&mut self, at: (f64, f64)) {
-        // Snap to a detected tick (unless Alt): only for a click that will be taken.
+        // Snap to a line or crossing (unless Snap is off or Alt): only for a click that will be
+        // taken.
         let at = match self.tab().calibrate.next_slot() {
             Some(slot) => {
-                let zoom = self.session().map_or(1.0, |s| s.view.zoom());
-                let alt = self.alt;
-                if self.tab().calibrate.shared && slot == CalibrationSlot::X1 {
-                    state::snap_shared_calibration(at, zoom, alt, self.axes())
-                } else {
-                    state::snap_calibration(slot, at, zoom, alt, self.axes())
-                }
+                let shared = self.tab().calibrate.shared;
+                self.snapped_calibration(slot, shared, at).at
             }
             None => at,
         };
@@ -1055,6 +1071,9 @@ impl App {
         let Some(old) = self.figure().and_then(|p| p.calibration.point(slot)) else {
             return;
         };
+        // The drag shows the cross where the pointer is; it lands on a line or crossing on release.
+        let shared = self.figure().is_some_and(|p| p.calibration.shared_origin);
+        let to = self.snapped_calibration(slot, shared, to).at;
         let point = CalibrationPoint {
             px: to.0,
             py: to.1,
@@ -2660,6 +2679,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_eyedropper_armed(app.tab().eyedropper);
     ui.set_loupe_factor(i32::from(app.loupe_factor));
     ui.set_loupe_always(app.loupe_always);
+    ui.set_snap(app.settings.snap);
     ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
     ui.set_settings_loupe_always(app.settings.loupe_always);
     ui.set_settings_reopen_tabs(app.settings.reopen_tabs);
@@ -4344,6 +4364,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
+    let c = ctx.clone();
+    ui.on_snap_set(move |on| c.update(move |_, app| app.set_snap(on)));
 
     let c = ctx.clone();
     ui.on_cal_apply(move |x1, x2, y1, y2| {

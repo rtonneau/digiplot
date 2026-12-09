@@ -8,9 +8,9 @@
 //! image positions are pixels of the full source image (see [`View`]).
 
 use digiplot_core::{
-    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, DetectedAxes, Figure,
-    History, Metadata, OpError, OpOutcome, Operation, Point, ProjectError, TraceKind, ZoneMode,
-    ZoneShape, ZoneStamp, apply, export_order, format_value,
+    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, Figure, History,
+    Metadata, OpError, OpOutcome, Operation, Point, ProjectError, RgbaImage, SnapKind, TraceKind,
+    ZoneMode, ZoneShape, ZoneStamp, apply, export_order, format_value, snap_to_line,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use digiplot_core::{
@@ -21,7 +21,7 @@ use crate::view::View;
 
 /// A press on a Point or a Calibration cross hits it within this distance, in screen pixels.
 pub const HIT_RADIUS: f64 = 8.0;
-/// A Calibration click snaps to a detected tick within this distance, in screen pixels.
+/// A Calibration click snaps to a line or crossing within this distance, in screen pixels.
 pub const SNAP_RADIUS: f64 = 8.0;
 /// A pointer that moves less than this (screen pixels) between press and release is a click.
 pub const CLICK_SLOP: f64 = 4.0;
@@ -400,29 +400,74 @@ impl Calibrate {
     }
 }
 
-/// Where a Calibration click at image pixel `at` places `slot`: on the nearest detected tick
-/// within [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image pixel), unless `alt` is
-/// held or nothing is detected. Only the coordinate the slot reads moves (X1 and X2 read pixel x,
-/// Y1 and Y2 read pixel y); the other keeps where the user clicked. The shared click of a run
-/// with Shared origin on is [`snap_shared_calibration`].
+/// The pixel coordinates a Calibration position is read through, so which of the snapped
+/// coordinates count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reads {
+    /// Pixel x only (X1, X2): a vertical line or a crossing moves it.
+    X,
+    /// Pixel y only (Y1, Y2): a horizontal line or a crossing moves it.
+    Y,
+    /// Both: with Rotation correction on, or for the shared X1/Y1 cross.
+    Both,
+}
+
+/// What `slot` reads: pixel x for X1 and X2, pixel y for Y1 and Y2, both with `rotation` (Rotation
+/// correction on) or for the shared X1/Y1 cross (`shared`: Shared origin on and the slot X1 or
+/// Y1, whose click or move places both).
+pub fn calibration_reads(slot: CalibrationSlot, shared: bool, rotation: bool) -> Reads {
+    let shared_cross = shared && matches!(slot, CalibrationSlot::X1 | CalibrationSlot::Y1);
+    match slot {
+        _ if rotation || shared_cross => Reads::Both,
+        CalibrationSlot::X1 | CalibrationSlot::X2 => Reads::X,
+        CalibrationSlot::Y1 | CalibrationSlot::Y2 => Reads::Y,
+    }
+}
+
+/// A Calibration position after the Snap, and what it snapped to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CalibrationSnap {
+    /// Image pixel position: the click as it is, or moved onto the line or crossing.
+    pub at: (f64, f64),
+    /// What the position snapped to, as far as the slot reads it: a line the slot does not read
+    /// (a horizontal one for X1) is [`SnapKind::None`] and leaves the position as it is.
+    pub kind: SnapKind,
+}
+
+/// Where a Calibration click or move at image pixel `at` goes: onto the nearest straight line or
+/// crossing of `image` within [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image
+/// pixel), through [`snap_to_line`]. Nothing moves when `on` (the Snap setting) is off, `alt` is
+/// held (place freely), `zoom` is not positive or nothing is near. A crossing sets both
+/// coordinates; a single line the coordinate it fixes, when `reads` has it (a vertical line
+/// snaps X1 and X2, a horizontal one Y1 and Y2; with [`Reads::Both`] either does).
 pub fn snap_calibration(
-    slot: CalibrationSlot,
+    image: &RgbaImage,
+    reads: Reads,
     at: (f64, f64),
     zoom: f64,
+    on: bool,
     alt: bool,
-    axes: Option<&DetectedAxes>,
-) -> (f64, f64) {
-    let Some(axes) = axes.filter(|_| !alt && zoom > 0.0) else {
-        return at;
+) -> CalibrationSnap {
+    let unchanged = CalibrationSnap {
+        at,
+        kind: SnapKind::None,
     };
-    let radius = SNAP_RADIUS / zoom;
-    match slot {
-        CalibrationSlot::X1 | CalibrationSlot::X2 => {
-            (axes.nearest_x_tick(at.0, radius).unwrap_or(at.0), at.1)
-        }
-        CalibrationSlot::Y1 | CalibrationSlot::Y2 => {
-            (at.0, axes.nearest_y_tick(at.1, radius).unwrap_or(at.1))
-        }
+    if !on || alt || zoom.is_nan() || zoom <= 0.0 {
+        return unchanged;
+    }
+    let snap = snap_to_line(image, at.0, at.1, SNAP_RADIUS / zoom);
+    let used = match (snap.kind, reads) {
+        (SnapKind::Crossing, _) => SnapKind::Crossing,
+        (SnapKind::Vertical, Reads::X | Reads::Both) => SnapKind::Vertical,
+        (SnapKind::Horizontal, Reads::Y | Reads::Both) => SnapKind::Horizontal,
+        _ => SnapKind::None,
+    };
+    if used == SnapKind::None {
+        return unchanged;
+    }
+    CalibrationSnap {
+        at: (snap.x, snap.y),
+        kind: used,
     }
 }
 
@@ -687,19 +732,6 @@ pub fn hit_point(
     active
         .and_then(|a| nearest(&mut std::iter::once(a)))
         .or_else(|| nearest(&mut (0..n).filter(|d| Some(*d) != active)))
-}
-
-/// Where the shared X1/Y1 click at image pixel `at` goes: x snaps as X1's does (to an X tick), y as
-/// Y1's does (to a Y tick).
-pub fn snap_shared_calibration(
-    at: (f64, f64),
-    zoom: f64,
-    alt: bool,
-    axes: Option<&DetectedAxes>,
-) -> (f64, f64) {
-    let x = snap_calibration(CalibrationSlot::X1, at, zoom, alt, axes).0;
-    let y = snap_calibration(CalibrationSlot::Y1, at, zoom, alt, axes).1;
-    (x, y)
 }
 
 /// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the
@@ -1692,75 +1724,148 @@ mod tests {
         assert_eq!(url.matches('&').count(), 1);
     }
 
-    fn ticks() -> DetectedAxes {
-        let region = digiplot_core::CropRegion::new(0.0, 0.0, 400.0, 300.0).unwrap();
-        DetectedAxes {
-            region,
-            x_axis: None,
-            y_axis: None,
-            top_frame: None,
-            right_frame: None,
-            x_ticks: vec![100.5, 200.5],
-            y_ticks: vec![50.5, 250.5],
+    /// A white 400x300 image with lines: vertical x=100 (whole height) and horizontal y=250
+    /// (whole width), crossing at (100.5, 250.5); a vertical line at x=300 over rows 100..200 and
+    /// a horizontal one at y=50 over columns 150..350, each crossing nothing.
+    fn lines_image() -> digiplot_core::RgbaImage {
+        let mut img = digiplot_core::RgbaImage::from_pixel(400, 300, [255, 255, 255, 255].into());
+        let black = [0, 0, 0, 255].into();
+        for y in 0..300 {
+            img.put_pixel(100, y, black);
+        }
+        for x in 0..400 {
+            img.put_pixel(x, 250, black);
+        }
+        for y in 100..200 {
+            img.put_pixel(300, y, black);
+        }
+        for x in 150..350 {
+            img.put_pixel(x, 50, black);
+        }
+        img
+    }
+
+    fn snap(reads: Reads, at: (f64, f64)) -> CalibrationSnap {
+        snap_calibration(&lines_image(), reads, at, 1.0, true, false)
+    }
+
+    #[test]
+    fn a_crossing_sets_both_coordinates_whatever_the_slot_reads() {
+        for reads in [Reads::X, Reads::Y, Reads::Both] {
+            assert_eq!(
+                snap(reads, (103.0, 247.0)),
+                CalibrationSnap {
+                    at: (100.5, 250.5),
+                    kind: SnapKind::Crossing
+                },
+                "{reads:?}"
+            );
         }
     }
 
     #[test]
-    fn snap_moves_only_the_coordinate_the_slot_reads() {
-        let axes = ticks();
-        let at = (203.0, 252.0);
-        assert_eq!(
-            snap_calibration(X1, at, 1.0, false, Some(&axes)),
-            (200.5, 252.0)
-        );
-        assert_eq!(
-            snap_calibration(X2, at, 1.0, false, Some(&axes)),
-            (200.5, 252.0)
-        );
-        assert_eq!(
-            snap_calibration(Y1, at, 1.0, false, Some(&axes)),
-            (203.0, 250.5)
-        );
-        assert_eq!(
-            snap_calibration(Y2, at, 1.0, false, Some(&axes)),
-            (203.0, 250.5)
-        );
+    fn a_vertical_line_snaps_x_for_the_slots_that_read_x() {
+        let at = (303.0, 150.0);
+        let snapped = CalibrationSnap {
+            at: (300.5, 150.0),
+            kind: SnapKind::Vertical,
+        };
+        let free = CalibrationSnap {
+            at,
+            kind: SnapKind::None,
+        };
+        assert_eq!(snap(Reads::X, at), snapped);
+        assert_eq!(snap(Reads::Both, at), snapped);
+        assert_eq!(snap(Reads::Y, at), free);
+    }
+
+    #[test]
+    fn a_horizontal_line_snaps_y_for_the_slots_that_read_y() {
+        let at = (250.0, 53.0);
+        let snapped = CalibrationSnap {
+            at: (250.0, 50.5),
+            kind: SnapKind::Horizontal,
+        };
+        let free = CalibrationSnap {
+            at,
+            kind: SnapKind::None,
+        };
+        assert_eq!(snap(Reads::Y, at), snapped);
+        assert_eq!(snap(Reads::Both, at), snapped);
+        assert_eq!(snap(Reads::X, at), free);
+    }
+
+    #[test]
+    fn nothing_near_leaves_the_click_as_it_is() {
+        let at = (200.0, 150.0);
+        for reads in [Reads::X, Reads::Y, Reads::Both] {
+            assert_eq!(
+                snap(reads, at),
+                CalibrationSnap {
+                    at,
+                    kind: SnapKind::None
+                }
+            );
+        }
     }
 
     #[test]
     fn snap_radius_is_in_screen_pixels() {
-        let axes = ticks();
-        // 8 screen px: 8 image px at zoom 1 (inclusive), 4 at zoom 2, 16 at zoom 0.5.
+        let img = lines_image();
+        let x_after = |at_x: f64, zoom: f64| {
+            snap_calibration(&img, Reads::X, (at_x, 150.0), zoom, true, false)
+                .at
+                .0
+        };
+        // 8 screen px: 8 image px at zoom 1, 4 at zoom 2, 16 at zoom 0.5 (line centre 300.5).
+        assert_eq!(x_after(308.0, 1.0), 300.5);
+        assert_eq!(x_after(309.5, 1.0), 309.5);
+        assert_eq!(x_after(304.0, 2.0), 300.5);
+        assert_eq!(x_after(305.5, 2.0), 305.5);
+        assert_eq!(x_after(316.0, 0.5), 300.5);
+        assert_eq!(x_after(318.0, 0.5), 318.0);
+    }
+
+    #[test]
+    fn alt_snap_off_or_no_zoom_places_the_click_as_it_is() {
+        let img = lines_image();
+        let at = (103.0, 247.0);
+        let free = CalibrationSnap {
+            at,
+            kind: SnapKind::None,
+        };
         assert_eq!(
-            snap_calibration(X1, (208.5, 9.0), 1.0, false, Some(&axes)).0,
-            200.5
+            snap_calibration(&img, Reads::Both, at, 1.0, true, true),
+            free
         );
         assert_eq!(
-            snap_calibration(X1, (209.0, 9.0), 1.0, false, Some(&axes)).0,
-            209.0
+            snap_calibration(&img, Reads::Both, at, 1.0, false, false),
+            free
         );
         assert_eq!(
-            snap_calibration(X1, (204.5, 9.0), 2.0, false, Some(&axes)).0,
-            200.5
+            snap_calibration(&img, Reads::Both, at, 0.0, true, false),
+            free
         );
         assert_eq!(
-            snap_calibration(X1, (205.0, 9.0), 2.0, false, Some(&axes)).0,
-            205.0
-        );
-        assert_eq!(
-            snap_calibration(X1, (216.5, 9.0), 0.5, false, Some(&axes)).0,
-            200.5
+            snap_calibration(&img, Reads::Both, at, f64::NAN, true, false),
+            free
         );
     }
 
     #[test]
-    fn alt_or_no_detection_places_the_click_as_it_is() {
-        let axes = ticks();
-        let at = (203.0, 252.0);
-        assert_eq!(snap_calibration(X1, at, 1.0, true, Some(&axes)), at);
-        assert_eq!(snap_calibration(Y1, at, 1.0, true, Some(&axes)), at);
-        assert_eq!(snap_calibration(X1, at, 1.0, false, None), at);
-        assert_eq!(snap_calibration(X1, at, 0.0, false, Some(&axes)), at);
+    fn rotation_correction_and_the_shared_cross_read_both_coordinates() {
+        assert_eq!(calibration_reads(X1, false, false), Reads::X);
+        assert_eq!(calibration_reads(X2, false, false), Reads::X);
+        assert_eq!(calibration_reads(Y1, false, false), Reads::Y);
+        assert_eq!(calibration_reads(Y2, false, false), Reads::Y);
+        for slot in [X1, X2, Y1, Y2] {
+            assert_eq!(calibration_reads(slot, false, true), Reads::Both);
+        }
+        // Shared origin: the X1/Y1 cross places both, X2 and Y2 stay on their own axis.
+        assert_eq!(calibration_reads(X1, true, false), Reads::Both);
+        assert_eq!(calibration_reads(Y1, true, false), Reads::Both);
+        assert_eq!(calibration_reads(X2, true, false), Reads::X);
+        assert_eq!(calibration_reads(Y2, true, false), Reads::Y);
     }
 
     #[test]
@@ -3039,29 +3144,6 @@ mod tests {
         assert_eq!(
             history.project().figures[0].calibration.point(Y1),
             Some(cp(100.0, 400.0, 0.0))
-        );
-    }
-
-    #[test]
-    fn shared_origin_click_snaps_x_like_x1_and_y_like_y1() {
-        let axes = ticks(); // x ticks 100.5, 200.5; y ticks 50.5, 250.5
-        assert_eq!(
-            snap_shared_calibration((101.0, 252.0), 1.0, false, Some(&axes)),
-            (100.5, 250.5)
-        );
-        // Each axis snaps on its own: a click far from a Y tick only snaps x.
-        assert_eq!(
-            snap_shared_calibration((101.0, 150.0), 1.0, false, Some(&axes)),
-            (100.5, 150.0)
-        );
-        assert_eq!(
-            snap_shared_calibration((101.0, 252.0), 1.0, true, Some(&axes)),
-            (101.0, 252.0),
-            "Alt keeps the click"
-        );
-        assert_eq!(
-            snap_shared_calibration((101.0, 252.0), 1.0, false, None),
-            (101.0, 252.0)
         );
     }
 
