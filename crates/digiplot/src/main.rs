@@ -1655,10 +1655,34 @@ impl App {
                 if report.written.is_empty() {
                     self.error(message);
                 } else {
+                    self.tab_mut().export_folder = Some(out.to_path_buf());
                     self.info(message);
                 }
             }
             Err(e) => self.error(format!("Could not export all: {e}")),
+        }
+    }
+
+    /// Export panel > Open Figure folder.
+    fn open_figure_folder(&mut self) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let folder = s.figure_folder();
+        self.open_folder(&folder);
+    }
+
+    /// Export panel > Open export folder: where Export all... last wrote in this tab.
+    fn open_export_folder(&mut self) {
+        let Some(folder) = self.tab().export_folder.clone() else {
+            return;
+        };
+        self.open_folder(&folder);
+    }
+
+    fn open_folder(&mut self, folder: &Path) {
+        if let Err(e) = state::open_folder(folder) {
+            self.error(e);
         }
     }
 
@@ -2648,6 +2672,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_points_title("Points".into());
         ui.set_digitise_command("".into());
         ui.set_export_names("".into());
+        ui.set_has_export_folder(false);
         ui.set_cal_status("".into());
         ui.set_cal_prompt("".into());
         sync(&app.models.markers, Vec::new());
@@ -2888,6 +2913,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     let figure_folder = s.figure_folder();
     let export_path = figure_folder.join(export_file_name(p));
     ui.set_digitise_command(digitise_command(p, &export_path).into());
+    ui.set_has_export_folder(tab.export_folder.is_some());
     let place = match figure_folder.strip_prefix(s.folder()) {
         Ok(inside) if !inside.as_os_str().is_empty() => {
             format!("{} in the Project folder", inside.display())
@@ -4344,6 +4370,10 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_export_all(move || c.export_all());
+    let c = ctx.clone();
+    ui.on_open_figure_folder(move || c.update(|_, app| app.open_figure_folder()));
+    let c = ctx.clone();
+    ui.on_open_export_folder(move || c.update(|_, app| app.open_export_folder()));
     let c = ctx.clone();
     ui.on_add_figure_image(move || c.add_figure_from_image());
     let c = ctx.clone();

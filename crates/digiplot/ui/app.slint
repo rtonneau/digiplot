@@ -908,6 +908,7 @@ export component AppWindow inherits Window {
     in-out property <int> csv-layout;
     in property <[string]> csv-layouts: ["Long", "WPD"];
     in property <string> export-names;
+    in property <bool> has-export-folder;
 
     // Status line; errors are shown in red.
     in property <string> status;
@@ -993,6 +994,8 @@ export component AppWindow inherits Window {
     callback export-overlay();
     callback export-csv();
     callback export-all();
+    callback open-figure-folder();
+    callback open-export-folder();
     callback add-figure-image();
     callback add-figure-clipboard();
     callback figure-rename(name: string);
@@ -2056,6 +2059,18 @@ export component AppWindow inherits Window {
                                                     clicked => { root.export-all(); canvas.take-focus(); }
                                                 }
                                                 Hint { text: "Every calibrated Figure with Points, as JSON, CSV and Overlay, into a folder you choose."; }
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    Button {
+                                                        text: "Open Figure folder";
+                                                        clicked => { root.open-figure-folder(); canvas.take-focus(); }
+                                                    }
+                                                    Button {
+                                                        text: "Open export folder";
+                                                        enabled: root.has-export-folder;
+                                                        clicked => { root.open-export-folder(); canvas.take-focus(); }
+                                                    }
+                                                }
                                                 command-edit := TextEdit {
                                                     height: 84px;
                                                     read-only: true;

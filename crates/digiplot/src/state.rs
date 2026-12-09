@@ -1383,6 +1383,35 @@ pub fn side_panel_after_click(shown: Option<SidePanel>, clicked: SidePanel) -> O
     }
 }
 
+/// The program and arguments that show `folder` in the OS file manager: `explorer` on Windows,
+/// `open` on macOS, `xdg-open` elsewhere. `os` is `std::env::consts::OS`.
+pub fn open_folder_command(
+    os: &str,
+    folder: &std::path::Path,
+) -> (&'static str, Vec<std::ffi::OsString>) {
+    let program = match os {
+        "windows" => "explorer",
+        "macos" => "open",
+        _ => "xdg-open",
+    };
+    (program, vec![folder.as_os_str().to_owned()])
+}
+
+/// Show `folder` in the OS file manager. An error text (for the status line) if it is not a
+/// folder or the opener could not be started. Explorer's exit code is not checked: it is 1 even
+/// on success.
+pub fn open_folder(folder: &std::path::Path) -> Result<(), String> {
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder.", folder.display()));
+    }
+    let (program, args) = open_folder_command(std::env::consts::OS, folder);
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open {}: {e}", folder.display()))
+}
+
 /// The status line after Export all: the files written (names, in `out`) and the Figures left
 /// out with their reasons.
 pub fn export_all_message(
@@ -3160,6 +3189,27 @@ mod tests {
         assert_eq!(side_panel_index(None), -1);
         assert_eq!(SidePanel::from_index(-1), None);
         assert_eq!(SidePanel::from_index(5), None);
+    }
+
+    #[test]
+    fn open_folder_command_picks_the_opener_of_the_os() {
+        let folder = std::path::Path::new("some/folder");
+        for (os, program) in [
+            ("windows", "explorer"),
+            ("macos", "open"),
+            ("linux", "xdg-open"),
+        ] {
+            let (p, args) = open_folder_command(os, folder);
+            assert_eq!(p, program);
+            assert_eq!(args, vec![std::ffi::OsString::from("some/folder")]);
+        }
+    }
+
+    #[test]
+    fn open_folder_refuses_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = open_folder(&dir.path().join("nope")).unwrap_err();
+        assert!(err.contains("not a folder"));
     }
 
     #[test]

@@ -437,6 +437,9 @@ pub struct Tab {
     /// The eyedropper is armed: the next click on the canvas reads a colour from the image. The
     /// mode is unchanged, so it is the one the click returns to.
     pub eyedropper: bool,
+    /// The Export folder: where Export all... last wrote a file in this tab. In memory for this
+    /// run only (not in the Settings, not in the Project).
+    pub export_folder: Option<PathBuf>,
 }
 
 impl Tab {
@@ -453,6 +456,7 @@ impl Tab {
             selection,
             calibrate: Calibrate::default(),
             eyedropper: false,
+            export_folder: None,
         }
     }
 
@@ -1046,6 +1050,20 @@ mod tests {
             .unwrap();
         let (file, project) = ProjectFile::create(&image, parent).unwrap();
         Session::new(file, project).unwrap()
+    }
+
+    #[test]
+    fn each_tab_keeps_its_own_export_folder_and_a_new_tab_has_none() {
+        let mut tabs = Tabs::default();
+        assert!(tabs.active().export_folder.is_none());
+        tabs.active_mut().export_folder = Some(PathBuf::from("out-a"));
+        tabs.new_tab();
+        assert!(tabs.active().export_folder.is_none());
+        tabs.active_mut().export_folder = Some(PathBuf::from("out-b"));
+        tabs.activate(0);
+        assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-a")));
+        tabs.activate(1);
+        assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-b")));
     }
 
     fn titles(tabs: &Tabs) -> Vec<String> {
