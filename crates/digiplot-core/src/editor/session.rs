@@ -4,13 +4,14 @@
 //! UI, so the desktop window and a web page share it and it is unit-tested.
 //!
 //! The Session never reads or writes the Project's files. The image of a Figure it has not shown
-//! comes from the host: every call that may need one takes a [`FigureImages`], and a Save is the
-//! host's (it tells the Session the Project was saved: [`Session::saved_as`]). The desktop reads
-//! the images from the Project folder and keeps the folder's concerns (Drafts, autosave, the
-//! two-writer guard) in `tabs.rs`.
+//! comes from the host's [`Storage`]: every call that may need one takes it. A Save is
+//! [`Session::save`] (or the host's own, then [`Session::saved_as`]). The desktop's storage is the
+//! Project folder, which keeps its own concerns (Drafts, autosave, the two-writer guard) in
+//! `tabs.rs`; the web build's is [`MemoryStorage`](super::storage::MemoryStorage).
 
 use std::time::SystemTime;
 
+use super::storage::Storage;
 use super::view::View;
 use crate::{CropRegion, Figure, History, IoError, Project, RgbaImage, StepReport};
 
@@ -18,17 +19,6 @@ use crate::{CropRegion, Figure, History, IoError, Project, RgbaImage, StepReport
 /// and pixel size: the length and the modification time of the copy, as the host knows them
 /// (`None` if it cannot say). Only compared for equality, within one process.
 pub type ImageStamp = Option<(u64, Option<SystemTime>)>;
-
-/// What a [`Session`] asks of where the Project lives, passed in by the host on each call that
-/// may need the image of a Figure not shown yet (the desktop reads the Project folder). Until the
-/// storage abstraction takes its place, this is two closures.
-#[derive(Clone, Copy)]
-pub struct FigureImages<'a> {
-    /// The [`ImageStamp`] of the image copy of a Figure.
-    pub stamp: &'a dyn Fn(&Figure) -> ImageStamp,
-    /// Read and decode the image copy of a Figure.
-    pub load: &'a dyn Fn(&Figure) -> Result<RgbaImage, IoError>,
-}
 
 /// What [`Session::resync`] did.
 #[derive(Debug)]
@@ -153,9 +143,9 @@ impl Session {
     }
 
     /// The decoded image of the Figure at `index`, for a request (an agent's) that names a Figure
-    /// without showing it: the shown image, a parked one, else read through `images`. The
+    /// without showing it: the shown image, a parked one, else read through `storage`. The
     /// Session is not changed: the Figure shown stays shown and nothing is parked.
-    pub fn image_of(&self, index: usize, images: FigureImages) -> Result<RgbaImage, String> {
+    pub fn image_of(&self, index: usize, storage: &dyn Storage) -> Result<RgbaImage, String> {
         let target = self
             .history
             .project()
@@ -164,11 +154,12 @@ impl Session {
         if self.shows_figure(index) {
             return Ok(self.image.clone());
         }
-        let key = FigureKey::of(target, (images.stamp)(target));
+        let key = FigureKey::of(target, storage.image_stamp(target));
         if let Some((_, parked)) = self.parked.iter().find(|(k, _)| *k == key) {
             return Ok(parked.image.clone());
         }
-        (images.load)(target)
+        storage
+            .load_image(target)
             .map_err(|e| format!("cannot read the image of Figure `{}`: {e}", target.slug))
     }
 
@@ -182,14 +173,14 @@ impl Session {
 
     /// Show and edit the Figure at `index`: the shown Figure's view (zoom, pan, framing) and
     /// image are kept for when it is shown again, and the Figure's own come back (a Figure not
-    /// shown before is read through `images` and framed). True if the Figure changed; false for
+    /// shown before is read through `storage` and framed). True if the Figure changed; false for
     /// the Figure already shown (the index it has now becomes the active one, as after a Figure
     /// before it was removed) and for an index that names none. On an error (its image cannot
     /// be read) nothing changes.
     pub fn set_active_figure(
         &mut self,
         index: usize,
-        images: FigureImages,
+        storage: &dyn Storage,
     ) -> Result<bool, IoError> {
         let project = self.history.project();
         let Some(target) = project.figures.get(index) else {
@@ -199,11 +190,11 @@ impl Session {
             self.active_figure = index;
             return Ok(false);
         }
-        let target_key = FigureKey::of(target, (images.stamp)(target));
+        let target_key = FigureKey::of(target, storage.image_stamp(target));
         let incoming = match self.parked.iter().position(|(key, _)| *key == target_key) {
             Some(i) => self.parked.remove(i).1,
             None => {
-                let image = (images.load)(target)?;
+                let image = storage.load_image(target)?;
                 let (w, h) = image.dimensions();
                 FigureState {
                     view: View::new(f64::from(w), f64::from(h)),
@@ -259,7 +250,7 @@ impl Session {
     /// Figure, clamped to the Figures there are); without it the Figure shown stays shown (at the
     /// index it has now), or, if it is gone, the one at the same place. A Figure whose image
     /// cannot be read is skipped for the next one, with the reason in the result.
-    pub fn resync(&mut self, prefer: Option<usize>, images: FigureImages) -> Resynced {
+    pub fn resync(&mut self, prefer: Option<usize>, storage: &dyn Storage) -> Resynced {
         let project = self.history.project();
         let last = project.figures.len().saturating_sub(1);
         let here = project
@@ -272,7 +263,7 @@ impl Session {
             .unwrap_or(self.active_figure.min(last));
         let mut error = None;
         for index in std::iter::once(target).chain(here).chain(0..=last) {
-            match self.set_active_figure(index, images) {
+            match self.set_active_figure(index, storage) {
                 Ok(changed) => {
                     // The Figure shown may be one that was parked: nothing kept for what is gone.
                     self.forget_gone_figures();
@@ -297,15 +288,15 @@ impl Session {
         &mut self,
         report: StepReport,
         figures_before: usize,
-        images: FigureImages,
+        storage: &dyn Storage,
     ) -> Resynced {
         let gone = self.history.project().figures.len() < figures_before;
-        self.resync(report.figure.filter(|_| !gone), images)
+        self.resync(report.figure.filter(|_| !gone), storage)
     }
 
     /// Undo (`back`) or redo one step of the History, and follow it to the Figure it changed
     /// (see [`Session::follow_step`]). `None` if there is no step to take.
-    pub fn step(&mut self, back: bool, images: FigureImages) -> Option<StepOutcome> {
+    pub fn step(&mut self, back: bool, storage: &dyn Storage) -> Option<StepOutcome> {
         let crop = self.figure().crop;
         let figures_before = self.project().figures.len();
         let report = if back {
@@ -313,7 +304,7 @@ impl Session {
         } else {
             self.history.redo_step()
         }?;
-        let resynced = self.follow_step(report, figures_before, images);
+        let resynced = self.follow_step(report, figures_before, storage);
         Some(StepOutcome {
             crop_changed: self.figure().crop != crop,
             resynced,
@@ -322,11 +313,20 @@ impl Session {
 
     /// The Project was saved as `project`: it is the state last saved. The Save deleted the
     /// folders of the Figures it no longer lists, so the History forgets the steps that would
-    /// bring one back (see [`History::prune`]): `has_images` tells whether every Figure of a
-    /// Project still has its image where the host keeps it.
-    pub fn saved_as(&mut self, project: Project, has_images: impl Fn(&Project) -> bool) {
-        self.history.prune(has_images);
+    /// bring one back (see [`History::prune`]): `storage` tells whether every Figure of a
+    /// Project still has its image.
+    pub fn saved_as(&mut self, project: Project, storage: &dyn Storage) {
+        self.history.prune(|p| storage.has_images(p));
         self.saved = project;
+    }
+
+    /// Save the Project through `storage`, and make it the state last saved (see
+    /// [`Session::saved_as`]). On an error nothing changes here.
+    pub fn save(&mut self, storage: &mut dyn Storage) -> Result<(), IoError> {
+        let project = self.project().clone();
+        storage.write_project(&project)?;
+        self.saved_as(project, storage);
+        Ok(())
     }
 
     /// Call the Project `name`: an undo step like any rename.
@@ -355,11 +355,10 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::BTreeMap;
     use std::io::Cursor;
-    use std::path::PathBuf;
 
     use super::*;
+    use crate::editor::storage::MemoryStorage;
     use crate::{CropRegion, ProjectError, add_figure, remove_figure};
 
     /// A PNG of `width` x `height` pixels, all `value`.
@@ -372,11 +371,34 @@ mod tests {
         bytes
     }
 
-    /// The host of a test Session: the image copies of its Project by name, as a Project folder
-    /// holds them (no file system). `reads` counts the images it was asked to decode.
+    /// The host of a test Session: a [`MemoryStorage`] that counts the images it was asked to
+    /// read (no file system).
     struct Host {
-        files: BTreeMap<String, Vec<u8>>,
+        storage: MemoryStorage,
         reads: Cell<usize>,
+    }
+
+    impl Storage for Host {
+        fn image_stamp(&self, figure: &Figure) -> ImageStamp {
+            self.storage.image_stamp(figure)
+        }
+
+        fn read_image(&self, figure: &Figure) -> Result<Vec<u8>, IoError> {
+            self.reads.set(self.reads.get() + 1);
+            self.storage.read_image(figure)
+        }
+
+        fn write_project(&mut self, project: &Project) -> Result<(), IoError> {
+            self.storage.write_project(project)
+        }
+
+        fn can_save_in_place(&self) -> bool {
+            self.storage.can_save_in_place()
+        }
+
+        fn has_images(&self, project: &Project) -> bool {
+            self.storage.has_images(project)
+        }
     }
 
     impl Host {
@@ -384,15 +406,12 @@ mod tests {
         fn open() -> (Self, Session) {
             let (project, bytes) = Project::from_image_bytes("a", &png(8, 6, 255)).unwrap();
             let host = Self {
-                files: bytes.files,
+                storage: MemoryStorage::new(bytes),
                 reads: Cell::new(0),
             };
             let figure = &project.figures[0];
-            let image = figure
-                .decode_image(&host.files[&figure.image_key()])
-                .unwrap()
-                .to_rgba8();
-            let stamp = host.stamp(figure);
+            let image = host.storage.load_image(figure).unwrap();
+            let stamp = host.storage.image_stamp(figure);
             (host, Session::new(project, image, stamp))
         }
 
@@ -414,60 +433,29 @@ mod tests {
         ) -> usize {
             let bytes = png(width, height, value);
             let figure = Figure::from_image_bytes(session.project(), name, &bytes).unwrap();
-            self.files.insert(figure.image_key(), bytes);
+            self.storage.add_image(&figure, bytes);
             add_figure(&mut session.history, figure).unwrap()
         }
 
-        fn stamp(&self, figure: &Figure) -> ImageStamp {
-            self.files
-                .get(&figure.image_key())
-                .map(|bytes| (bytes.len() as u64, None))
-        }
-
-        fn load(&self, figure: &Figure) -> Result<RgbaImage, IoError> {
-            self.reads.set(self.reads.get() + 1);
-            let bytes = self
-                .files
-                .get(&figure.image_key())
-                .ok_or_else(|| IoError::MissingImage(PathBuf::from(figure.image_key())))?;
-            Ok(figure.decode_image(bytes)?.to_rgba8())
-        }
-
-        fn with<R>(&self, f: impl FnOnce(FigureImages) -> R) -> R {
-            let stamp = |figure: &Figure| self.stamp(figure);
-            let load = |figure: &Figure| self.load(figure);
-            f(FigureImages {
-                stamp: &stamp,
-                load: &load,
-            })
-        }
-
         fn show(&self, session: &mut Session, index: usize) -> Result<bool, IoError> {
-            self.with(|images| session.set_active_figure(index, images))
+            session.set_active_figure(index, self)
         }
 
         fn resync(&self, session: &mut Session, prefer: Option<usize>) -> Resynced {
-            self.with(|images| session.resync(prefer, images))
+            session.resync(prefer, self)
         }
 
         fn step(&self, session: &mut Session, back: bool) -> Option<StepOutcome> {
-            self.with(|images| session.step(back, images))
+            session.step(back, self)
         }
 
         fn image_of(&self, session: &Session, index: usize) -> Result<RgbaImage, String> {
-            self.with(|images| session.image_of(index, images))
+            session.image_of(index, self)
         }
 
         /// Lose the image copy of `figure`, as a Save that deleted its folder does.
         fn lose(&mut self, figure: &Figure) {
-            self.files.remove(&figure.image_key());
-        }
-
-        fn has_images(&self, project: &Project) -> bool {
-            project
-                .figures
-                .iter()
-                .all(|f| self.files.contains_key(&f.image_key()))
+            self.storage.remove_image(figure);
         }
     }
 
@@ -503,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_new_session_is_clean_and_framed_and_an_edit_makes_it_dirty_until_undone_or_saved() {
-        let (_, mut session) = Host::open();
+        let (host, mut session) = Host::open();
         assert!(!session.is_dirty());
         assert!(session.auto_fit && session.image_colours.is_empty());
         assert_eq!(session.colours_for, None);
@@ -519,7 +507,7 @@ mod tests {
 
         // A Save makes the Project as it is the state last saved; an undo past it is a change.
         let project = session.project().clone();
-        session.saved_as(project, |_| true);
+        session.saved_as(project, &host);
         assert!(!session.is_dirty());
         assert!(session.history.undo());
         assert!(session.is_dirty());
@@ -565,7 +553,7 @@ mod tests {
         // The Project is the same one throughout; showing a Figure is not a change to save.
         assert_eq!(session.project().name, "a");
         let project = session.project().clone();
-        session.saved_as(project, |_| true);
+        session.saved_as(project, &host);
         host.show(&mut session, 0).unwrap();
         assert!(!session.is_dirty());
     }
@@ -875,12 +863,12 @@ mod tests {
         // The Save deletes the folder of the removed Figure: its image copy is gone.
         host.lose(&second);
         let project = session.project().clone();
-        session.saved_as(project, |p| host.has_images(p));
+        session.saved_as(project, &host);
         assert!(!session.is_dirty());
         // Nothing can bring it back: neither the removal's undo nor the add's.
         assert!(!session.history.can_undo());
         assert_eq!(session.project().figures.len(), 1);
-        assert!(host.has_images(session.project()));
+        assert!(host.storage.has_images(session.project()));
     }
 
     #[test]
@@ -888,7 +876,7 @@ mod tests {
         let (host, mut session) = Host::two_figures();
         add_dataset(&mut session, 0, "OH");
         let project = session.project().clone();
-        session.saved_as(project, |p| host.has_images(p));
+        session.saved_as(project, &host);
         assert!(session.history.can_undo());
         assert!(!session.is_dirty());
     }
@@ -904,5 +892,83 @@ mod tests {
         // The name it already has is no step.
         session.name_project("a");
         assert!(!session.history.can_undo() && !session.is_dirty());
+    }
+
+    #[test]
+    fn a_project_in_memory_storage_is_opened_switched_edited_undone_and_saved() {
+        // The Project opens from its files, as a web page is given it.
+        let (project, bytes) = Project::from_image_bytes("a", &png(8, 6, 255)).unwrap();
+        let mut host = Host {
+            storage: MemoryStorage::new(bytes),
+            reads: Cell::new(0),
+        };
+        assert_eq!(host.storage.open().unwrap(), project);
+        let image = host.storage.load_image(&project.figures[0]).unwrap();
+        let stamp = host.storage.image_stamp(&project.figures[0]);
+        let mut session = Session::new(project, image, stamp);
+        assert!(host.storage.can_save_in_place());
+        assert!(!session.is_dirty());
+
+        // A second Figure: added (dirty), shown (read once), shown again (not read again).
+        host.add_figure(&mut session, "second", 20, 10, 200);
+        assert!(session.is_dirty());
+        assert!(host.show(&mut session, 1).unwrap());
+        assert_eq!(session.image.dimensions(), (20, 10));
+        assert_eq!(host.reads.get(), 1);
+        assert!(host.show(&mut session, 0).unwrap());
+        assert!(host.show(&mut session, 1).unwrap());
+        assert_eq!(host.reads.get(), 1);
+
+        // An edit of the Figure shown, then undone: clean again as far as that edit goes.
+        let before = session.project().clone();
+        add_dataset(&mut session, 1, "OH");
+        assert!(session.is_dirty());
+        assert_eq!(session.figure().datasets.len(), 1);
+        let stepped = host.step(&mut session, true).unwrap();
+        assert!(!stepped.resynced.changed);
+        assert_eq!(session.project(), &before);
+        assert!(session.is_dirty(), "the add of the Figure is not saved yet");
+
+        // Saving writes the Project into the storage and makes it the state last saved.
+        session.save(&mut host).unwrap();
+        assert!(!session.is_dirty());
+        assert_eq!(host.storage.open().unwrap(), *session.project());
+        assert!(
+            session.history.can_undo(),
+            "images are all there: steps kept"
+        );
+
+        // An edit after the save is a change; its undo is back to the saved state.
+        add_dataset(&mut session, 1, "H2");
+        assert!(session.is_dirty());
+        assert!(host.step(&mut session, true).is_some());
+        assert!(!session.is_dirty());
+    }
+
+    #[test]
+    fn saving_a_removed_figure_to_memory_storage_drops_its_files_and_the_steps_that_need_them() {
+        let (mut host, mut session) = Host::two_figures();
+        session.save(&mut host).unwrap();
+        let second = session.project().figures[1].clone();
+        assert!(host.storage.read_image(&second).is_ok());
+
+        remove_figure(&mut session.history, 1).unwrap();
+        session.forget_figure("second");
+        host.resync(&mut session, None);
+        assert!(session.is_dirty());
+        session.save(&mut host).unwrap();
+
+        assert!(!session.is_dirty());
+        assert!(host.storage.read_image(&second).is_err());
+        assert!(
+            !host
+                .storage
+                .bytes()
+                .files
+                .keys()
+                .any(|k| k.contains("second"))
+        );
+        assert!(!session.history.can_undo());
+        assert_eq!(host.storage.open().unwrap().figures.len(), 1);
     }
 }

@@ -404,9 +404,8 @@ fn step(s: &mut Session, at: Place, back: bool) -> Handled {
 fn save(s: &mut Session) -> Handled {
     let folder = absolute(s.folder());
     let project = s.project().clone();
-    match s.file.save_checked(&project) {
+    match s.save() {
         Ok(()) => {
-            s.saved_as(project);
             Handled {
                 reply: Reply::Saved(Saved {
                     message: "Project files saved (project.json and each figure.json), as the user's Save does"

@@ -17,9 +17,8 @@
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
-use digiplot_core::editor::session::{
-    FigureImages, ImageStamp, Resynced, Session as EditorSession, StepOutcome,
-};
+use digiplot_core::editor::session::{ImageStamp, Resynced, Session as EditorSession, StepOutcome};
+use digiplot_core::editor::storage::Storage;
 use digiplot_core::{Figure, IoError, Moved, Project, ProjectFile, RgbaImage, StepReport};
 
 use crate::settings::is_under;
@@ -61,17 +60,50 @@ fn image_stamp(figure: &Figure, folder: &Path) -> ImageStamp {
         .map(|m| (m.len(), m.modified().ok()))
 }
 
-/// Run `f` with the way to read the images of the Figures of the Project in `file`: each from the
-/// Figure's folder (see [`ProjectFile::figure_folder`]).
-fn with_images<R>(file: &ProjectFile, f: impl FnOnce(FigureImages) -> R) -> R {
-    let stamp = |figure: &Figure| image_stamp(figure, &file.figure_folder(figure));
-    let load = |figure: &Figure| -> Result<RgbaImage, IoError> {
-        Ok(figure.load_image(&file.figure_folder(figure))?.to_rgba8())
-    };
-    f(FigureImages {
-        stamp: &stamp,
-        load: &load,
-    })
+/// The Project folder as the [`Storage`] of an editor session: each Figure's image is read from
+/// its folder (see [`ProjectFile::figure_folder`]), and a write is the guarded save of the
+/// [`ProjectFile`]. Made for one call, from a shared borrow of the file (to read, as an image
+/// request does: a write is refused) or an exclusive one.
+enum FolderStorage<'a> {
+    Read(&'a ProjectFile),
+    ReadWrite(&'a mut ProjectFile),
+}
+
+impl FolderStorage<'_> {
+    fn file(&self) -> &ProjectFile {
+        match self {
+            Self::Read(file) => file,
+            Self::ReadWrite(file) => file,
+        }
+    }
+}
+
+impl Storage for FolderStorage<'_> {
+    fn image_stamp(&self, figure: &Figure) -> ImageStamp {
+        image_stamp(figure, &self.file().figure_folder(figure))
+    }
+
+    fn read_image(&self, figure: &Figure) -> Result<Vec<u8>, IoError> {
+        let path = figure.image_path(&self.file().figure_folder(figure));
+        std::fs::read(&path).map_err(|e| IoError::BadImage(path, e.to_string()))
+    }
+
+    fn write_project(&mut self, project: &Project) -> Result<(), IoError> {
+        match self {
+            Self::ReadWrite(file) => file.save_checked(project),
+            Self::Read(_) => Err(IoError::Io(std::io::Error::other(
+                "the Project folder was opened to read",
+            ))),
+        }
+    }
+
+    fn can_save_in_place(&self) -> bool {
+        matches!(self.file().changed_on_disk(), Ok(false))
+    }
+
+    fn has_images(&self, project: &Project) -> bool {
+        self.file().has_images(project)
+    }
 }
 
 impl Session {
@@ -104,7 +136,8 @@ impl Session {
     /// without showing it: the shown image, a parked one, else read from the Figure's folder. The
     /// Session is not changed: the Figure shown stays shown and nothing is parked.
     pub fn image_of(&self, index: usize) -> Result<RgbaImage, String> {
-        with_images(&self.file, |images| self.editor.image_of(index, images))
+        self.editor
+            .image_of(index, &FolderStorage::Read(&self.file))
     }
 
     /// Drop what is kept for the Figure with `slug` while it is not shown (its view and image):
@@ -121,38 +154,43 @@ impl Session {
     /// before it was removed) and for an index that names none. On an error (its image cannot
     /// be read) nothing changes.
     pub fn set_active_figure(&mut self, index: usize) -> Result<bool, IoError> {
-        with_images(&self.file, |images| {
-            self.editor.set_active_figure(index, images)
-        })
+        self.editor
+            .set_active_figure(index, &FolderStorage::Read(&self.file))
     }
 
     /// After a change that may have changed the list of Figures (a Figure added or removed, an
     /// undo or a redo of either): put the Session on the Figure it should show, and keep
     /// `active_figure` inside the Project (see [`EditorSession::resync`]).
     pub fn resync(&mut self, prefer: Option<usize>) -> Resynced {
-        with_images(&self.file, |images| self.editor.resync(prefer, images))
+        self.editor.resync(prefer, &FolderStorage::Read(&self.file))
     }
 
     /// [`Session::resync`] after an undo or a redo that reported `report`, when the Project had
     /// `figures_before` Figures before the step (see [`EditorSession::follow_step`]).
     pub fn follow_step(&mut self, report: StepReport, figures_before: usize) -> Resynced {
-        with_images(&self.file, |images| {
-            self.editor.follow_step(report, figures_before, images)
-        })
+        self.editor
+            .follow_step(report, figures_before, &FolderStorage::Read(&self.file))
     }
 
     /// Undo (`back`) or redo one step of the History and follow it to the Figure it changed
     /// (see [`EditorSession::step`]); `None` if there is no step to take.
     pub fn step(&mut self, back: bool) -> Option<StepOutcome> {
-        with_images(&self.file, |images| self.editor.step(back, images))
+        self.editor.step(back, &FolderStorage::Read(&self.file))
     }
 
     /// The Project was saved as `project`: it is the state last saved. The Save deleted the
     /// folders of the Figures it no longer lists, so the History forgets the steps that would
     /// bring one back (see [`History::prune`](digiplot_core::History::prune)).
     pub fn saved_as(&mut self, project: Project) {
-        let file = &self.file;
-        self.editor.saved_as(project, |p| file.has_images(p));
+        self.editor
+            .saved_as(project, &FolderStorage::Read(&self.file));
+    }
+
+    /// Save the Project to its folder through the two-writer guard (never over files changed on
+    /// disk), and make it the state last saved (see [`EditorSession::save`]).
+    pub fn save(&mut self) -> Result<(), IoError> {
+        self.editor
+            .save(&mut FolderStorage::ReadWrite(&mut self.file))
     }
 
     /// The Project has changes not written to its folder, and writing them has not just failed:
@@ -1160,6 +1198,32 @@ mod tests {
         // With unsaved changes it is only shown, whatever is on disk.
         make_dirty(&mut session);
         assert!(!session.is_stale().unwrap());
+    }
+
+    #[test]
+    fn the_folder_storage_saves_in_place_until_the_files_change_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = project(dir.path(), "a");
+        let folder = session.folder().to_path_buf();
+        assert!(FolderStorage::Read(&session.file).can_save_in_place());
+        make_dirty(&mut session);
+        session.save().unwrap();
+        assert!(!session.is_dirty());
+        assert!(Project::open(&folder).unwrap().figures[0].datasets.len() == 1);
+
+        let mut theirs = Project::open(&folder).unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
+        theirs.save(&folder).unwrap();
+        assert!(!FolderStorage::Read(&session.file).can_save_in_place());
+        session.name_project("renamed");
+        assert!(matches!(session.save(), Err(IoError::ChangedOnDisk(_))));
+        // A read-only view writes nothing.
+        let project = session.project().clone();
+        assert!(
+            FolderStorage::Read(&session.file)
+                .write_project(&project)
+                .is_err()
+        );
     }
 
     #[test]

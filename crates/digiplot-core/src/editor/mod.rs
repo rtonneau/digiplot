@@ -20,6 +20,7 @@ use crate::{
 pub use crate::{MetaField, UNSET, field_text, format_hex, parse_hex, parse_value, set_field};
 
 pub mod session;
+pub mod storage;
 pub mod view;
 use view::View;
 
