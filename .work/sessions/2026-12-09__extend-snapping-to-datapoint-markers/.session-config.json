@@ -1,0 +1,84 @@
+{
+  "session_id": "2026-12-09__extend-snapping-to-datapoint-markers",
+  "feature_name": "extend snapping to datapoint markers",
+  "scratch_dir": ".scratch/tests/2026-12-09__extend-snapping-to-datapoint-markers",
+  "created_at": "2026-12-09T15:16:01.862Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-09T15:16:01.862Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T15:16:01.861Z",
+      "event": "branch_created",
+      "phase": "grill",
+      "detail": {
+        "branch": "feat/extend-snapping-to-datapoint-markers",
+        "base": "main",
+        "worktree": "C:\\DEV\\RUST\\digiplot-worktrees\\2026-12-09__extend-snapping-to-datapoint-markers"
+      }
+    },
+    {
+      "at": "2026-12-09T15:20:24.316Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-09T15:20:55.190Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T15:20:55.412Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T15:22:53.417Z",
+      "event": "branch_renamed",
+      "phase": "plan",
+      "detail": {
+        "from": "feat/extend-snapping-to-datapoint-markers",
+        "to": "feat/point-snap-marker-symbols"
+      }
+    },
+    {
+      "at": "2026-12-09T15:22:53.446Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-point-snap.md",
+        "02-plan/tickets/02-editor-point-snap.md",
+        "02-plan/tickets/03-desktop-point-snap.md",
+        "02-plan/tickets/04-web-point-snap.md"
+      ],
+      "detail": {
+        "tickets": 4
+      }
+    }
+  ],
+  "git": {
+    "branch": "feat/point-snap-marker-symbols",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-09T15:16:01.861Z",
+    "pr_url": null,
+    "worktree_path": "C:\\DEV\\RUST\\digiplot-worktrees\\2026-12-09__extend-snapping-to-datapoint-markers"
+  },
+  "current_phase": "ship"
+}

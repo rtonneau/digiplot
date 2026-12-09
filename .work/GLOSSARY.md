@@ -56,8 +56,12 @@ The four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of th
 _Avoid_: calibration wizard, calibration sequence
 
 **Snap**:
-Moving a Calibration click (or a dragged Calibration cross) onto the centre of the nearest horizontal or vertical line in the image (tick, gridline, axis or frame line), or onto the crossing of two such lines when one is near; on by default, a View toolbar toggle, Alt held places freely.
+Moving a Calibration click (or a dragged Calibration cross) onto the centre of the nearest horizontal or vertical line in the image (tick, gridline, axis or frame line), or onto the crossing of two such lines when one is near; in Pick mode, moving a click (or a dragged Point) onto the centre of the nearest Marker symbol of the active Dataset colour, else onto the nearest point of the centre of a curve stroke of that colour; on by default, one View toolbar toggle for both, Alt held places freely.
 _Avoid_: magnet, auto-place, tick snap (the narrower axis-only snap it replaces)
+
+**Marker symbol**:
+One small shape drawn in the figure to mark a data value (a dot, circle, square, triangle, filled or open), possibly crossed by a connecting line or error bars; what a Point is placed on, never the Point itself.
+_Avoid_: marker (alone), symbol, glyph
 
 **Export folder**:
 The folder last chosen in a tab by Export all… or Export to…, which Open export folder opens; Export JSON, CSV and Overlay always write into the Figure's own folder instead.
