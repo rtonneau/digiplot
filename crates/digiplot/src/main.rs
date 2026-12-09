@@ -2324,9 +2324,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
             "Navigate: left drag pans; a click selects a Point or a Calibration cross (and never adds one), a click on empty canvas deselects. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans."
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
-        state::Mode::Calibrate => {
-            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (with Shared origin: X1/Y1, X2 and Y2; Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
-        }
+        state::Mode::Calibrate => state::CALIBRATE_HINT,
         state::Mode::Pick => {
             "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
         }
@@ -2475,10 +2473,11 @@ fn calibration_prompt(app: &App, p: &Figure) -> String {
     if app.tab().mode == state::Mode::Calibrate && cal.run {
         return match cal.next_slot() {
             Some(slot) => format!(
-                "Click the image to place {} ({} of {} placed). Esc takes the last one back.",
+                "Click the image to place {} ({} of {} placed). Esc takes the last one back. {}",
                 run_slot_name(slot, cal.shared),
                 cal.pending.len(),
-                state::run_slots(cal.shared).len()
+                state::run_slots(cal.shared).len(),
+                state::CALIBRATE_PANEL_HINT
             ),
             None => "All placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
                 .into(),
@@ -2490,8 +2489,10 @@ fn calibration_prompt(app: &App, p: &Figure) -> String {
         }
         0 => "Choose Calibrate, then click X1, X2, Y1 and Y2 on the image.".into(),
         4 => {
-            "Drag a cross to move it, or edit a value and Apply. Recalibrate places the points again."
-                .into()
+            format!(
+                "Drag a cross to move it, or edit a value and Apply. Recalibrate places the points again. {}",
+                state::CALIBRATE_PANEL_HINT
+            )
         }
         _ => "Calibration incomplete: click Recalibrate to place all four points.".into(),
     }
@@ -4578,6 +4579,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let command_line = control::parse_command_line(std::env::args_os().skip(1));
     let ui = AppWindow::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_shortcut_rows(ModelRc::new(VecModel::from(
+        state::SHORTCUT_HELP
+            .iter()
+            .map(|h| ShortcutItem {
+                keys: h.keys.into(),
+                action: h.action.into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
     ui.set_loupe_size(LOUPE_SIZE as f32);
     ui.set_source_choices(choices(MetaField::Source));
     ui.set_type_choices(choices(MetaField::RecordType));

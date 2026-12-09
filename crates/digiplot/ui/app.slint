@@ -48,6 +48,12 @@ export struct SlotItem {
     current: bool,
 }
 
+// One line of the Help > Shortcuts dialog.
+export struct ShortcutItem {
+    keys: string,
+    action: string,
+}
+
 // One tab of the tab strip: the Project's name, unsaved changes, and whether it is the shown one.
 export struct TabItem {
     title: string,
@@ -835,6 +841,7 @@ export component AppWindow inherits Window {
     init => { canvas.take-focus(); }
 
     in property <string> version;
+    in property <[ShortcutItem]> shortcut-rows;
 
     // Project state, as display text.
     in property <bool> has-project;
@@ -1271,6 +1278,10 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "About";
                 activated => { about.show(); }
+            }
+            MenuItem {
+                title: "Shortcuts";
+                activated => { shortcuts.show(); }
             }
             MenuItem {
                 title: "Report a bug";
@@ -2436,6 +2447,45 @@ export component AppWindow inherits Window {
             font-size: 11px;
             horizontal-alignment: center;
             vertical-alignment: center;
+        }
+    }
+
+    // Help > Shortcuts: the keyboard and mouse shortcuts, from the Rust side's list.
+    shortcuts := PopupWindow {
+        x: (root.width - 640px) / 2;
+        y: 40px;
+        width: 640px;
+        Rectangle {
+            background: Brand.surface;
+            border-width: 1px;
+            border-color: Brand.border;
+            border-radius: 6px;
+            VerticalBox {
+                Text {
+                    text: "Shortcuts";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                for row in root.shortcut-rows: HorizontalBox {
+                    spacing: 12px;
+                    padding: 0px;
+                    Text {
+                        text: row.keys;
+                        font-weight: 600;
+                        width: 220px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: row.action;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                }
+                Button {
+                    text: "Close";
+                    clicked => { shortcuts.close(); }
+                }
+            }
         }
     }
 

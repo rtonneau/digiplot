@@ -673,6 +673,80 @@ pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
     }
 }
 
+/// One line of the Help > Shortcuts dialog: the keys or mouse action, and what it does.
+/// `command` is the keyboard command of [`shortcut`] the line describes, if it is one.
+pub struct ShortcutHelp {
+    pub keys: &'static str,
+    pub action: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub command: Option<Command>,
+}
+
+const fn help(keys: &'static str, action: &'static str) -> ShortcutHelp {
+    ShortcutHelp {
+        keys,
+        action,
+        command: None,
+    }
+}
+
+const fn help_command(keys: &'static str, action: &'static str, command: Command) -> ShortcutHelp {
+    ShortcutHelp {
+        keys,
+        action,
+        command: Some(command),
+    }
+}
+
+/// The keyboard and mouse shortcuts of the canvas, as the Help > Shortcuts dialog lists them.
+/// Every command [`shortcut`] accepts has a line here (a test checks it).
+pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
+    help("Mouse wheel", "Zoom at the cursor"),
+    help("Middle or right drag, Space + drag", "Pan"),
+    help("Left drag (Navigate)", "Pan"),
+    help(
+        "Esc",
+        "Cancel a drag, the eyedropper or a Crop; take back the last Calibration cross of a run; deselect",
+    ),
+    help(
+        "Arrow keys, Shift + arrow keys",
+        "Nudge the selected Point or Calibration cross by 1 pixel, by 10 with Shift",
+    ),
+    help(
+        "Alt (held)",
+        "Place or drag a Calibration point freely, without Snap",
+    ),
+    help_command(
+        "Delete, Backspace",
+        "Remove the selected Point",
+        Command::Delete,
+    ),
+    help_command("Ctrl+Z", "Undo", Command::Undo),
+    help_command("Ctrl+Y, Ctrl+Shift+Z", "Redo", Command::Redo),
+    help_command("Ctrl+S", "Save the Project", Command::Save),
+    help_command("Ctrl+T", "New tab (the Start page)", Command::NewTab),
+    help_command("Ctrl+W", "Close the tab", Command::CloseTab),
+    help_command(
+        "Ctrl+V",
+        "Make a Project from the image on the clipboard",
+        Command::Paste,
+    ),
+    help("Click (Pick)", "Add a Point to the active Dataset"),
+    help("Right click on a Point (Pick)", "Remove the Point"),
+    help(
+        "Click (Calibrate)",
+        "Place the next Calibration point; it snaps to lines and crossings",
+    ),
+    help("Drag a cross", "Move a Calibration cross (it snaps too)"),
+];
+
+/// The status line on entering Calibrate mode, and the hint under the canvas.
+pub const CALIBRATE_HINT: &str = "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (with Shared origin: X1/Y1, X2 and Y2; Esc takes the last back), type the four values, then Apply. Clicks and cross drags snap to lines and crossings (Snap on the View toolbar); hold Alt to place freely. Once set, drag a cross to move it; Recalibrate starts over.";
+
+/// Added to the Calibration panel's hint while points are placed or moved.
+pub const CALIBRATE_PANEL_HINT: &str =
+    "Snap pulls a click to a line or crossing; hold Alt to place freely.";
+
 /// Image-pixel displacement of an arrow-key nudge: 1 screen pixel (10 with Shift) at `zoom`, in
 /// the direction (`dx`, `dy`) of signs on the screen. `None` for a zero direction or no usable zoom.
 pub fn nudge_delta(dx: i32, dy: i32, shift: bool, zoom: f64) -> Option<(f64, f64)> {
@@ -2814,6 +2888,62 @@ mod tests {
         set_field(&mut m, MetaField::Source, UNSET).unwrap();
         assert_eq!(field_text(&m, MetaField::Source), UNSET);
         assert_eq!(choice_index(&m, MetaField::Source), 0);
+    }
+
+    #[test]
+    fn shortcut_help_lists_every_command() {
+        // The exhaustive match makes a new Command a compile error until it is listed here.
+        let all = [
+            Command::Undo,
+            Command::Redo,
+            Command::Delete,
+            Command::Save,
+            Command::NewTab,
+            Command::CloseTab,
+            Command::Paste,
+        ];
+        for command in all {
+            match command {
+                Command::Undo
+                | Command::Redo
+                | Command::Delete
+                | Command::Save
+                | Command::NewTab
+                | Command::CloseTab
+                | Command::Paste => {}
+            }
+        }
+        let mut accepted = Vec::new();
+        for text in ["z", "y", "s", "t", "w", "v", "\u{7f}", "\u{8}"] {
+            for (ctrl, shift) in [(false, false), (true, false), (true, true)] {
+                accepted.extend(shortcut(text, ctrl, shift));
+            }
+        }
+        for command in all {
+            assert!(accepted.contains(&command), "{command:?} has no probe");
+            assert!(
+                SHORTCUT_HELP.iter().any(|h| h.command == Some(command)),
+                "{command:?} is not in SHORTCUT_HELP"
+            );
+        }
+        for keys in ["wheel", "Esc", "Arrow", "Alt"] {
+            assert!(
+                SHORTCUT_HELP.iter().any(|h| h.keys.contains(keys)),
+                "{keys} missing"
+            );
+        }
+        assert!(
+            SHORTCUT_HELP
+                .iter()
+                .all(|h| !h.keys.is_empty() && !h.action.is_empty())
+        );
+    }
+
+    #[test]
+    fn calibrate_hints_mention_snap_and_alt() {
+        for text in [CALIBRATE_HINT, CALIBRATE_PANEL_HINT] {
+            assert!(text.contains("Snap") && text.contains("Alt"), "{text}");
+        }
     }
 
     #[test]
