@@ -161,6 +161,30 @@
         "ticket": "04-export-to-dialog",
         "commit": "875cccf"
       }
+    },
+    {
+      "at": "2026-12-09T09:38:27.942Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-core-line-snap.md",
+        "03-implement/05-core-line-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-core-line-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T09:48:44.076Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-core-line-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-core-line-snap",
+        "commit": "c1c040f"
+      }
     }
   ],
   "current_phase": "ship",
