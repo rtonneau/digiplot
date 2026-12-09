@@ -1,5 +1,6 @@
 // The canvas: draws what `Editor.scene()` says and forwards pointer, wheel and key input to the
 // binding. All behaviour (zoom, pan, fit, crop) lives in the binding; nothing is decided here.
+import { drawLoupe, type LoupeInfo } from "./loupe";
 import type { Editor, Scene } from "./wasm";
 
 const BACKGROUND = "#1d2a30";
@@ -21,6 +22,7 @@ export class CanvasView {
     readonly canvas: HTMLCanvasElement,
     private readonly editor: Editor,
     private readonly onChange: () => void,
+    private readonly onHover: () => void = () => {},
   ) {
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("This browser has no 2D canvas.");
@@ -33,6 +35,7 @@ export class CanvasView {
     canvas.addEventListener("pointerleave", () => {
       this.editor.pointerLeave();
       this.invalidate();
+      this.onHover();
     });
     canvas.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -94,6 +97,7 @@ export class CanvasView {
     const [x, y] = this.at(e);
     this.editor.pointerMove(x, y, e.altKey);
     this.invalidate();
+    this.onHover();
   }
 
   private pointerUp(e: PointerEvent): void {
@@ -228,5 +232,7 @@ export class CanvasView {
       ctx.arc(toX(s.x), toY(s.y), 6, 0, Math.PI * 2);
       ctx.stroke();
     }
+    const loupe = this.editor.loupe() as LoupeInfo | null;
+    if (loupe) drawLoupe(ctx, loupe, this.bitmap && this.bitmapKey === key ? this.bitmap : null);
   }
 }

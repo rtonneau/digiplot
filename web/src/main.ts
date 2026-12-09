@@ -1,6 +1,11 @@
 // The web shell: toolbar, tabs, Start page and the canvas, around the one Editor of the binding.
 import "./style.css";
+import { CalibrationPanel } from "./calibration";
 import { CanvasView } from "./canvas";
+import { DatasetsPanel } from "./datasets";
+import { LOUPE_FACTORS } from "./loupe";
+import { PointsTable } from "./points-table";
+import { createHelpPanel, handleKey, isTypingTarget } from "./shortcuts";
 import { createStartPage, setDropHover } from "./start-page";
 import { BeforeUnloadGuard, closeTabConfirmed, hasUnsaved, renderTabs } from "./tabs";
 import { createEditor, type Editor, type ProjectInfo, type TabInfo } from "./wasm";
@@ -40,15 +45,26 @@ async function start(): Promise<void> {
   tabStrip.setAttribute("role", "tablist");
   const toolbar = document.createElement("div");
   toolbar.className = "toolbar";
+  const options = document.createElement("div");
+  options.className = "toolbar options";
+  const workspace = document.createElement("div");
+  workspace.className = "workspace";
   const stage = document.createElement("div");
   stage.className = "stage";
   const canvasEl = document.createElement("canvas");
   canvasEl.dataset.testid = "canvas";
   stage.append(canvasEl);
+  const side = document.createElement("aside");
+  side.className = "side";
+  side.dataset.testid = "side";
+  workspace.append(stage, side);
+  const hintLine = document.createElement("div");
+  hintLine.className = "hint-line";
+  hintLine.dataset.testid = "hint";
   const status = document.createElement("div");
   status.className = "status";
   status.dataset.testid = "status";
-  app.append(tabStrip, toolbar, stage, status);
+  app.append(tabStrip, toolbar, options, workspace, hintLine, status);
 
   const imageInput = document.createElement("input");
   imageInput.type = "file";
@@ -62,7 +78,17 @@ async function start(): Promise<void> {
   projectInput.dataset.testid = "project-input";
   app.append(imageInput, projectInput);
 
-  const view = new CanvasView(canvasEl, editor, refresh);
+  const view = new CanvasView(canvasEl, editor, refresh, showReadout);
+  const calibrationPanel = new CalibrationPanel(editor, refresh);
+  const datasetsPanel = new DatasetsPanel(editor, refresh);
+  const pointsTable = new PointsTable(editor, refresh);
+  side.append(calibrationPanel.element, datasetsPanel.element, pointsTable.element);
+  const help = createHelpPanel(editor);
+  app.append(help.element);
+  const readout = document.createElement("span");
+  readout.className = "readout";
+  readout.dataset.testid = "readout";
+  buildOptions();
 
   const startPage = createStartPage({
     onOpenImage: () => imageInput.click(),
@@ -107,7 +133,20 @@ async function start(): Promise<void> {
     guard.update(hasUnsaved(tabs));
     startPage.hidden = !startShown;
     canvasEl.style.visibility = startShown ? "hidden" : "visible";
-    renderToolbar(tabs.length > 0 && !startShown);
+    const open = tabs.length > 0 && !startShown;
+    renderToolbar(open);
+    side.hidden = !open;
+    options.hidden = !open;
+    hintLine.hidden = !open;
+    if (open) {
+      const mode = editor.mode();
+      calibrationPanel.element.hidden = mode !== "calibrate";
+      if (mode === "calibrate") calibrationPanel.update();
+      datasetsPanel.update();
+      pointsTable.update();
+      hintLine.textContent = editor.modeHint(mode);
+      showReadout();
+    }
     document.title = startShown || tabs.length === 0 ? "digiplot" : `${activeTitle(tabs)} - digiplot`;
     saySource();
     view.invalidate();
@@ -134,6 +173,70 @@ async function start(): Promise<void> {
     add(button("Clear crop", "Clear the Crop region", () => act(() => editor.clearCrop())));
     add(button("Fit", "Fit the shown region to the canvas", () => act(() => editor.fit())));
     add(button("Save", "Save the Project file", save, "save"));
+    // Ticket 10 replaces this with the full Export (JSON, CSV, Overlay, all Figures).
+    add(button("Export JSON", "Download the WebPlotDigitizer JSON of the shown Figure", exportJson, "export-json"));
+  }
+
+  /** The View options that are not part of a Project: Snap, Loupe, Help, and the pointer readout. */
+  function buildOptions(): void {
+    const snap = document.createElement("label");
+    const snapBox = document.createElement("input");
+    snapBox.type = "checkbox";
+    snapBox.checked = true; // the binding starts with Snap on
+    snapBox.dataset.testid = "snap";
+    snapBox.addEventListener("change", () => {
+      editor.setSnap(snapBox.checked);
+      view.invalidate();
+    });
+    snap.append(snapBox, " Snap");
+    snap.title = "Calibration clicks and cross drags snap to lines and crossings; hold Alt to place freely";
+
+    const loupeSelect = document.createElement("select");
+    loupeSelect.dataset.testid = "loupe-factor";
+    loupeSelect.setAttribute("aria-label", "Loupe magnification");
+    for (const f of LOUPE_FACTORS) {
+      const o = document.createElement("option");
+      o.value = String(f.value);
+      o.textContent = f.label;
+      loupeSelect.append(o);
+    }
+    loupeSelect.value = "4"; // the binding's default
+    const always = document.createElement("label");
+    const alwaysBox = document.createElement("input");
+    alwaysBox.type = "checkbox";
+    alwaysBox.dataset.testid = "loupe-always";
+    always.append(alwaysBox, " Loupe in every mode");
+    const setLoupe = () => {
+      editor.setLoupe(Number(loupeSelect.value), alwaysBox.checked);
+      view.invalidate();
+    };
+    loupeSelect.addEventListener("change", setLoupe);
+    alwaysBox.addEventListener("change", setLoupe);
+
+    const helpButton = button("Help", "List the keyboard and mouse shortcuts", () => help.toggle(), "help");
+    options.append(snap, loupeSelect, always, helpButton, readout);
+  }
+
+  function showReadout(): void {
+    readout.textContent = editor.tabCount() > 0 ? editor.readout() : "";
+  }
+
+  function exportJson(): void {
+    const files = editor.exportFigure();
+    try {
+      for (const f of files) {
+        if (!f.name.endsWith(".json")) continue;
+        const url = URL.createObjectURL(new Blob([f.bytes as BlobPart], { type: "application/json" }));
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = f.name;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    } finally {
+      for (const f of files) f.free();
+    }
+    refresh();
   }
 
   function act(run: () => unknown): void {
@@ -228,19 +331,17 @@ async function start(): Promise<void> {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (isTypingTarget(e.target) || help.element.open) return;
     const target = e.target as HTMLElement | null;
-    if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
     if (e.code === "Space" && target === document.body) e.preventDefault();
     if (startShown || editor.tabCount() === 0) return;
-    const did = editor.keyDown(e.key, e.ctrlKey || e.metaKey, e.shiftKey);
-    if (did === "save") {
-      e.preventDefault();
+    const { action, preventDefault } = handleKey(editor, e);
+    if (preventDefault) e.preventDefault();
+    if (action === "save") {
       save();
-    } else if (did === "newTab") {
-      e.preventDefault();
+    } else if (action === "newTab") {
       startShown = true;
-    } else if (did === "closeTab") {
-      e.preventDefault();
+    } else if (action === "closeTab") {
       if (closeTabConfirmed(editor, editor.activeTab(), (m) => window.confirm(m))) startShown = false;
     }
     refresh();

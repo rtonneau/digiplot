@@ -1123,6 +1123,35 @@ impl Editor {
         editor::CALIBRATE_HINT.to_string()
     }
 
+    /// The hint under the canvas for `mode` (as the desktop app words it); Calibrate's comes from
+    /// core.
+    #[wasm_bindgen(js_name = modeHint)]
+    pub fn mode_hint(&self, mode: &str) -> String {
+        match mode_from_name(mode) {
+            Some(Mode::Navigate) => "Navigate: left drag pans; a click selects a Point or a Calibration cross (and never adds one), a click on empty canvas deselects. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans.",
+            Some(Mode::Crop) => "Crop: drag a rectangle over the region to keep. Esc leaves.",
+            Some(Mode::Calibrate) => editor::CALIBRATE_HINT,
+            Some(Mode::Pick) => "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo.",
+            Some(Mode::Zone) => "Zone: drag to paint the active Dataset's Trace zone with the brush (green include, red exclude, Eraser removes either). Trace then searches only the included pixels, never the excluded ones.",
+            None => "",
+        }
+        .to_string()
+    }
+
+    /// The pointer readout: `px X, Y` of the image pixel under the pointer and, with a complete
+    /// Calibration, `  x … y …`. Empty when the pointer is not over the image.
+    pub fn readout(&self) -> String {
+        let Some(tab) = self.tab() else {
+            return String::new();
+        };
+        let view = &tab.session.view;
+        let at = self
+            .pointer
+            .filter(|&(x, y)| view.shows(x, y))
+            .map(|(x, y)| view.screen_to_image(x, y));
+        editor::readout_text(at, &tab.session.figure().calibration)
+    }
+
     // ---- the canvas: view, mode, pointer, keys ----
 
     /// The canvas size in screen pixels (call it whenever the canvas is resized). The view is
@@ -1586,7 +1615,8 @@ impl Editor {
         }
     }
 
-    /// Add a Dataset named `name` (empty: the next free name) and make it the active one.
+    /// Add a Dataset named `name` (a blank name is refused, as in the desktop app) and make it the
+    /// active one.
     #[wasm_bindgen(js_name = addDataset)]
     pub fn add_dataset(&mut self, name: &str) -> bool {
         let Some(tab) = self.tab() else {
