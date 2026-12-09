@@ -89,6 +89,30 @@
         "ticket": "01-reopen-tabs-setting",
         "commit": "b218551"
       }
+    },
+    {
+      "at": "2026-12-09T09:24:12.426Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-export-open-folder-buttons.md",
+        "03-implement/02-export-open-folder-buttons/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-export-open-folder-buttons"
+      }
+    },
+    {
+      "at": "2026-12-09T09:27:04.817Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-export-open-folder-buttons/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-export-open-folder-buttons",
+        "commit": "4aa7498"
+      }
     }
   ],
   "current_phase": "ship",
