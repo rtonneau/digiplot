@@ -859,6 +859,8 @@ export component AppWindow inherits Window {
     in-out property <int> trace-kind;
     in-out property <string> trace-n: "20";
     in-out property <int> trace-sampling;
+    // Whether a line trace follows its hidden stretches along the other Datasets' curves.
+    in-out property <bool> trace-follow-hidden: true;
     in property <[string]> trace-samplings: ["Along curve", "Even in x"];
     in property <[string]> trace-kinds: ["Line", "Markers"];
     // Colour metric of the active Dataset (0 ΔE, 1 RGB) and its tolerance, whose slider range
@@ -874,6 +876,7 @@ export component AppWindow inherits Window {
     in-out property <int> settings-trace-kind;
     in-out property <string> settings-trace-n;
     in-out property <int> settings-trace-sampling;
+    in-out property <bool> settings-trace-follow-hidden: true;
     in property <string> points-title;
     in property <[PointItem]> points;
     in property <bool> has-selection;
@@ -972,7 +975,7 @@ export component AppWindow inherits Window {
     callback colour-image(index: int);
     callback colour-hex-commit(text: string);
     callback eyedropper();
-    callback trace(kind: int, n: string, sampling: int);
+    callback trace(kind: int, n: string, sampling: int, follow-hidden: bool);
     callback trace-metric-set(index: int);
     callback trace-tolerance-set(value: float);
     callback settings-set-trace-metric(index: int);
@@ -980,6 +983,7 @@ export component AppWindow inherits Window {
     callback settings-set-trace-kind(index: int);
     callback settings-set-trace-n(text: string);
     callback settings-set-trace-sampling(index: int);
+    callback settings-set-trace-follow-hidden(on: bool);
     callback point-select(pick: int);
     callback point-delete();
     callback meta-commit(field: string, text: string);
@@ -1709,18 +1713,23 @@ export component AppWindow inherits Window {
                                                         text <=> root.trace-n;
                                                         placeholder-text: "N";
                                                         enabled: root.has-dataset;
-                                                        accepted(t) => { root.trace(root.trace-kind, t, root.trace-sampling); canvas.take-focus(); }
+                                                        accepted(t) => { root.trace(root.trace-kind, t, root.trace-sampling, root.trace-follow-hidden); canvas.take-focus(); }
                                                     }
                                                     Button {
                                                         text: "Trace";
                                                         enabled: root.has-dataset;
-                                                        clicked => { root.trace(root.trace-kind, root.trace-n, root.trace-sampling); canvas.take-focus(); }
+                                                        clicked => { root.trace(root.trace-kind, root.trace-n, root.trace-sampling, root.trace-follow-hidden); canvas.take-focus(); }
                                                     }
                                                 }
                                                 Hint { text: "Line sampling: how a line's N Points are spread"; }
                                                 ComboBox {
                                                     model: root.trace-samplings;
                                                     current-index <=> root.trace-sampling;
+                                                    enabled: root.has-dataset;
+                                                }
+                                                CheckBox {
+                                                    text: "Follow other curves where hidden";
+                                                    checked <=> root.trace-follow-hidden;
                                                     enabled: root.has-dataset;
                                                 }
                                                 HorizontalLayout {
@@ -2497,6 +2506,11 @@ export component AppWindow inherits Window {
                         primary: root.settings-trace-sampling == index;
                         clicked => { root.settings-set-trace-sampling(index); }
                     }
+                }
+                CheckBox {
+                    text: "Follow other curves where hidden";
+                    checked <=> root.settings-trace-follow-hidden;
+                    toggled => { root.settings-set-trace-follow-hidden(self.checked); }
                 }
                 Text {
                     text: "Marker size";

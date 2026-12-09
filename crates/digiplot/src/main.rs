@@ -187,7 +187,7 @@ struct App {
     /// Auto-trace defaults last pushed: set again only when they change, so a refresh never
     /// moves a slider the user is dragging.
     shown_trace: Option<(i32, f64)>,
-    shown_default_trace: Option<(i32, f64, i32, usize, i32)>,
+    shown_default_trace: Option<(i32, f64, i32, usize, i32, bool)>,
     /// Text last pushed to each metadata text field ([`MetaField::TEXT`] order). A field is set
     /// only when its text changes, so a refresh never overwrites what the user is typing in
     /// another field; `None` sets them all.
@@ -381,6 +381,12 @@ impl App {
 
     fn set_default_trace_sampling(&mut self, sampling: digiplot_core::LineSampling) {
         self.settings.trace_sampling = sampling;
+        self.apply_trace_defaults = true;
+        self.save_settings();
+    }
+
+    fn set_default_trace_follow_hidden(&mut self, on: bool) {
+        self.settings.trace_follow_hidden = on;
         self.apply_trace_defaults = true;
         self.save_settings();
     }
@@ -1394,7 +1400,7 @@ impl App {
         dataset: Option<usize>,
         kind: TraceKind,
         n: usize,
-        sampling: digiplot_core::LineSampling,
+        (sampling, follow_hidden): (digiplot_core::LineSampling, bool),
         replace: bool,
     ) {
         let Some(d) = dataset else {
@@ -1416,6 +1422,7 @@ impl App {
             tolerance: None,
             replace,
             sampling,
+            follow_hidden: Some(follow_hidden),
         };
         match apply_with_image(&mut s.history, s.active_figure, op, Some(&s.image)) {
             Ok(outcome) => {
@@ -2587,6 +2594,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         });
         ui.set_trace_n(app.settings.trace_n.to_string().into());
         ui.set_trace_sampling(state::line_sampling_index(app.settings.trace_sampling));
+        ui.set_trace_follow_hidden(app.settings.trace_follow_hidden);
     }
     let default_trace = (
         state::metric_index(app.settings.trace_metric),
@@ -2597,6 +2605,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         },
         app.settings.trace_n,
         state::line_sampling_index(app.settings.trace_sampling),
+        app.settings.trace_follow_hidden,
     );
     ui.set_settings_trace_max(state::tolerance_max(app.settings.trace_metric) as f32);
     if app.shown_default_trace != Some(default_trace) {
@@ -2605,6 +2614,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_settings_trace_kind(default_trace.2);
         ui.set_settings_trace_n(default_trace.3.to_string().into());
         ui.set_settings_trace_sampling(default_trace.4);
+        ui.set_settings_trace_follow_hidden(default_trace.5);
         app.shown_default_trace = Some(default_trace);
     }
 
@@ -3615,7 +3625,7 @@ impl Ctx {
     }
 
     /// The Trace button: confirm before replacing the Points of a non-empty Dataset, then trace.
-    fn trace(&self, kind: TraceKind, n_text: &str, sampling: digiplot_core::LineSampling) {
+    fn trace(&self, kind: TraceKind, n_text: &str, sampling: (digiplot_core::LineSampling, bool)) {
         let n = match state::parse_trace_n(n_text) {
             Ok(n) => n,
             Err(message) => {
@@ -4260,12 +4270,20 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_settings_set_trace_n(move |text| c.update(move |_, app| app.set_default_trace_n(&text)));
     let c = ctx.clone();
-    ui.on_trace(move |kind, n, sampling| {
-        c.trace(state::trace_kind(kind), &n, state::line_sampling(sampling))
+    ui.on_trace(move |kind, n, sampling, follow_hidden| {
+        c.trace(
+            state::trace_kind(kind),
+            &n,
+            (state::line_sampling(sampling), follow_hidden),
+        )
     });
     let c = ctx.clone();
     ui.on_settings_set_trace_sampling(move |index| {
         c.update(move |_, app| app.set_default_trace_sampling(state::line_sampling(index)))
+    });
+    let c = ctx.clone();
+    ui.on_settings_set_trace_follow_hidden(move |on| {
+        c.update(move |_, app| app.set_default_trace_follow_hidden(on))
     });
     let c = ctx.clone();
     ui.on_dataset_delete(move || c.update(|_, app| app.delete_dataset()));

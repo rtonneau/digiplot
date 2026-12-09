@@ -1,0 +1,174 @@
+{
+  "session_id": "2026-12-08__auto-trace-pink-curve-follows-yellow",
+  "feature_name": "auto-trace pink curve follows yellow",
+  "scratch_dir": ".scratch/tests/2026-12-08__auto-trace-pink-curve-follows-yellow",
+  "created_at": "2026-12-08T22:33:34.722Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-08T22:33:34.722Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ],
+      "detail": {
+        "kind": "issue"
+      }
+    },
+    {
+      "at": "2026-12-08T22:36:02.772Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-08T22:36:23.376Z",
+      "event": "issue_created",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ],
+      "detail": {
+        "number": 10,
+        "url": "https://github.com/rtonneau/digiplot/issues/10"
+      }
+    },
+    {
+      "at": "2026-12-08T22:36:23.384Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T22:36:23.514Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-08T22:36:45.997Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "fix/trace-follow-hidden-stretches",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-08T22:36:46.011Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-follow-hidden.md",
+        "02-plan/tickets/02-setting-mcp-docs.md"
+      ],
+      "detail": {
+        "tickets": 2
+      }
+    },
+    {
+      "at": "2026-12-08T22:36:50.103Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-follow-hidden.md",
+        "03-implement/01-core-follow-hidden/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-follow-hidden"
+      }
+    },
+    {
+      "at": "2026-12-08T22:43:08.725Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-follow-hidden/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-follow-hidden",
+        "commit": "fefcccf"
+      }
+    },
+    {
+      "at": "2026-12-08T22:43:13.340Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-setting-mcp-docs.md",
+        "03-implement/02-setting-mcp-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-setting-mcp-docs"
+      }
+    },
+    {
+      "at": "2026-12-08T22:46:58.058Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/02-setting-mcp-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-setting-mcp-docs",
+        "commit": "eebd27b"
+      }
+    },
+    {
+      "at": "2026-12-08T22:47:05.970Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-08T22:47:12.527Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/11"
+      }
+    },
+    {
+      "at": "2026-12-08T22:47:06.313Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "kind": "issue",
+  "current_phase": "finished",
+  "issue": {
+    "number": 10,
+    "url": "https://github.com/rtonneau/digiplot/issues/10",
+    "created_at": "2026-12-08T22:36:23.376Z"
+  },
+  "git": {
+    "branch": "fix/trace-follow-hidden-stretches",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-08T22:36:45.997Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/11"
+  },
+  "ship_mode": "inline",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 2,
+    "path": ".work/changelog/2026-12-08__auto-trace-pink-curve-follows-yellow.md",
+    "written_at": "2026-12-08T22:47:05.965Z"
+  },
+  "finished_at": "2026-12-08T22:47:06.313Z"
+}

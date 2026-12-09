@@ -1526,6 +1526,7 @@ mod tests {
                 tolerance: None,
                 replace: false,
                 sampling: digiplot_core::LineSampling::default(),
+                follow_hidden: None,
             }),
         );
         match handled.reply {
@@ -1620,6 +1621,7 @@ mod tests {
                     tolerance: None,
                     replace: false,
                     sampling: digiplot_core::LineSampling::default(),
+                    follow_hidden: None,
                 },
             )
             .unwrap();
@@ -1822,6 +1824,7 @@ mod tests {
                     tolerance: None,
                     replace: false,
                     sampling: digiplot_core::LineSampling::default(),
+                    follow_hidden: None,
                 },
             )
             .unwrap();

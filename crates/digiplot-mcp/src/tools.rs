@@ -661,6 +661,11 @@ struct AutoTraceArgs {
     /// curve's ends are the first and last points; `even_x` spaces them evenly in data x (log x
     /// on a log axis), as before.
     sampling: Option<LineSamplingArg>,
+    /// Line only: follow hidden stretches (default true). Where the dataset's colour does not
+    /// show because another dataset's curve is drawn over it, the line runs along that curve
+    /// (matched by that dataset's own colour and tolerance), and keeps to its own colour wherever
+    /// that shows. false traces the colour alone.
+    follow_hidden: Option<bool>,
     /// How colours are compared: `delta_e` (CIELAB, the default) or `rgb`. Default: the metric
     /// stored with the dataset (set_trace_settings), else `delta_e`.
     metric: Option<ColourMetricArg>,
@@ -1300,7 +1305,11 @@ impl DigiplotMcp {
                        the result with view; a black curve, or one touching others, may need a \
  Crop region, a lower tolerance or points by hand. Colours are compared by `metric`: `delta_e` (CIELAB, the default; tolerance default 10) or `rgb` (tolerance default 60); tolerance is read in the metric used, which is the explicit one, else the dataset's (set_trace_settings), else delta_e. Note: a tolerance written for the old RGB distance (60) is now a delta E unless metric is `rgb`. \
                        The dataset's trace zones (add_zone) narrow the search: only included \
-                       pixels once any is included, never excluded ones.",
+                       pixels once any is included, never excluded ones. A line follows its \
+                       hidden stretches by default (`follow_hidden`): where its colour is hidden \
+                       under another dataset's curve, it runs along that curve, and the result \
+                       names the curves followed; pass follow_hidden false to trace the colour \
+                       alone.",
         annotations(read_only_hint = false)
     )]
     fn auto_trace(&self, Parameters(a): Parameters<AutoTraceArgs>) -> Result<String, String> {
@@ -1314,6 +1323,7 @@ impl DigiplotMcp {
                 tolerance: a.tolerance,
                 replace: a.replace.unwrap_or(false),
                 sampling: a.sampling.map(Into::into).unwrap_or_default(),
+                follow_hidden: a.follow_hidden,
             },
         )
     }
@@ -1661,6 +1671,34 @@ mod tests {
         assert!(
             err.contains("`page`") && err.contains("list of numbers"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_trace_takes_an_optional_follow_hidden_argument() {
+        let args: AutoTraceArgs =
+            serde_json::from_value(json!({"dataset": 0, "kind": "line"})).unwrap();
+        assert_eq!(args.follow_hidden, None);
+        let args: AutoTraceArgs =
+            serde_json::from_value(json!({"dataset": 0, "kind": "line", "follow_hidden": false}))
+                .unwrap();
+        assert_eq!(args.follow_hidden, Some(false));
+        let server = DigiplotMcp::new(Box::new(crate::headless::Headless::new()));
+        let tool = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "auto_trace")
+            .unwrap();
+        let schema = serde_json::to_string(&tool.input_schema).unwrap();
+        assert!(schema.contains("follow_hidden"), "{schema}");
+        assert!(
+            tool.description
+                .as_deref()
+                .unwrap_or("")
+                .contains("follow_hidden"),
+            "{:?}",
+            tool.description
         );
     }
 

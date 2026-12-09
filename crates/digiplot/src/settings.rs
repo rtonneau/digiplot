@@ -144,6 +144,9 @@ pub struct Settings {
     pub trace_n: usize,
     /// Line sampling of a line trace: how its N Points are spread over the curve.
     pub trace_sampling: LineSampling,
+    /// Whether a line trace follows its hidden stretches along the other Datasets' curves
+    /// (glossary: Hidden stretch); on by default.
+    pub trace_follow_hidden: bool,
     /// Recent Project folders, newest first.
     pub recent: Vec<PathBuf>,
     /// The Project folder of every open tab, in tab order, reopened fresh from disk at the next
@@ -167,6 +170,7 @@ impl Default for Settings {
             trace_kind: TraceKind::Line,
             trace_n: DEFAULT_POINTS,
             trace_sampling: LineSampling::default(),
+            trace_follow_hidden: true,
             recent: Vec::new(),
             open_tabs: Vec::new(),
             active_tab: None,
@@ -329,6 +333,7 @@ mod tests {
         );
         assert_eq!((s.trace_kind, s.trace_n), (TraceKind::Line, DEFAULT_POINTS));
         assert_eq!(s.trace_sampling, LineSampling::EvenAlongCurve);
+        assert!(s.trace_follow_hidden);
         assert!(s.recent.is_empty());
         assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
     }
@@ -350,6 +355,7 @@ mod tests {
         s.trace_kind = TraceKind::Markers;
         s.trace_n = 35;
         s.trace_sampling = LineSampling::EvenInX;
+        s.trace_follow_hidden = false;
         let dir = tempfile::tempdir().unwrap();
         s.save(dir.path()).unwrap();
         let back = Settings::load(dir.path());
@@ -359,6 +365,7 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"loupe_factor": 4}"#).unwrap();
         assert_eq!(old.new_dataset_trace(), (ColourMetric::DeltaE, 10.0));
         assert_eq!(old.trace_sampling, LineSampling::EvenAlongCurve);
+        assert!(old.trace_follow_hidden);
         let named: Settings = serde_json::from_str(r#"{"trace_sampling": "even_x"}"#).unwrap();
         assert_eq!(named.trace_sampling, LineSampling::EvenInX);
         // A hand-edited tolerance that cannot be used falls back to the metric's default.
@@ -434,6 +441,7 @@ mod tests {
             trace_kind: TraceKind::Markers,
             trace_n: 30,
             trace_sampling: LineSampling::EvenInX,
+            trace_follow_hidden: false,
             csv_layout: CsvLayoutSetting::Wpd,
             recent: vec![p("x"), p("y")],
             open_tabs: vec![p("x"), p("z")],

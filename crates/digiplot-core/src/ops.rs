@@ -41,7 +41,9 @@ use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
 use crate::project::{
     CropRegion, Figure, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
 };
-use crate::trace::{ColourMetric, LineSampling, TraceError, TraceKind, auto_trace_with_zones};
+use crate::trace::{
+    ColourMetric, CoveringCurve, LineSampling, TraceError, TraceKind, auto_trace_covered,
+};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +351,12 @@ pub enum Operation {
         /// `even_x` (equal steps in data x, in log x on a log axis). Snap-x values override both.
         #[serde(default)]
         sampling: LineSampling,
+        /// Whether a `line` follows its hidden stretches (glossary: Hidden stretch): where its
+        /// colour does not show, it may run along another Dataset's curve, matched by that
+        /// Dataset's own colour, metric and tolerance, while keeping to its own colour wherever
+        /// that shows. Absent means `true`; `false` traces the colour alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_hidden: Option<bool>,
     },
     /// Store a Dataset's Auto-trace `metric` and `tolerance` (the Dataset keeps them with the
     /// Project). Changing the metric resets the tolerance to the new metric's default unless
@@ -833,6 +841,7 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
             tolerance,
             replace,
             sampling,
+            follow_hidden,
         } => {
             let index = resolve(p, &dataset)?;
             let image = image.ok_or(OpError::NoImage)?;
@@ -844,7 +853,23 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
                 });
             }
             let (metric, tolerance) = p.datasets[index].trace_settings(metric, tolerance);
-            let traced = auto_trace_with_zones(
+            let covering: Vec<CoveringCurve> = if follow_hidden.unwrap_or(true) {
+                (0..p.datasets.len())
+                    .filter(|&other| other != index)
+                    .map(|other| {
+                        let (metric, tolerance) = p.datasets[other].trace_settings(None, None);
+                        CoveringCurve {
+                            name: p.datasets[other].name.clone(),
+                            colour: p.colour_of(other),
+                            metric,
+                            tolerance,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let traced = auto_trace_covered(
                 image,
                 p,
                 p.colour_of(index),
@@ -852,6 +877,7 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
                 (n, sampling),
                 (metric, tolerance),
                 &p.datasets[index].zones,
+                &covering,
             )?;
             let mut message = format!(
                 "dataset {index} `{}`: {} (colour metric {}, tolerance {tolerance})",
@@ -2183,6 +2209,7 @@ mod tests {
             tolerance: None,
             replace,
             sampling: LineSampling::default(),
+            follow_hidden: None,
         }
     }
 
@@ -2216,6 +2243,46 @@ mod tests {
         assert_eq!(*h.project(), before);
         assert!(h.redo());
         assert_eq!(*h.project(), after);
+    }
+
+    #[test]
+    fn auto_trace_follows_hidden_stretches_along_other_datasets_unless_told_not_to() {
+        // The red line, its left end (px 120 to 160) hidden under a blue Dataset's stroke.
+        let mut img = red_line_image();
+        for px in 116..=160 {
+            let py = 400 - (px - 100);
+            for dy in -3..=3 {
+                img.put_pixel(px as u32, (py + dy) as u32, image::Rgba([0, 114, 255, 255]));
+            }
+        }
+        let mut h = with_dataset();
+        run_json(
+            &mut h,
+            json!({"op": "add_dataset", "name": "Sim", "colour": "#0072ff"}),
+        );
+        // x = 1.5 is px 130, under the blue stroke; x = 5 is px 200, red.
+        with_snap_x(&mut h, &[1.5, 5.0]);
+        let o = apply_with_image(
+            &mut h,
+            0,
+            auto_trace_op(0, TraceKind::Line, false),
+            Some(&img),
+        )
+        .unwrap();
+        assert_eq!(o.new_points.len(), 2, "{}", o.message);
+        assert!(o.message.contains("hidden under Sim"), "{}", o.message);
+        let first = h.project().figures[0].datasets[0].points[0];
+        assert!(
+            (first.px - 130.0).abs() < 0.1 && (first.py - 371.0).abs() < 1.0,
+            "{first:?}"
+        );
+
+        let alone = op(json!({"op": "auto_trace", "dataset": 0, "kind": "line",
+            "replace": true, "follow_hidden": false}));
+        let o = apply_with_image(&mut h, 0, alone, Some(&img)).unwrap();
+        assert_eq!(o.new_points.len(), 1, "{}", o.message);
+        assert!(o.message.contains("skipped snap-x 1.5"), "{}", o.message);
+        assert!(!o.message.contains("hidden under"), "{}", o.message);
     }
 
     #[test]
@@ -2630,6 +2697,7 @@ mod tests {
             metric: None,
             tolerance: Some(-3.0),
             sampling: LineSampling::default(),
+            follow_hidden: None,
             replace: false,
         };
         let e = apply_with_image(&mut h, 0, bad, Some(&img)).unwrap_err();
