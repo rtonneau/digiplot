@@ -12,9 +12,9 @@
 //! Figures. It never touches a file: the host passes it the images it needs.
 
 use crate::{
-    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, Figure, History,
-    Metadata, OpError, OpOutcome, Operation, Point, ProjectError, RgbaImage, SnapKind, TraceKind,
-    ZoneMode, ZoneShape, ZoneStamp, apply, export_order, format_value, snap_to_line,
+    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, Dataset, DatasetRef, Figure,
+    History, Metadata, OpError, OpOutcome, Operation, Point, ProjectError, RgbaImage, SnapKind,
+    TraceKind, ZoneMode, ZoneShape, ZoneStamp, apply, export_order, format_value, snap_to_line,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use crate::{MetaField, UNSET, field_text, format_hex, parse_hex, parse_value, set_field};
@@ -22,6 +22,7 @@ pub use crate::{MetaField, UNSET, field_text, format_hex, parse_hex, parse_value
 pub mod session;
 pub mod storage;
 pub mod view;
+use crate::point_snap::{self, PointSnap};
 use view::View;
 
 /// A press on a Point or a Calibration cross hits it within this distance, in screen pixels.
@@ -495,6 +496,134 @@ pub fn snap_preview(
     Some(snap(slot)).filter(|s| s.kind != SnapKind::None)
 }
 
+/// Where a Pick click or Point drag at image pixel `at` goes: onto the centre of the Marker
+/// symbol of `colour`, or else onto the centre line of the curve of that colour, within
+/// [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image pixel), through
+/// [`point_snap::snap_point`]. `metric` and `tolerance` are the Dataset's own, `None` meaning the
+/// defaults Auto-trace uses ([`ColourMetric::default`], its `default_tolerance`). Nothing moves
+/// (the result is [`point_snap::PointSnapKind::None`]) when `on` (the Snap setting) is off, `alt`
+/// is held (place freely), the Dataset has no `colour`, `zoom` is not positive or nothing is near.
+#[allow(clippy::too_many_arguments)]
+pub fn snap_point(
+    image: &RgbaImage,
+    at: (f64, f64),
+    colour: Option<[u8; 3]>,
+    metric: Option<ColourMetric>,
+    tolerance: Option<f64>,
+    zoom: f64,
+    on: bool,
+    alt: bool,
+) -> PointSnap {
+    let unchanged = PointSnap {
+        x: at.0,
+        y: at.1,
+        kind: point_snap::PointSnapKind::None,
+    };
+    let Some(colour) = colour else {
+        return unchanged;
+    };
+    if !on || alt || zoom.is_nan() || zoom <= 0.0 {
+        return unchanged;
+    }
+    let metric = metric.unwrap_or_default();
+    let tolerance = tolerance.unwrap_or_else(|| metric.default_tolerance());
+    point_snap::snap_point(
+        image,
+        at.0,
+        at.1,
+        SNAP_RADIUS / zoom,
+        colour,
+        metric,
+        tolerance,
+    )
+}
+
+/// [`snap_point`] with the colour, metric and tolerance of `dataset`; no Dataset means no snap.
+pub fn snap_dataset_point(
+    image: &RgbaImage,
+    at: (f64, f64),
+    dataset: Option<&Dataset>,
+    zoom: f64,
+    on: bool,
+    alt: bool,
+) -> PointSnap {
+    let (colour, metric, tolerance) =
+        dataset.map_or((None, None, None), |d| (d.colour, d.metric, d.tolerance));
+    snap_point(image, at, colour, metric, tolerance, zoom, on, alt)
+}
+
+/// The Snap preview of Pick mode: where the click about to add a Point to the active `dataset`
+/// would land, on a Marker symbol or a curve. `inside` is whether the pointer is over the image.
+/// Nothing shows outside Pick mode, off the image, without an active Dataset or one with no
+/// colour, with Snap off or Alt held (place freely), or when nothing is near: the result is the
+/// marker position and what it snapped to, never [`point_snap::PointSnapKind::None`].
+#[allow(clippy::too_many_arguments)]
+pub fn point_snap_preview(
+    mode: Mode,
+    inside: bool,
+    image: &RgbaImage,
+    at: (f64, f64),
+    dataset: Option<&Dataset>,
+    zoom: f64,
+    on: bool,
+    alt: bool,
+) -> Option<PointSnap> {
+    let dataset = dataset.filter(|_| mode == Mode::Pick && inside && on && !alt)?;
+    Some(snap_dataset_point(image, at, Some(dataset), zoom, on, alt)).filter(|s| s.snapped())
+}
+
+/// An [`Action::AddPoint`] or [`Action::MovePoint`] with its position resolved through the Snap
+/// (see [`snap_point`]): the click adds to the `active` Dataset, a move to the dragged Point's
+/// own. Any other action, and one whose Dataset is missing or has no colour, is returned as it is.
+pub fn snap_point_action(
+    action: Action,
+    image: &RgbaImage,
+    figure: &Figure,
+    active: Option<usize>,
+    zoom: f64,
+    on: bool,
+    alt: bool,
+) -> Action {
+    let snap = |dataset: Option<usize>, at: (f64, f64)| {
+        let d = dataset.and_then(|i| figure.datasets.get(i));
+        let s = snap_dataset_point(image, at, d, zoom, on, alt);
+        (s.x, s.y)
+    };
+    match action {
+        Action::AddPoint { at } => Action::AddPoint {
+            at: snap(active, at),
+        },
+        Action::MovePoint { dataset, point, to } => Action::MovePoint {
+            dataset,
+            point,
+            to: snap(Some(dataset), to),
+        },
+        other => other,
+    }
+}
+
+/// Where the Point being dragged in `drag` is shown: its position as the pointer holds it, moved
+/// onto the Marker symbol or curve it would snap to on release (see [`snap_point_action`]), and
+/// what it snapped to. `None` unless a Point is being moved.
+pub fn moving_point_snapped(
+    drag: &Drag,
+    image: &RgbaImage,
+    figure: &Figure,
+    zoom: f64,
+    on: bool,
+    alt: bool,
+) -> Option<((usize, usize), PointSnap)> {
+    let ((dataset, point), at) = drag.moving_point()?;
+    let d = figure.datasets.get(dataset);
+    Some((
+        (dataset, point),
+        snap_dataset_point(image, at, d, zoom, on, alt),
+    ))
+}
+
+/// The hint under the canvas in Pick mode.
+pub const PICK_HINT: &str = "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Clicks and drags snap to the Marker symbols and curves of the Dataset colour (Snap on the View toolbar); hold Alt to place freely. Ctrl+Z / Ctrl+Y undo, redo.";
+
 /// The Trace control's kind choices, in the order of the window's list.
 pub fn trace_kind(index: i32) -> TraceKind {
     if index == 1 {
@@ -719,7 +848,7 @@ pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
     ),
     help(
         "Alt (held)",
-        "Place or drag a Calibration point freely, without Snap",
+        "Place or drag a Calibration point or a Pick Point freely, without Snap",
     ),
     help_command(
         "Delete, Backspace",
@@ -736,7 +865,10 @@ pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
         "Make a Project from the image on the clipboard",
         Command::Paste,
     ),
-    help("Click (Pick)", "Add a Point to the active Dataset"),
+    help(
+        "Click (Pick)",
+        "Add a Point to the active Dataset; clicks and Point drags snap to Marker symbols and curves of the Dataset colour (Alt places freely)",
+    ),
     help("Right click on a Point (Pick)", "Remove the Point"),
     help(
         "Click (Calibrate)",
@@ -3551,4 +3683,296 @@ mod tests {
         SidePanel::Metadata,
         SidePanel::Export,
     ];
+
+    /// A white 200x100 image with a red 11x11 square symbol centred at (50.5, 50.5) and a blue
+    /// one centred at (150.5, 50.5).
+    fn symbols_image() -> crate::RgbaImage {
+        let mut img = crate::RgbaImage::from_pixel(200, 100, [255, 255, 255, 255].into());
+        for (cx, rgb) in [(45, [255, 0, 0, 255]), (145, [0, 0, 255, 255])] {
+            for x in cx..cx + 11 {
+                for y in 45..56 {
+                    img.put_pixel(x, y, rgb.into());
+                }
+            }
+        }
+        img
+    }
+
+    const RED: Option<[u8; 3]> = Some([255, 0, 0]);
+
+    fn snap_red(at: (f64, f64), zoom: f64, on: bool, alt: bool) -> PointSnap {
+        snap_point(&symbols_image(), at, RED, None, None, zoom, on, alt)
+    }
+
+    #[test]
+    fn a_pick_click_near_a_symbol_snaps_to_its_centre() {
+        let s = snap_red((53.0, 48.0), 1.0, true, false);
+        assert_eq!(s.kind, point_snap::PointSnapKind::MarkerSymbol);
+        assert!(
+            (s.x - 50.5).abs() < 0.01 && (s.y - 50.5).abs() < 0.01,
+            "{s:?}"
+        );
+        // The blue symbol is another Dataset's: it never takes part.
+        let other = snap_red((153.0, 48.0), 1.0, true, false);
+        assert_eq!(other.kind, point_snap::PointSnapKind::None);
+        assert_eq!((other.x, other.y), (153.0, 48.0));
+    }
+
+    #[test]
+    fn the_point_snap_radius_is_in_screen_pixels() {
+        // 12 image pixels left of the symbol edge (x = 45): out of reach at zoom 1, in at 0.1.
+        let at = (33.0, 50.5);
+        assert!(!snap_red(at, 1.0, true, false).snapped());
+        assert!(snap_red(at, 0.1, true, false).snapped());
+    }
+
+    #[test]
+    fn snap_off_alt_or_no_zoom_places_the_point_as_it_is() {
+        let at = (53.0, 48.0);
+        for s in [
+            snap_red(at, 1.0, false, false),
+            snap_red(at, 1.0, true, true),
+            snap_red(at, 0.0, true, false),
+            snap_red(at, f64::NAN, true, false),
+        ] {
+            assert_eq!(
+                (s.x, s.y, s.kind),
+                (at.0, at.1, point_snap::PointSnapKind::None)
+            );
+        }
+    }
+
+    #[test]
+    fn a_dataset_without_colour_never_snaps() {
+        let s = snap_point(
+            &symbols_image(),
+            (53.0, 48.0),
+            None,
+            None,
+            None,
+            1.0,
+            true,
+            false,
+        );
+        assert_eq!(s.kind, point_snap::PointSnapKind::None);
+        assert_eq!((s.x, s.y), (53.0, 48.0));
+    }
+
+    #[test]
+    fn a_missing_metric_or_tolerance_falls_back_to_the_trace_defaults() {
+        let img = symbols_image();
+        let at = (53.0, 48.0);
+        let default = snap_point(&img, at, RED, None, None, 1.0, true, false);
+        let explicit = snap_point(
+            &img,
+            at,
+            RED,
+            Some(ColourMetric::default()),
+            Some(ColourMetric::default().default_tolerance()),
+            1.0,
+            true,
+            false,
+        );
+        assert_eq!(default, explicit);
+        assert!(default.snapped());
+        // A tolerance of zero is a Dataset's own and matches (almost) nothing.
+        let strict = snap_point(&img, at, RED, None, Some(-1.0), 1.0, true, false);
+        assert!(!strict.snapped());
+    }
+
+    fn figure_with(colour: Option<[u8; 3]>) -> Figure {
+        let mut fig = Figure::new("f");
+        fig.add_dataset("d").unwrap();
+        fig.datasets[0].colour = colour;
+        fig.add_point(0, 10.0, 10.0).unwrap();
+        fig
+    }
+
+    fn pick_preview(
+        mode: Mode,
+        inside: bool,
+        dataset: Option<&Dataset>,
+        on: bool,
+        alt: bool,
+    ) -> Option<PointSnap> {
+        point_snap_preview(
+            mode,
+            inside,
+            &symbols_image(),
+            (53.0, 48.0),
+            dataset,
+            1.0,
+            on,
+            alt,
+        )
+    }
+
+    #[test]
+    fn the_pick_preview_shows_where_the_click_would_land() {
+        let fig = figure_with(RED);
+        let d = fig.datasets.first();
+        let p = pick_preview(Mode::Pick, true, d, true, false).unwrap();
+        assert_eq!(p.kind, point_snap::PointSnapKind::MarkerSymbol);
+        // The click places the same position.
+        let act = snap_point_action(
+            Action::AddPoint { at: (53.0, 48.0) },
+            &symbols_image(),
+            &fig,
+            Some(0),
+            1.0,
+            true,
+            false,
+        );
+        assert_eq!(act, Action::AddPoint { at: (p.x, p.y) });
+    }
+
+    #[test]
+    fn the_pick_preview_is_empty_when_it_cannot_snap() {
+        let fig = figure_with(RED);
+        let d = fig.datasets.first();
+        assert_eq!(pick_preview(Mode::Calibrate, true, d, true, false), None);
+        assert_eq!(pick_preview(Mode::Navigate, true, d, true, false), None);
+        assert_eq!(pick_preview(Mode::Pick, false, d, true, false), None);
+        assert_eq!(pick_preview(Mode::Pick, true, None, true, false), None);
+        assert_eq!(pick_preview(Mode::Pick, true, d, false, false), None);
+        assert_eq!(pick_preview(Mode::Pick, true, d, true, true), None);
+        let nothing = point_snap_preview(
+            Mode::Pick,
+            true,
+            &symbols_image(),
+            (100.0, 90.0),
+            d,
+            1.0,
+            true,
+            false,
+        );
+        assert_eq!(nothing, None);
+        let bare = figure_with(None);
+        assert_eq!(
+            pick_preview(Mode::Pick, true, bare.datasets.first(), true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn calibrate_mode_is_unaffected_by_point_snap() {
+        // The Calibration preview still comes from snap_preview alone.
+        let line = preview(Mode::Calibrate, Some(X1), true, true, false, (103.0, 150.0));
+        assert_eq!(line.map(|s| s.kind), Some(SnapKind::Vertical));
+        let act = snap_point_action(
+            Action::PlaceCalibration { at: (103.0, 150.0) },
+            &lines_image(),
+            &figure_with(RED),
+            Some(0),
+            1.0,
+            true,
+            false,
+        );
+        assert_eq!(act, Action::PlaceCalibration { at: (103.0, 150.0) });
+    }
+
+    #[test]
+    fn a_move_point_target_resolves_through_the_dragged_points_dataset() {
+        let mut fig = figure_with(RED);
+        fig.add_dataset("e").unwrap();
+        fig.datasets[1].colour = Some([0, 0, 255]);
+        let go = |active: Option<usize>| {
+            snap_point_action(
+                Action::MovePoint {
+                    dataset: 1,
+                    point: 0,
+                    to: (153.0, 48.0),
+                },
+                &symbols_image(),
+                &fig,
+                active,
+                1.0,
+                true,
+                false,
+            )
+        };
+        // Dataset 1 is blue: it snaps to the blue symbol whichever Dataset is active.
+        let expected = go(Some(0));
+        assert_eq!(expected, go(None));
+        let Action::MovePoint { to, .. } = expected else {
+            panic!()
+        };
+        assert!(
+            (to.0 - 150.5).abs() < 0.01 && (to.1 - 50.5).abs() < 0.01,
+            "{to:?}"
+        );
+        // Alt: unchanged.
+        let free = snap_point_action(
+            Action::MovePoint {
+                dataset: 1,
+                point: 0,
+                to: (153.0, 48.0),
+            },
+            &symbols_image(),
+            &fig,
+            None,
+            1.0,
+            true,
+            true,
+        );
+        assert_eq!(
+            free,
+            Action::MovePoint {
+                dataset: 1,
+                point: 0,
+                to: (153.0, 48.0)
+            }
+        );
+        // Other actions pass through.
+        assert_eq!(
+            snap_point_action(
+                Action::Outside,
+                &symbols_image(),
+                &fig,
+                None,
+                1.0,
+                true,
+                false
+            ),
+            Action::Outside
+        );
+    }
+
+    #[test]
+    fn an_in_drag_preview_position_is_the_snapped_one() {
+        let fig = figure_with(RED);
+        let drag = Drag::MovePoint {
+            dataset: 0,
+            point: 0,
+            start: (0.0, 0.0),
+            grab: (0.0, 0.0),
+            current: (53.0, 48.0),
+            moved: true,
+        };
+        let ((d, p), s) =
+            moving_point_snapped(&drag, &symbols_image(), &fig, 1.0, true, false).unwrap();
+        assert_eq!((d, p), (0, 0));
+        assert_eq!(s.kind, point_snap::PointSnapKind::MarkerSymbol);
+        assert!((s.x - 50.5).abs() < 0.01);
+        let alt = moving_point_snapped(&drag, &symbols_image(), &fig, 1.0, true, true)
+            .unwrap()
+            .1;
+        assert_eq!(
+            (alt.x, alt.y, alt.kind),
+            (53.0, 48.0, point_snap::PointSnapKind::None)
+        );
+        // Not moved yet, or no Point drag: nothing to preview.
+        let still = Drag::MovePoint {
+            dataset: 0,
+            point: 0,
+            start: (0.0, 0.0),
+            grab: (0.0, 0.0),
+            current: (53.0, 48.0),
+            moved: false,
+        };
+        assert!(moving_point_snapped(&still, &symbols_image(), &fig, 1.0, true, false).is_none());
+        assert!(
+            moving_point_snapped(&Drag::None, &symbols_image(), &fig, 1.0, true, false).is_none()
+        );
+    }
 }
