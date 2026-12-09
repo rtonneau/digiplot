@@ -260,6 +260,30 @@
         "ticket": "08-web-calibration-points",
         "commit": "f778a0d"
       }
+    },
+    {
+      "at": "2026-12-09T13:36:35.657Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/09-web-autotrace-zones.md",
+        "03-implement/09-web-autotrace-zones/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "09-web-autotrace-zones"
+      }
+    },
+    {
+      "at": "2026-12-09T14:10:16.110Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/09-web-autotrace-zones/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "09-web-autotrace-zones",
+        "commit": "8bd9e8f"
+      }
     }
   ],
   "current_phase": "ship",

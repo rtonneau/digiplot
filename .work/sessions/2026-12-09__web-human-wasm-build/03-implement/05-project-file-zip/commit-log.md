@@ -39,4 +39,4 @@ Ran, as one `&&` chain, exit 0 (full output in `.scratch/tests/2026-12-09__web-h
 
 15m (ticket-start.js to ticket-complete.js)
 
-**By-hand GUI check (user, 2026-12-09):** still pending. The user's first try used the installed 0.2.0 build, which has no Project file support. Retry with the build from the feat/web-app-vercel branch.
+**By-hand GUI check (user, 2026-12-09):** the user's first try used the installed 0.2.0 build (no Project file support). With the branch build, the user's desktop **Save as Project file…** wrote `pasted-20261209-131624.digiplot.zip` (wrapped layout: `<name>.digiplot/project.json`, `figures/<slug>/figure.json`, `image.png`). The parent opened that zip with the wasm binding's `openProjectFile`: 2 Datasets with 40 Points each, Trace zones kept, exportAll fine. The desktop **Open Project file…** has not been confirmed by the user, but core and the web read the desktop-written zip.
