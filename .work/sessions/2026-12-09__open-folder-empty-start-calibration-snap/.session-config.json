@@ -137,6 +137,30 @@
         "ticket": "03-core-export-to",
         "commit": "b4ed037"
       }
+    },
+    {
+      "at": "2026-12-09T09:33:00.108Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-export-to-dialog.md",
+        "03-implement/04-export-to-dialog/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-export-to-dialog"
+      }
+    },
+    {
+      "at": "2026-12-09T09:38:27.287Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-export-to-dialog/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-export-to-dialog",
+        "commit": "875cccf"
+      }
     }
   ],
   "current_phase": "ship",
