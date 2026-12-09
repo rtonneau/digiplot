@@ -236,6 +236,30 @@
         "ticket": "07-web-shell-canvas",
         "commit": "b8eb718"
       }
+    },
+    {
+      "at": "2026-12-09T13:25:51.785Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-web-calibration-points.md",
+        "03-implement/08-web-calibration-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-web-calibration-points"
+      }
+    },
+    {
+      "at": "2026-12-09T13:36:35.182Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/08-web-calibration-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-web-calibration-points",
+        "commit": "f778a0d"
+      }
     }
   ],
   "current_phase": "ship",
