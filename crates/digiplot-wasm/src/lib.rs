@@ -30,9 +30,9 @@ use digiplot_core::editor::{
 use digiplot_core::{
     CalibrationPoint, CalibrationSlot, ColourMetric, CropRegion, CsvLayout, DatasetRef, Figure,
     MetaField, Operation, Project, ProjectBytes, ProjectError, SHARED_FIELDS, SnapKind, add_figure,
-    apply, apply_shared_field, apply_with_image, export_all_bytes, export_figure_bytes,
-    export_name, field_text, format_hex, format_value, pasted_name, rasterise_zones, remove_figure,
-    rename_figure, set_field, set_shared_field,
+    apply, apply_shared_field, apply_with_image, export_all_bytes, export_all_zip,
+    export_all_zip_name, export_figure_bytes, export_name, field_text, format_hex, format_value,
+    pasted_name, rasterise_zones, remove_figure, rename_figure, set_field, set_shared_field,
 };
 use digiplot_core::{
     TraceIdentity, TraceJob, TraceOutput, ZoneShape, ZoneStamp, apply_traced_points,
@@ -157,6 +157,12 @@ fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
         .serialize_missing_as_null(true)
         .serialize_maps_as_objects(true);
     value.serialize(&serializer).map_err(js_err)
+}
+
+/// The version of digiplot this binding was built from (the About dialog shows it).
+#[wasm_bindgen(js_name = version)]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 /// The Web Worker's entry point: run the Auto-trace job `job` (the JSON of [`Editor::trace_job`])
@@ -2582,6 +2588,50 @@ impl Editor {
             .into_iter()
             .map(|(name, bytes)| NamedBytes { name, bytes })
             .collect())
+    }
+
+    /// The Exports of every Figure of the Project as one zip (`<project>-exports.zip`, the files
+    /// at its top level). A Figure that cannot be exported (no Calibration yet, no Points) is
+    /// left out, and the status line says which. Fails when no Figure can be exported.
+    #[wasm_bindgen(js_name = exportAllZip)]
+    pub fn export_all_zip(&mut self) -> Result<NamedBytes, JsError> {
+        let tab = self.tab().ok_or_else(|| js_err("No tab is open."))?;
+        let project = tab.session.project();
+        let out =
+            export_all_zip(project, &tab.storage.bytes().files, self.csv_layout).map_err(js_err)?;
+        let name = export_all_zip_name(&project.name);
+        let list: Vec<String> = out
+            .skipped
+            .iter()
+            .map(|(slug, reason)| format!("{slug} ({reason})"))
+            .collect();
+        if out.names.is_empty() {
+            return Err(js_err(format!(
+                "Nothing to export: {}.",
+                if list.is_empty() {
+                    "no Figure".to_string()
+                } else {
+                    list.join(", ")
+                }
+            )));
+        }
+        if !list.is_empty() {
+            self.fail(format!("Not exported: {}.", list.join(", ")));
+        } else {
+            self.say(format!("Exported {} file(s).", out.names.len()));
+        }
+        Ok(NamedBytes {
+            name,
+            bytes: out.zip,
+        })
+    }
+
+    /// The question before the shown Figure is removed.
+    #[wasm_bindgen(js_name = removeFigureMessage)]
+    pub fn remove_figure_message(&self) -> String {
+        self.tab()
+            .map(|t| editor::remove_figure_message(t.session.figure()))
+            .unwrap_or_default()
     }
 
     /// Save: the Project as a Project file (`.digiplot.zip`) for the page to download. The

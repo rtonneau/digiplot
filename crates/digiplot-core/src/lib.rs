@@ -51,10 +51,11 @@ pub use calibration::{
 };
 pub use colours::{format_hex, image_colours, parse_hex, starting_colour};
 pub use export::{
-    BaseNameError, CsvLayout, ExportAllBytes, ExportError, ExportFormat, ExportFormats,
-    MAX_BASE_NAME_CHARS, SkipReason, digitise_args, digitise_command, export_all_bytes, export_csv,
-    export_figure_bytes, export_file_name, export_name, export_order, export_wpd, format_value,
-    round_significant, validate_base_name,
+    BaseNameError, CsvLayout, ExportAllBytes, ExportAllZip, ExportError, ExportFormat,
+    ExportFormats, MAX_BASE_NAME_CHARS, SkipReason, digitise_args, digitise_command,
+    export_all_bytes, export_all_zip, export_all_zip_name, export_csv, export_figure_bytes,
+    export_file_name, export_name, export_order, export_wpd, format_value, round_significant,
+    validate_base_name,
 };
 #[cfg(feature = "fs")]
 pub use export::{

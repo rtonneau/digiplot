@@ -883,6 +883,55 @@ fn export_all_with(
     out
 }
 
+/// What [`export_all_zip`] made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportAllZip {
+    /// The zip: every file of [`export_all_bytes`] at its top level, by its name.
+    pub zip: Vec<u8>,
+    /// The names of the files in the zip, in the order [`export_all_bytes`] makes them.
+    pub names: Vec<String>,
+    /// The Figures left out: slug and reason.
+    pub skipped: Vec<(String, SkipReason)>,
+}
+
+/// The name the zip of [`export_all_zip`] is offered under: `<project>-exports.zip`.
+pub fn export_all_zip_name(project_name: &str) -> String {
+    format!("{project_name}-exports.zip")
+}
+
+/// [`export_all_bytes`] as one zip, for a page that cannot write a folder: the files of every
+/// calibrated Figure with Points, at the top level of the zip (no folder), deflated and
+/// deterministic (the same files give the same bytes). With no file to write the zip is empty
+/// (`names` is empty and `skipped` says why).
+pub fn export_all_zip(
+    project: &Project,
+    files: &BTreeMap<String, Vec<u8>>,
+    layout: CsvLayout,
+) -> Result<ExportAllZip, ExportError> {
+    use std::io::Write;
+    let built = export_all_bytes(project, files, layout);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let mut names = Vec::new();
+    for (name, bytes) in &built.files {
+        writer
+            .start_file(name.as_str(), options)
+            .map_err(|e| ExportError::Io(io::Error::other(e.to_string())))?;
+        writer.write_all(bytes)?;
+        names.push(name.clone());
+    }
+    let zip = writer
+        .finish()
+        .map_err(|e| ExportError::Io(io::Error::other(e.to_string())))?
+        .into_inner();
+    Ok(ExportAllZip {
+        zip,
+        names,
+        skipped: built.skipped,
+    })
+}
+
 /// Export every calibrated Figure with Points into `out_folder` (created if missing): for each,
 /// `<name>.json`, `<name>.csv` (in `layout`) and `<name>.overlay.png`, where `<name>` is
 /// [`export_name`], with `-2`, `-3`... added when an earlier Figure took it. The image of each
@@ -994,6 +1043,54 @@ pub fn shell_quote(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_all_zip_holds_the_files_of_export_all_bytes_at_its_top_level() {
+        use std::io::Read;
+        let mut figure = figure();
+        figure.slug = "fig-a".to_string();
+        let mut project = Project::new("p");
+        project.figures = vec![figure.clone()];
+        let mut second = Figure::new("fig-b"); // not calibrated: left out
+        second.slug = "fig-b".to_string();
+        project.figures.push(second);
+        let mut img = image::RgbaImage::new(40, 30);
+        img.pixels_mut()
+            .for_each(|p| *p = image::Rgba([255, 255, 255, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let files: BTreeMap<String, Vec<u8>> = project
+            .figures
+            .iter()
+            .map(|f| (f.image_key(), png.clone()))
+            .collect();
+        let direct = export_all_bytes(&project, &files, CsvLayout::Long);
+        assert_eq!(direct.files.len(), 3);
+        let out = export_all_zip(&project, &files, CsvLayout::Long).unwrap();
+        assert_eq!(out.skipped, direct.skipped);
+        assert_eq!(out.skipped.len(), 1);
+        let again = export_all_zip(&project, &files, CsvLayout::Long).unwrap();
+        assert_eq!(out, again, "the zip is deterministic");
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(out.zip.clone())).unwrap();
+        assert_eq!(archive.len(), 3);
+        for (name, bytes) in &direct.files {
+            assert!(!name.contains('/'));
+            let mut entry = archive.by_name(name).unwrap();
+            let mut read = Vec::new();
+            entry.read_to_end(&mut read).unwrap();
+            assert!(read == *bytes, "{name}");
+        }
+        assert_eq!(
+            out.names,
+            direct.files.iter().map(|f| f.0.clone()).collect::<Vec<_>>()
+        );
+        // Nothing to export: an empty zip, and the reason.
+        let none = export_all_zip(&project, &BTreeMap::new(), CsvLayout::Long).unwrap();
+        assert!(none.names.is_empty());
+        assert_eq!(none.skipped.len(), 2);
+        assert_eq!(export_all_zip_name("p"), "p-exports.zip");
+    }
 
     #[test]
     fn export_name_re_slugs_a_figure_slug_read_from_a_file() {

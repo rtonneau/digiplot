@@ -59,4 +59,23 @@ export interface ProjectInfo {
   canUndo: boolean;
   canRedo: boolean;
   activeFigure: number;
+  canRemoveFigure: boolean;
+  figures: { index: number; slug: string; label: string; active: boolean }[];
+}
+
+/** One metadata field as the binding lists it: `choices` is empty for a text field. */
+export interface MetaFieldInfo {
+  key: string;
+  label: string;
+  text: string;
+  choices: string[];
+}
+
+/** The offer to give the Figures that hold the old Shared value the new one. */
+export interface SharedOffer {
+  field: string;
+  old: string;
+  new: string;
+  figures: number[];
+  message: string;
 }

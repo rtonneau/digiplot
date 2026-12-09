@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "licences": "cargo about generate -c ../about.toml --locked ../about.hbs -o public/licences-rust.html -m ../crates/digiplot-wasm/Cargo.toml && node scripts/strip-slint-licence.mjs public/licences-rust.html && npx license-checker-rseidelsohn --production --out public/licences-npm.txt",
+    "check-licences": "node -e \"for (const f of ['public/licences-rust.html','public/licences-npm.txt']) if (!require('fs').existsSync(f)) { console.error('Missing ' + f + ': run npm run licences'); process.exit(1) }\"",
+    "build": "npm run check-licences && tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "e2e": "playwright test"
@@ -13,6 +15,7 @@
   "devDependencies": {
     "@playwright/test": "^1.65.2",
     "jsdom": "^29.1.1",
+    "license-checker-rseidelsohn": "^5.0.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.2",
     "vitest": "^4.1.12"

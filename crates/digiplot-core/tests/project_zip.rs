@@ -230,6 +230,38 @@ fn a_zip_of_a_wrapped_folder_made_by_an_external_tool_opens() {
     assert_eq!(read, bytes_of_tree(&tree));
 }
 
+/// What the web binding does on Save: a Session on `MemoryStorage` saves, and the storage's files
+/// become the Project file. It reopens to the same Project, with the same Exports.
+#[test]
+fn a_project_file_saved_by_a_session_reopens_with_the_same_project_and_exports() {
+    for (name, case) in cases() {
+        let tree = read_tree(&case.join("project"));
+        let mut storage = MemoryStorage::new(bytes_of_tree(&tree));
+        let project = storage.open().unwrap();
+        let first = &project.figures[0];
+        let mut session = Session::new(
+            project.clone(),
+            storage.load_image(first).unwrap(),
+            storage.image_stamp(first),
+        );
+        session.name_project("renamed");
+        assert!(session.is_dirty());
+        session.save(&mut storage).unwrap();
+        assert!(!session.is_dirty(), "{name}: Save makes the Project clean");
+        let zip = storage.bytes().to_zip(&session.project().name).unwrap();
+        let read = ProjectBytes::from_zip(&zip).unwrap();
+        let reopened = read.open().unwrap();
+        assert_eq!(&reopened, session.project(), "{name}");
+        assert_eq!(reopened.name, "renamed");
+        let before = export_all_bytes(session.project(), &storage.bytes().files, CsvLayout::Long);
+        let after = export_all_bytes(&reopened, &all_files(&read), CsvLayout::Long);
+        assert_eq!(
+            before, after,
+            "{name}: the Exports differ after the round trip"
+        );
+    }
+}
+
 #[test]
 fn an_invalid_project_inside_a_valid_zip_is_refused_on_open() {
     let zip = ProjectBytes {

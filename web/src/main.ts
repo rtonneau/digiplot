@@ -1,11 +1,17 @@
 // The web shell: toolbar, tabs, Start page and the canvas, around the one Editor of the binding.
 import "./style.css";
+import { createAboutDialog } from "./about";
 import { AutoTracePanel } from "./autotrace";
 import { CalibrationPanel } from "./calibration";
 import { CanvasView } from "./canvas";
 import { DatasetsPanel } from "./datasets";
+import { ExportPanel, message } from "./export";
+import { FiguresPanel } from "./figures";
 import { LOUPE_FACTORS } from "./loupe";
+import { MetadataPanel } from "./metadata";
 import { PointsTable } from "./points-table";
+import { isProjectFile, openProjectFile, saveProjectFile } from "./project-file";
+import { applyTheme, createSettingsDialog, loadSettings, saveSettings, type Settings } from "./settings";
 import { createHelpPanel, handleKey, isTypingTarget } from "./shortcuts";
 import { createStartPage, setDropHover } from "./start-page";
 import { BeforeUnloadGuard, closeTabConfirmed, hasUnsaved, renderTabs } from "./tabs";
@@ -20,11 +26,6 @@ const MODES: [string, string][] = [
   ["zone", "Zone"],
 ];
 
-function isProjectFile(name: string, bytes: Uint8Array): boolean {
-  const zip = bytes.length > 3 && bytes[0] === 0x50 && bytes[1] === 0x4b;
-  return zip || name.toLowerCase().endsWith(".zip");
-}
-
 function button(label: string, title: string, run: () => void, testid?: string): HTMLButtonElement {
   const b = document.createElement("button");
   b.type = "button";
@@ -38,6 +39,15 @@ function button(label: string, title: string, run: () => void, testid?: string):
 async function start(): Promise<void> {
   const app = document.getElementById("app")!;
   const editor: Editor = await createEditor();
+  // The Settings outlive the page (localStorage); the binding applies the three it knows.
+  let settings: Settings = loadSettings();
+  const applySettings = () => {
+    applyTheme(settings.theme);
+    editor.setSnap(settings.snap);
+    editor.setMarkerScale(settings.markerSize);
+    editor.setCsvLayout(settings.csvLayout);
+  };
+  applySettings();
   const guard = new BeforeUnloadGuard(window);
   // The Start page is shown beside the open tabs (the `+` button) or alone (no tab open).
   let startShown = true;
@@ -84,6 +94,9 @@ async function start(): Promise<void> {
   const calibrationPanel = new CalibrationPanel(editor, refresh);
   const datasetsPanel = new DatasetsPanel(editor, refresh);
   const pointsTable = new PointsTable(editor, refresh);
+  const figuresPanel = new FiguresPanel(editor, refresh, (files) => void addFiles(files));
+  const metadataPanel = new MetadataPanel(editor, refresh);
+  const exportPanel = new ExportPanel(editor, refresh);
   // While a trace runs in the worker the page is frozen (no input reaches the Project), so the
   // Points the worker returns are for the state it was given.
   let tracing = false;
@@ -103,10 +116,22 @@ async function start(): Promise<void> {
     datasetsPanel.element,
     autotracePanel.element,
     zonesPanel.element,
+    figuresPanel.element,
+    metadataPanel.element,
+    exportPanel.element,
     pointsTable.element,
   );
   const help = createHelpPanel(editor);
-  app.append(help.element);
+  const about = createAboutDialog();
+  const settingsDialog = createSettingsDialog((next) => {
+    settings = next;
+    saveSettings(settings);
+    applySettings();
+    snapBox.checked = settings.snap;
+    view.invalidate();
+  });
+  app.append(help.element, about.element, settingsDialog.element);
+  const snapBox = document.createElement("input");
   const readout = document.createElement("span");
   readout.className = "readout";
   readout.dataset.testid = "readout";
@@ -167,6 +192,8 @@ async function start(): Promise<void> {
       datasetsPanel.update();
       autotracePanel.update();
       zonesPanel.update();
+      figuresPanel.update();
+      metadataPanel.update();
       pointsTable.update();
       hintLine.textContent = editor.modeHint(mode);
       showReadout();
@@ -196,20 +223,21 @@ async function start(): Promise<void> {
     }
     add(button("Clear crop", "Clear the Crop region", () => act(() => editor.clearCrop())));
     add(button("Fit", "Fit the shown region to the canvas", () => act(() => editor.fit())));
-    add(button("Save", "Save the Project file", save, "save"));
-    // Ticket 10 replaces this with the full Export (JSON, CSV, Overlay, all Figures).
-    add(button("Export JSON", "Download the WebPlotDigitizer JSON of the shown Figure", exportJson, "export-json"));
+    add(button("Save", "Download the Project as a Project file (.digiplot.zip)", save, "save"));
+    // The Start page has its own Open Project file button.
+    if (enabled) add(button("Open Project file…", "Open a Project file (.digiplot.zip) in a new tab", () => projectInput.click(), "open-project"));
   }
 
   /** The View options that are not part of a Project: Snap, Loupe, Help, and the pointer readout. */
   function buildOptions(): void {
     const snap = document.createElement("label");
-    const snapBox = document.createElement("input");
     snapBox.type = "checkbox";
-    snapBox.checked = true; // the binding starts with Snap on
+    snapBox.checked = settings.snap;
     snapBox.dataset.testid = "snap";
     snapBox.addEventListener("change", () => {
-      editor.setSnap(snapBox.checked);
+      settings = { ...settings, snap: snapBox.checked };
+      saveSettings(settings);
+      editor.setSnap(settings.snap);
       view.invalidate();
     });
     snap.append(snapBox, " Snap");
@@ -238,29 +266,13 @@ async function start(): Promise<void> {
     alwaysBox.addEventListener("change", setLoupe);
 
     const helpButton = button("Help", "List the keyboard and mouse shortcuts", () => help.toggle(), "help");
-    options.append(snap, loupeSelect, always, helpButton, readout);
+    const settingsButton = button("Settings…", "Theme, marker size, CSV layout and Snap", () => settingsDialog.open(settings), "settings");
+    const aboutButton = button("About", "The version and the licences", () => about.open(), "about");
+    options.append(snap, loupeSelect, always, helpButton, settingsButton, aboutButton, readout);
   }
 
   function showReadout(): void {
     readout.textContent = editor.tabCount() > 0 ? editor.readout() : "";
-  }
-
-  function exportJson(): void {
-    const files = editor.exportFigure();
-    try {
-      for (const f of files) {
-        if (!f.name.endsWith(".json")) continue;
-        const url = URL.createObjectURL(new Blob([f.bytes as BlobPart], { type: "application/json" }));
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = f.name;
-        a.click();
-        URL.revokeObjectURL(url);
-      }
-    } finally {
-      for (const f of files) f.free();
-    }
-    refresh();
   }
 
   function act(run: () => unknown): void {
@@ -270,15 +282,9 @@ async function start(): Promise<void> {
 
   function save(): void {
     try {
-      const bytes = editor.saveProjectFile();
-      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/zip" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = editor.projectFileName();
-      a.click();
-      URL.revokeObjectURL(url);
+      saveProjectFile(editor);
     } catch (err) {
-      say(String(err), true);
+      editor.reportError(message(err));
     }
     refresh();
   }
@@ -287,7 +293,7 @@ async function start(): Promise<void> {
     const bytes = new Uint8Array(await file.arrayBuffer());
     try {
       if (isProjectFile(file.name, bytes)) {
-        editor.openProjectFile(bytes);
+        openProjectFile(editor, bytes);
       } else if (addToProject && !startShown && editor.tabCount() > 0) {
         editor.addFigure(file.name, bytes, Date.now());
       } else {
@@ -295,12 +301,17 @@ async function start(): Promise<void> {
       }
       startShown = false;
     } catch (err) {
-      say(String(err instanceof Error ? err.message : err), true);
+      say(message(err), true);
       view.invalidate();
       return;
     }
     refresh();
     view.resize(stage);
+  }
+
+  /** Images chosen with Add Figure: each becomes a Figure of the shown Project. */
+  async function addFiles(files: File[]): Promise<void> {
+    for (const f of files) await openFile(f, true);
   }
 
   async function pasteFromClipboard(): Promise<void> {
@@ -353,7 +364,8 @@ async function start(): Promise<void> {
     dragDepth = 0;
     setDropHover(startPage, false);
     if (tracing) return;
-    for (const f of Array.from(e.dataTransfer?.files ?? [])) void openFile(f);
+    // On the Start page a dropped image opens a Project; over an open Project it adds a Figure.
+    void addFiles(Array.from(e.dataTransfer?.files ?? []));
   });
 
   window.addEventListener("keydown", (e) => {
