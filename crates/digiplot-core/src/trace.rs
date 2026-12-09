@@ -452,7 +452,7 @@ pub fn auto_trace_with_zones(
 
 /// Another Dataset's curve, which may be drawn over the traced one (glossary: Hidden stretch):
 /// its name for the report and the colour, metric and tolerance its own Auto-trace would use.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoveringCurve {
     pub name: String,
     pub colour: [u8; 3],

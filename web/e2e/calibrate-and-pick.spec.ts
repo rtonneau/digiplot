@@ -39,7 +39,7 @@ async function open(page: Page): Promise<void> {
   await page.waitForFunction(() => !!window.__digiplot);
   await page.getByTestId("image-input").setInputFiles(IMAGE);
   await expect(page.getByTestId("tab")).toHaveCount(1);
-  await expect.poll(async () => (await scene(page)).view.zoom).toBeGreaterThan(0);
+  await expect.poll(async () => (await scene(page))?.view.zoom ?? 0).toBeGreaterThan(0);
   // Size the window so that the fit zoom is exactly ZOOM and the image offset is whole pixels.
   const w = project.image_width * ZOOM + 2 * FIT_MARGIN;
   const h = project.image_height * ZOOM + 2 * FIT_MARGIN + 40;
@@ -55,7 +55,7 @@ async function open(page: Page): Promise<void> {
       height: size.height + (dh < 0 ? -dh : (box.height - project.image_height * ZOOM) % 2),
     });
   }
-  await expect.poll(async () => (await scene(page)).view.zoom).toBe(ZOOM);
+  await expect.poll(async () => (await scene(page))?.view.zoom ?? 0).toBe(ZOOM);
   const view = (await scene(page)).view;
   expect(Number.isInteger(view.offsetX) && Number.isInteger(view.offsetY)).toBe(true);
 }

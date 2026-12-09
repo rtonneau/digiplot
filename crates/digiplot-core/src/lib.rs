@@ -38,6 +38,7 @@ pub mod project;
 pub mod project_file;
 pub mod snap;
 pub mod trace;
+pub mod trace_job;
 
 #[cfg(feature = "agent")]
 pub use agent_view::{
@@ -75,7 +76,8 @@ pub use metadata::{
 pub use ops::{
     CalibrationState, ColourSpec, DatasetRef, DatasetState, FigureInfo, FigureRef, MetaValue,
     OpError, OpOutcome, Operation, PointState, ProjectState, add_figure, apply, apply_shared_field,
-    apply_with_image, remove_figure, rename_figure, resolve_figure, set_shared_field,
+    apply_traced_points, apply_with_image, remove_figure, rename_figure, resolve_figure,
+    set_shared_field,
 };
 #[cfg(feature = "fs")]
 pub use overlay::save_overlay;
@@ -93,6 +95,8 @@ pub use trace::{
     LineSampling, MAX_POINTS, TraceError, TraceKind, TraceResult, ZoneCell, ZoneMask, auto_trace,
     auto_trace_covered, auto_trace_with_zones, delta_e, rasterise_zones, srgb_to_lab,
 };
+
+pub use trace_job::{TraceIdentity, TraceJob, TraceOutput, run_trace_job_bytes};
 
 /// The crate version, as built.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

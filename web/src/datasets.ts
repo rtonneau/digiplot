@@ -6,6 +6,12 @@ export interface DatasetInfo {
   name: string;
   colour: string;
   points: number;
+  /** Trace zone stamps. */
+  zones: number;
+  /** Auto-trace colour metric (0 CIELAB delta E, 1 RGB) and tolerance, with the slider's top. */
+  metric: number;
+  tolerance: number;
+  toleranceMax: number;
   active: boolean;
 }
 

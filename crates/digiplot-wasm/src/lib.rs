@@ -34,6 +34,9 @@ use digiplot_core::{
     export_name, field_text, format_hex, format_value, pasted_name, rasterise_zones, remove_figure,
     rename_figure, set_field, set_shared_field,
 };
+use digiplot_core::{
+    TraceIdentity, TraceJob, TraceOutput, ZoneShape, ZoneStamp, apply_traced_points,
+};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -122,6 +125,8 @@ pub struct Editor {
     /// The canvas size, in screen pixels.
     viewport: (f64, f64),
     brush: Brush,
+    /// The tab a trace job was made in, until its result is applied or dropped.
+    trace_tab: Option<u64>,
     snap: bool,
     marker_scale: f64,
     loupe_factor: u8,
@@ -152,6 +157,15 @@ fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsError> {
         .serialize_missing_as_null(true)
         .serialize_maps_as_objects(true);
     value.serialize(&serializer).map_err(js_err)
+}
+
+/// The Web Worker's entry point: run the Auto-trace job `job` (the JSON of [`Editor::trace_job`])
+/// on `image` (PNG or JPEG bytes) and answer with the traced Points as JSON, for
+/// [`Editor::apply_trace`]. It holds no Editor: the worker has its own instance of this module and
+/// only reads what it is given.
+#[wasm_bindgen(js_name = runTraceJob)]
+pub fn run_trace_job(image: &[u8], job: &str) -> Result<String, JsError> {
+    digiplot_core::run_trace_job_bytes(image, job).map_err(js_err)
 }
 
 fn secs(unix_ms: f64) -> u64 {
@@ -955,6 +969,7 @@ impl Editor {
             next_id: 1,
             viewport: (0.0, 0.0),
             brush: Brush::default(),
+            trace_tab: None,
             snap: true,
             marker_scale: 1.0,
             loupe_factor: editor::view::DEFAULT_LOUPE_FACTOR,
@@ -1842,6 +1857,161 @@ impl Editor {
         }
     }
 
+    /// The Auto-trace of the active Dataset as a job for a worker (JSON; see
+    /// `digiplot_core::TraceJob`), or "" when refused (the reason is in [`Editor::status`]).
+    /// Arguments as [`Editor::auto_trace`]. The metric and tolerance are the Dataset's own.
+    #[wasm_bindgen(js_name = traceJob)]
+    pub fn trace_job(&mut self, kind: i32, n: &str, sampling: i32, follow_hidden: bool) -> String {
+        let n = match editor::parse_trace_n(n) {
+            Ok(n) => n,
+            Err(message) => {
+                self.fail(message);
+                return String::new();
+            }
+        };
+        let Some(tab) = self.tab() else {
+            return String::new();
+        };
+        let figure = tab.session.figure();
+        let Some(d) = tab.selection.active.filter(|d| *d < figure.datasets.len()) else {
+            self.fail("No active Dataset: add or select one first.");
+            return String::new();
+        };
+        let identity = TraceIdentity::of(
+            &tab.session.history.project().clone(),
+            tab.session.active_figure,
+            d,
+        );
+        let job = TraceJob::new(
+            figure,
+            d,
+            editor::trace_kind(kind),
+            (Some(n), editor::line_sampling(sampling)),
+            (None, None),
+            Some(follow_hidden),
+        )
+        .with_identity(identity);
+        let tab_id = tab.id;
+        match serde_json::to_string(&job) {
+            Ok(text) => {
+                self.trace_tab = Some(tab_id);
+                text
+            }
+            Err(e) => {
+                self.fail(format!("Refused: {e}"));
+                String::new()
+            }
+        }
+    }
+
+    /// Show `text` in the status line as an error (a failure the page met, such as a worker's).
+    #[wasm_bindgen(js_name = reportError)]
+    pub fn report_error(&mut self, text: &str) {
+        self.fail(text);
+    }
+
+    /// Put the Points a worker traced (the JSON `runTraceJob` answered) into Dataset `dataset` of
+    /// the Dataset the job was made for: one undo step. `replace`: a Dataset that has Points is
+    /// replaced only with it. Refused when the job's tab or Figure is no longer the shown one, or
+    /// the Project changed since the job was made.
+    #[wasm_bindgen(js_name = applyTrace)]
+    pub fn apply_trace(&mut self, output: &str, replace: bool) -> bool {
+        let output: TraceOutput = match serde_json::from_str(output) {
+            Ok(o) => o,
+            Err(e) => {
+                self.fail(format!("The traced Points are not valid: {e}."));
+                return false;
+            }
+        };
+        let Some(identity) = output.identity else {
+            self.fail("The traced Points carry no identity: trace again.");
+            return false;
+        };
+        let made_in = self.trace_tab.take();
+        let Some(tab) = self.tab_mut() else {
+            return false;
+        };
+        if made_in != Some(tab.id) || tab.session.active_figure != identity.figure {
+            let name = identity.dataset_name;
+            self.fail(format!(
+                "Refused: the tab or Figure changed while dataset `{name}` was being traced, so the traced Points were not applied; trace again."
+            ));
+            return false;
+        }
+        let s = &mut tab.session;
+        match apply_traced_points(
+            &mut s.history,
+            &identity,
+            output.points,
+            &output.message,
+            replace,
+        ) {
+            Ok(outcome) => {
+                tab.selection.point = None;
+                tab.selection.normalise(tab.session.figure());
+                self.say(outcome.message);
+                true
+            }
+            Err(e) => {
+                self.fail(format!("Refused: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Add a rectangle or circle Trace zone to the active Dataset, in the brush's mode (include,
+    /// exclude or erase). `shape`: "rect" (the two corners) or "circle" (the centre and a point of
+    /// its rim). Screen positions, as the pointer events: one undo step.
+    #[wasm_bindgen(js_name = addZoneShape)]
+    pub fn add_zone_shape(&mut self, shape: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+        let mode = self.brush.mode;
+        let Some(tab) = self.tab_mut() else {
+            return false;
+        };
+        let Some(d) = tab.selection.active else {
+            self.fail("No active Dataset: add or select one first.");
+            return false;
+        };
+        let view = &tab.session.view;
+        let (a, b) = (view.screen_to_image(x0, y0), view.screen_to_image(x1, y1));
+        let shape = match shape {
+            "rect" => {
+                let r = Rect::from_corners(a, b);
+                ZoneShape::Rect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                }
+            }
+            "circle" => ZoneShape::Circle {
+                cx: a.0,
+                cy: a.1,
+                radius: (b.0 - a.0).hypot(b.1 - a.1),
+            },
+            other => {
+                self.fail(format!("Unknown zone shape `{other}`."));
+                return false;
+            }
+        };
+        let active = tab.session.active_figure;
+        match editor::add_zone_stamp(
+            &mut tab.session.history,
+            active,
+            d,
+            ZoneStamp { mode, shape },
+        ) {
+            Ok(outcome) => {
+                self.say(outcome.message);
+                true
+            }
+            Err(e) => {
+                self.fail(format!("Refused: {e}"));
+                false
+            }
+        }
+    }
+
     // ---- metadata ----
 
     /// The metadata fields of the shown Figure: `[{key, label, text, choices}]`.
@@ -2247,6 +2417,15 @@ impl Editor {
         let tab = self.tab()?;
         let s = &tab.session;
         let figure = s.figure();
+        let stamps = self.zone_stamps()?;
+        let (w, h) = s.image.dimensions();
+        zone_overlay(&rasterise_zones(&stamps, figure.crop, w, h))
+    }
+
+    /// The stamps of the active Dataset's zones with the stroke being painted; `None` without any.
+    fn zone_stamps(&self) -> Option<Vec<ZoneStamp>> {
+        let tab = self.tab()?;
+        let figure = tab.session.figure();
         let d = tab
             .selection
             .active
@@ -2255,11 +2434,23 @@ impl Editor {
         if let Some((_, stroke)) = tab.drag.painting().filter(|(g, _)| *g == d) {
             stamps.push(stroke);
         }
-        if stamps.is_empty() {
-            return None;
-        }
-        let (w, h) = s.image.dimensions();
-        zone_overlay(&rasterise_zones(&stamps, figure.crop, w, h))
+        (!stamps.is_empty()).then_some(stamps)
+    }
+
+    /// A key of what the zone overlay shows: it changes when the active Dataset, its stamps, the
+    /// stroke being painted or the Crop region change, so the page redraws the overlay only then
+    /// (it is a picture of the whole region). Empty when there is no zone.
+    #[wasm_bindgen(js_name = zoneKey)]
+    pub fn zone_key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let Some(stamps) = self.zone_stamps() else {
+            return String::new();
+        };
+        let crop = self.figure().and_then(|f| f.crop);
+        let text = serde_json::to_string(&(&stamps, crop)).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        format!("{}:{:x}", stamps.len(), hasher.finish())
     }
 
     /// Where the Trace zone overlay sits, in image pixels (`{x, y, width, height}`), or null when

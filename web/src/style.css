@@ -57,3 +57,7 @@ canvas { position: absolute; inset: 0; touch-action: none; }
 .hint-line { height: 3.4em; overflow-y: auto; box-sizing: border-box; padding: 3px 8px; background: var(--bar); border-top: 1px solid var(--line); font-size: 0.9em; opacity: 0.85; }
 .help-panel { max-width: 40em; }
 .help-panel th { text-align: left; padding-right: 12px; white-space: nowrap; vertical-align: top; }
+.panel button.active { background: var(--accent); color: #fff; }
+.panel select { font: inherit; min-width: 0; }
+.panel input[type="range"] { min-width: 0; flex: 1; }
+.busy { cursor: progress; }

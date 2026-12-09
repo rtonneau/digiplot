@@ -1,7 +1,8 @@
 // The canvas: draws what `Editor.scene()` says and forwards pointer, wheel and key input to the
 // binding. All behaviour (zoom, pan, fit, crop) lives in the binding; nothing is decided here.
 import { drawLoupe, type LoupeInfo } from "./loupe";
-import type { Editor, Scene } from "./wasm";
+import type { Editor, Rect, Scene } from "./wasm";
+import type { ZoneShape } from "./zones";
 
 const BACKGROUND = "#1d2a30";
 const CROP_DIM = "rgba(0, 0, 0, 0.56)";
@@ -17,6 +18,14 @@ export class CanvasView {
   private cssWidth = 0;
   private cssHeight = 0;
   private resizeObserver: ResizeObserver | null = null;
+  /** How Zone mode paints: the core's brush, or a rectangle or circle dragged out here. */
+  zoneShape: ZoneShape = "brush";
+  /** A rectangle or circle being dragged (screen pixels); the binding adds it when released. */
+  private shapeDrag: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  private zoneKey = "";
+  private zoneBitmap: ImageBitmap | null = null;
+  private zoneRect: Rect | null = null;
+  private zoneLoading = "";
 
   constructor(
     readonly canvas: HTMLCanvasElement,
@@ -89,6 +98,11 @@ export class CanvasView {
   private pointerDown(e: PointerEvent): void {
     const [x, y] = this.at(e);
     this.canvas.setPointerCapture(e.pointerId);
+    if (e.button === 0 && !this.spaceHeld && this.zoneShape !== "brush" && this.editor.mode() === "zone") {
+      this.shapeDrag = { x0: x, y0: y, x1: x, y1: y };
+      this.invalidate();
+      return;
+    }
     this.editor.pointerDown(e.button, x, y, this.spaceHeld);
     this.changed();
   }
@@ -96,18 +110,34 @@ export class CanvasView {
   private pointerMove(e: PointerEvent): void {
     const [x, y] = this.at(e);
     this.editor.pointerMove(x, y, e.altKey);
+    if (this.shapeDrag) {
+      this.shapeDrag.x1 = x;
+      this.shapeDrag.y1 = y;
+    }
     this.invalidate();
     this.onHover();
   }
 
   private pointerUp(e: PointerEvent): void {
     const [x, y] = this.at(e);
+    const drag = this.shapeDrag;
+    if (drag) {
+      this.shapeDrag = null;
+      if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+      // A click that did not drag adds nothing.
+      if (Math.hypot(x - drag.x0, y - drag.y0) >= 3) {
+        this.editor.addZoneShape(this.zoneShape, drag.x0, drag.y0, x, y);
+      }
+      this.changed();
+      return;
+    }
     this.editor.pointerUp(e.button, x, y, e.altKey);
     if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
     this.changed();
   }
 
   private cancel(): void {
+    this.shapeDrag = null;
     this.editor.pointerCancel();
     this.invalidate();
   }
@@ -145,6 +175,38 @@ export class CanvasView {
     } catch {
       this.loading = "";
     }
+  }
+
+  /** The Trace zone overlay as a bitmap, rebuilt only when the binding's key for it changes. */
+  private ensureZoneBitmap(figure: string): string {
+    const zones = this.editor.zoneKey();
+    const key = zones && `${figure}|${zones}`;
+    if (key === this.zoneKey || key === this.zoneLoading) return key;
+    if (!key) {
+      this.zoneBitmap?.close();
+      this.zoneBitmap = null;
+      this.zoneRect = null;
+      this.zoneKey = "";
+      return key;
+    }
+    const rect = this.editor.zoneRect() as Rect | null;
+    const rgba = this.editor.zoneRgba();
+    if (!rect || rgba.length === 0) return key;
+    this.zoneLoading = key;
+    const data = new ImageData(new Uint8ClampedArray(rgba.buffer as ArrayBuffer), rect.width, rect.height);
+    void createImageBitmap(data).then((bitmap) => {
+      if (this.zoneLoading !== key) {
+        bitmap.close();
+        return;
+      }
+      this.zoneBitmap?.close();
+      this.zoneBitmap = bitmap;
+      this.zoneRect = rect;
+      this.zoneKey = key;
+      this.zoneLoading = "";
+      this.invalidate();
+    });
+    return key;
   }
 
   private figureKey(scene: Scene): string {
@@ -198,6 +260,21 @@ export class CanvasView {
       ctx.setLineDash([]);
     }
 
+    const zoneKey = this.ensureZoneBitmap(key);
+    if (zoneKey && this.zoneBitmap && this.zoneRect && zoneKey === this.zoneKey) {
+      const z = this.zoneRect;
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(this.zoneBitmap, toX(z.x), toY(z.y), z.width * zoom, z.height * zoom);
+    }
+    if (this.shapeDrag) this.drawShapeDrag(ctx, this.shapeDrag);
+    if (scene.mode === "zone" && this.zoneShape === "brush" && scene.pointer && !this.shapeDrag) {
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(scene.pointer[0], scene.pointer[1], Math.max(scene.brushRadius * zoom, 1), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
     for (const p of scene.points) {
       ctx.beginPath();
       ctx.arc(toX(p.x), toY(p.y), 4, 0, Math.PI * 2);
@@ -234,5 +311,19 @@ export class CanvasView {
     }
     const loupe = this.editor.loupe() as LoupeInfo | null;
     if (loupe) drawLoupe(ctx, loupe, this.bitmap && this.bitmapKey === key ? this.bitmap : null);
+  }
+
+  private drawShapeDrag(ctx: CanvasRenderingContext2D, d: { x0: number; y0: number; x1: number; y1: number }): void {
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    if (this.zoneShape === "rect") {
+      ctx.strokeRect(Math.min(d.x0, d.x1), Math.min(d.y0, d.y1), Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0));
+    } else {
+      ctx.beginPath();
+      ctx.arc(d.x0, d.y0, Math.hypot(d.x1 - d.x0, d.y1 - d.y0), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
   }
 }

@@ -41,6 +41,9 @@ export interface Scene {
   crop: Rect | null;
   cropDrag: Rect | null;
   snapPreview: { x: number; y: number; kind: string } | null;
+  /** The pointer over the canvas (screen pixels) and the brush radius (image pixels). */
+  pointer: [number, number] | null;
+  brushRadius: number;
 }
 
 export interface TabInfo {

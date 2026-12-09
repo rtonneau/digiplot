@@ -14,8 +14,16 @@ export default defineConfig({
     timeout: 60_000,
   },
   projects: [
-    { name: "chromium", use: { ...devices["Desktop Chrome"] } },
-    { name: "firefox", use: { ...devices["Desktop Firefox"] } },
-    { name: "webkit", use: { ...devices["Desktop Safari"] } },
+    { name: "chromium", testIgnore: /autotrace-perf/, use: { ...devices["Desktop Chrome"] } },
+    { name: "firefox", testIgnore: /autotrace-perf/, use: { ...devices["Desktop Firefox"] } },
+    { name: "webkit", testIgnore: /autotrace-perf/, use: { ...devices["Desktop Safari"] } },
+    // The timing runs alone, after the others: it compares with a native time taken on an idle
+    // machine, so parallel browsers would only add noise.
+    {
+      name: "perf",
+      testMatch: /autotrace-perf/,
+      dependencies: ["chromium", "firefox", "webkit"],
+      use: { ...devices["Desktop Chrome"] },
+    },
   ],
 });

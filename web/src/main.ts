@@ -1,5 +1,6 @@
 // The web shell: toolbar, tabs, Start page and the canvas, around the one Editor of the binding.
 import "./style.css";
+import { AutoTracePanel } from "./autotrace";
 import { CalibrationPanel } from "./calibration";
 import { CanvasView } from "./canvas";
 import { DatasetsPanel } from "./datasets";
@@ -9,6 +10,7 @@ import { createHelpPanel, handleKey, isTypingTarget } from "./shortcuts";
 import { createStartPage, setDropHover } from "./start-page";
 import { BeforeUnloadGuard, closeTabConfirmed, hasUnsaved, renderTabs } from "./tabs";
 import { createEditor, type Editor, type ProjectInfo, type TabInfo } from "./wasm";
+import { ZonesPanel } from "./zones";
 
 const MODES: [string, string][] = [
   ["navigate", "Navigate"],
@@ -82,7 +84,27 @@ async function start(): Promise<void> {
   const calibrationPanel = new CalibrationPanel(editor, refresh);
   const datasetsPanel = new DatasetsPanel(editor, refresh);
   const pointsTable = new PointsTable(editor, refresh);
-  side.append(calibrationPanel.element, datasetsPanel.element, pointsTable.element);
+  // While a trace runs in the worker the page is frozen (no input reaches the Project), so the
+  // Points the worker returns are for the state it was given.
+  let tracing = false;
+  const autotracePanel = new AutoTracePanel(editor, refresh, (on) => {
+    tracing = on;
+    for (const el of [tabStrip, toolbar, options, workspace]) el.inert = on;
+    document.body.classList.toggle("busy", on);
+    if (on) say("Tracing…");
+    else autotracePanel.update();
+  });
+  const zonesPanel = new ZonesPanel(editor, refresh, (shape) => {
+    view.zoneShape = shape;
+    view.invalidate();
+  });
+  side.append(
+    calibrationPanel.element,
+    datasetsPanel.element,
+    autotracePanel.element,
+    zonesPanel.element,
+    pointsTable.element,
+  );
   const help = createHelpPanel(editor);
   app.append(help.element);
   const readout = document.createElement("span");
@@ -143,6 +165,8 @@ async function start(): Promise<void> {
       calibrationPanel.element.hidden = mode !== "calibrate";
       if (mode === "calibrate") calibrationPanel.update();
       datasetsPanel.update();
+      autotracePanel.update();
+      zonesPanel.update();
       pointsTable.update();
       hintLine.textContent = editor.modeHint(mode);
       showReadout();
@@ -308,6 +332,7 @@ async function start(): Promise<void> {
     const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
     if (files.length === 0) return;
     e.preventDefault();
+    if (tracing) return; // the Points of a running trace belong to the Project as it is
     // A pasted image has no name: the binding names it after the time.
     void openFile(new File([files[0]], "", { type: files[0].type }), true);
   });
@@ -327,11 +352,12 @@ async function start(): Promise<void> {
     e.preventDefault();
     dragDepth = 0;
     setDropHover(startPage, false);
+    if (tracing) return;
     for (const f of Array.from(e.dataTransfer?.files ?? [])) void openFile(f);
   });
 
   window.addEventListener("keydown", (e) => {
-    if (isTypingTarget(e.target) || help.element.open) return;
+    if (isTypingTarget(e.target) || help.element.open || tracing) return;
     const target = e.target as HTMLElement | null;
     if (e.code === "Space" && target === document.body) e.preventDefault();
     if (startShown || editor.tabCount() === 0) return;
@@ -358,6 +384,8 @@ async function start(): Promise<void> {
       scene: () => editor.scene(),
       tabs: () => editor.tabs(),
       armed: () => guard.isArmed,
+      /** The round trip of the last Auto-trace (ms), for the timing spec. */
+      traceMs: () => autotracePanel.lastMs,
     };
   }
 }
