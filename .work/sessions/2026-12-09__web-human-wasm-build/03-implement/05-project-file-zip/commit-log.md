@@ -38,3 +38,5 @@ Ran, as one `&&` chain, exit 0 (full output in `.scratch/tests/2026-12-09__web-h
 ## Time Spent
 
 15m (ticket-start.js to ticket-complete.js)
+
+**By-hand GUI check (user, 2026-12-09):** still pending. The user's first try used the installed 0.2.0 build, which has no Project file support. Retry with the build from the feat/web-app-vercel branch.

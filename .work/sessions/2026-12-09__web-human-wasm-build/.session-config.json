@@ -212,6 +212,30 @@
         "ticket": "06-wasm-binding",
         "commit": "4341cad"
       }
+    },
+    {
+      "at": "2026-12-09T13:17:32.264Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-web-shell-canvas.md",
+        "03-implement/07-web-shell-canvas/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-web-shell-canvas"
+      }
+    },
+    {
+      "at": "2026-12-09T13:25:47.921Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-web-shell-canvas/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-web-shell-canvas",
+        "commit": "b8eb718"
+      }
     }
   ],
   "current_phase": "ship",
