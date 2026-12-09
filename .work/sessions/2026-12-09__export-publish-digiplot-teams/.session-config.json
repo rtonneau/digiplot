@@ -108,9 +108,33 @@
         "ticket": "02-package-script",
         "commit": "cc72f0e"
       }
+    },
+    {
+      "at": "2026-12-09T10:57:39.792Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-release-docs.md",
+        "03-implement/03-release-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-release-docs"
+      }
+    },
+    {
+      "at": "2026-12-09T10:58:29.057Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/03-release-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-release-docs",
+        "commit": "6eb430c"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/windows-package-teams",
     "base_branch": "main",
