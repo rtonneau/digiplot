@@ -21,10 +21,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{AxisScale, CalibrationError};
-use crate::overlay::render_overlay;
+use crate::io::IoError;
+use crate::overlay::{
+    overlay_file_name_for, render_overlay, render_saved_overlay, write_overlay_png,
+};
 use crate::project::{Figure, Project};
 
 /// WPD version written in the Export.
@@ -417,6 +421,328 @@ pub fn export_csv(figure: &Figure, layout: CsvLayout) -> Result<String, ExportEr
         }
     }
     Ok(out)
+}
+
+/// One of the three files of an Export (see [`export_to`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExportFormat {
+    /// `<base>.json`: the WebPlotDigitizer JSON ([`export_wpd`]).
+    Json,
+    /// `<base>.csv`: [`export_csv`].
+    Csv,
+    /// `<base>.overlay.png`: [`render_overlay`].
+    Overlay,
+}
+
+impl ExportFormat {
+    /// The formats in the order they are listed and written.
+    pub const ALL: [ExportFormat; 3] = [Self::Json, Self::Csv, Self::Overlay];
+
+    /// File name of this format for the base name `base`: `<base>.json`, `<base>.csv`,
+    /// `<base>.overlay.png`.
+    pub fn file_name(self, base: &str) -> String {
+        match self {
+            Self::Json => format!("{base}.json"),
+            Self::Csv => format!("{base}.csv"),
+            Self::Overlay => overlay_file_name_for(base),
+        }
+    }
+}
+
+/// Which formats [`export_to`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExportFormats {
+    pub json: bool,
+    pub csv: bool,
+    pub overlay: bool,
+}
+
+impl ExportFormats {
+    /// All three formats.
+    pub const ALL: ExportFormats = ExportFormats {
+        json: true,
+        csv: true,
+        overlay: true,
+    };
+
+    /// Whether `format` is checked.
+    pub fn contains(self, format: ExportFormat) -> bool {
+        match format {
+            ExportFormat::Json => self.json,
+            ExportFormat::Csv => self.csv,
+            ExportFormat::Overlay => self.overlay,
+        }
+    }
+
+    /// Whether no format is checked.
+    pub fn is_empty(self) -> bool {
+        !(self.json || self.csv || self.overlay)
+    }
+}
+
+/// Why a base name for [`export_to`] was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseNameError {
+    /// Empty, or only white space.
+    Empty,
+    /// Starts or ends with white space.
+    OuterSpace,
+    /// Holds `/` or `\`: the name must not choose a folder.
+    Separator,
+    /// Holds `..`.
+    ParentRef,
+    /// Ends with a dot (Windows drops it, so the file would get another name).
+    TrailingDot,
+    /// Holds a character that Windows does not allow in a file name (`<>:"|?*` or a control
+    /// character).
+    InvalidChar(char),
+    /// A Windows device name (`CON`, `NUL`, `COM1`...), alone or before a dot.
+    DeviceName(String),
+    /// `figure` or `project`: the names of the Project files `figure.json` and `project.json`,
+    /// which an Export into a Project folder would overwrite.
+    ReservedName(String),
+    /// Longer than [`MAX_BASE_NAME_CHARS`] characters.
+    TooLong,
+}
+
+impl fmt::Display for BaseNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "the name is empty"),
+            Self::OuterSpace => write!(f, "the name must not start or end with a space"),
+            Self::Separator => write!(f, "the name must not hold `/` or `\\`"),
+            Self::ParentRef => write!(f, "the name must not hold `..`"),
+            Self::TrailingDot => write!(f, "the name must not end with a dot"),
+            Self::InvalidChar(c) => {
+                write!(f, "the name must not hold {}", describe_invalid_char(*c))
+            }
+            Self::DeviceName(n) => write!(f, "`{n}` is a reserved Windows name"),
+            Self::ReservedName(n) => write!(
+                f,
+                "`{n}` is the name of a Project file; choose another name"
+            ),
+            Self::TooLong => write!(
+                f,
+                "the name is longer than {MAX_BASE_NAME_CHARS} characters"
+            ),
+        }
+    }
+}
+
+fn describe_invalid_char(c: char) -> String {
+    if c.is_control() {
+        format!("the control character U+{:04X}", u32::from(c))
+    } else {
+        format!("`{c}`")
+    }
+}
+
+impl std::error::Error for BaseNameError {}
+
+/// Longest base name [`export_to`] accepts, in characters: with the longest extension
+/// (`.overlay.png`) the file name stays well below the 255 characters of NTFS.
+pub const MAX_BASE_NAME_CHARS: usize = 200;
+
+/// Windows device names, which cannot name a file (with or without an extension).
+const DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Check a base name for [`export_to`]: non-empty, one plain file name (no path separator, no
+/// `..`), no character Windows refuses in a file name, no trailing dot or space, not a device name
+/// nor `figure` / `project`.
+pub fn validate_base_name(base: &str) -> Result<(), BaseNameError> {
+    if base.trim().is_empty() {
+        return Err(BaseNameError::Empty);
+    }
+    if base.trim() != base {
+        return Err(BaseNameError::OuterSpace);
+    }
+    if base.contains(['/', '\\']) {
+        return Err(BaseNameError::Separator);
+    }
+    if base.contains("..") {
+        return Err(BaseNameError::ParentRef);
+    }
+    if let Some(c) = base
+        .chars()
+        .find(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(BaseNameError::InvalidChar(c));
+    }
+    if base.ends_with('.') {
+        return Err(BaseNameError::TrailingDot);
+    }
+    let stem = base.split('.').next().unwrap_or(base).trim_end();
+    if DEVICE_NAMES.iter().any(|d| d.eq_ignore_ascii_case(stem)) {
+        return Err(BaseNameError::DeviceName(stem.to_string()));
+    }
+    if let Some(r) = RESERVED_NAMES.iter().find(|r| r.eq_ignore_ascii_case(base)) {
+        return Err(BaseNameError::ReservedName((*r).to_string()));
+    }
+    if base.chars().count() > MAX_BASE_NAME_CHARS {
+        return Err(BaseNameError::TooLong);
+    }
+    Ok(())
+}
+
+/// Why [`plan_export_to`] or [`export_to`] refused or failed. A refusal writes nothing.
+#[derive(Debug)]
+pub enum ExportToError {
+    /// The base name is not acceptable.
+    BaseName(BaseNameError),
+    /// No format is checked.
+    NoFormat,
+    /// The destination is not an existing folder.
+    MissingFolder(PathBuf),
+    /// A folder has the name of a file to write.
+    TargetIsFolder(PathBuf),
+    /// The Figure cannot be exported (Calibration, values) or a file could not be written.
+    Export(ExportError),
+    /// The Figure's image could not be read for the Overlay, or the Overlay not written.
+    Image(IoError),
+}
+
+impl fmt::Display for ExportToError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BaseName(e) => write!(f, "cannot export: {e}"),
+            Self::NoFormat => write!(f, "cannot export: no format is checked"),
+            Self::MissingFolder(p) => {
+                write!(f, "cannot export: `{}` is not a folder", p.display())
+            }
+            Self::TargetIsFolder(p) => write!(
+                f,
+                "cannot export: `{}` is a folder, not a file",
+                p.display()
+            ),
+            Self::Export(e) => write!(f, "{e}"),
+            Self::Image(e) => write!(f, "cannot export the overlay: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ExportToError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BaseName(e) => Some(e),
+            Self::Export(e) => Some(e),
+            Self::Image(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<BaseNameError> for ExportToError {
+    fn from(e: BaseNameError) -> Self {
+        Self::BaseName(e)
+    }
+}
+
+impl From<ExportError> for ExportToError {
+    fn from(e: ExportError) -> Self {
+        Self::Export(e)
+    }
+}
+
+/// The files an Export-to would write, and which of them already exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportToPlan {
+    /// Target path of each checked format, in [`ExportFormat::ALL`] order.
+    pub targets: Vec<(ExportFormat, PathBuf)>,
+    /// The targets that already exist (the clash list): [`export_to`] replaces them, so ask first.
+    pub clashes: Vec<PathBuf>,
+}
+
+impl ExportToPlan {
+    /// The target paths, in order.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.targets.iter().map(|(_, p)| p.clone()).collect()
+    }
+}
+
+/// Where an Export-to of `formats` under the name `base_name` would write in `dest_folder`
+/// (`<base>.json`, `<base>.csv`, `<base>.overlay.png`), and which of those files exist already.
+/// Writes nothing. Refused: a bad base name ([`validate_base_name`]), no format, a destination
+/// that is not an existing folder, a target that is a folder.
+pub fn plan_export_to(
+    dest_folder: &Path,
+    base_name: &str,
+    formats: ExportFormats,
+) -> Result<ExportToPlan, ExportToError> {
+    validate_base_name(base_name)?;
+    if formats.is_empty() {
+        return Err(ExportToError::NoFormat);
+    }
+    if !dest_folder.is_dir() {
+        return Err(ExportToError::MissingFolder(dest_folder.to_path_buf()));
+    }
+    let mut plan = ExportToPlan {
+        targets: Vec::new(),
+        clashes: Vec::new(),
+    };
+    for format in ExportFormat::ALL {
+        if !formats.contains(format) {
+            continue;
+        }
+        let path = dest_folder.join(format.file_name(base_name));
+        if path.is_dir() {
+            return Err(ExportToError::TargetIsFolder(path));
+        }
+        if path.exists() {
+            plan.clashes.push(path.clone());
+        }
+        plan.targets.push((format, path));
+    }
+    Ok(plan)
+}
+
+/// A file of an Export-to, built and not yet written.
+enum ExportContent {
+    Text(String),
+    Image(RgbaImage),
+}
+
+/// Export the Figure under a chosen name: write the checked `formats` into `dest_folder` as
+/// `<base_name>.json`, `<base_name>.csv` (in `layout`) and `<base_name>.overlay.png`, replacing
+/// files of those names (list them first with [`plan_export_to`] and ask). The content is that of
+/// [`export_wpd`], [`export_csv`] and [`render_overlay`], byte for byte what [`save_export`],
+/// [`export_all`] and [`crate::save_overlay`] write. `figure_folder` is the folder of the
+/// Figure's image copy (see [`crate::ProjectFile::figure_folder`]), read for the Overlay only.
+///
+/// Nothing is written when the input is refused (see [`plan_export_to`]) or when a format cannot
+/// be produced (uncalibrated Figure, unreadable image): every file is built before the first is
+/// written. Returns the plan: the written paths and, in `clashes`, those that were replaced.
+pub fn export_to(
+    figure: &Figure,
+    figure_folder: &Path,
+    dest_folder: &Path,
+    base_name: &str,
+    formats: ExportFormats,
+    layout: CsvLayout,
+) -> Result<ExportToPlan, ExportToError> {
+    let plan = plan_export_to(dest_folder, base_name, formats)?;
+    let mut files: Vec<(&Path, ExportContent)> = Vec::new();
+    for (format, path) in &plan.targets {
+        let content = match format {
+            ExportFormat::Json => ExportContent::Text(export_wpd(figure)?),
+            ExportFormat::Csv => ExportContent::Text(export_csv(figure, layout)?),
+            ExportFormat::Overlay => ExportContent::Image(
+                render_saved_overlay(figure, figure_folder).map_err(ExportToError::Image)?,
+            ),
+        };
+        files.push((path, content));
+    }
+    for (path, content) in files {
+        match content {
+            ExportContent::Text(text) => fs::write(path, text).map_err(ExportError::Io)?,
+            ExportContent::Image(overlay) => {
+                write_overlay_png(&overlay, path).map_err(ExportToError::Image)?
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// Why a Figure was left out of [`export_all`].
@@ -1208,5 +1534,269 @@ l2\""
                 ("noimg".to_string(), SkipReason::ImageMissing),
             ]
         );
+    }
+
+    fn figure_with_image(root: &Path) -> (Figure, PathBuf) {
+        let f = with_image(figure(), "fig", Some("Fig 1"));
+        let folder = f.folder(root);
+        save_png(&folder, 600, 500);
+        (f, folder)
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn export_to_writes_the_checked_formats_byte_identical_to_the_project_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let (f, folder) = figure_with_image(&root);
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+
+        for layout in [CsvLayout::Long, CsvLayout::Wpd] {
+            // The in-Project files.
+            let json = save_export(&f, &folder).unwrap();
+            let overlay = crate::overlay::save_overlay(&f, &folder).unwrap();
+            let csv = export_csv(&f, layout).unwrap();
+            assert_eq!(json.file_name().unwrap(), "fig-1.json");
+            assert_eq!(overlay.file_name().unwrap(), "fig-1.overlay.png");
+
+            let done = export_to(&f, &folder, &dest, "mine", ExportFormats::ALL, layout).unwrap();
+            assert_eq!(
+                done.paths(),
+                [
+                    dest.join("mine.json"),
+                    dest.join("mine.csv"),
+                    dest.join("mine.overlay.png")
+                ]
+            );
+            assert_eq!(
+                fs::read(dest.join("mine.json")).unwrap(),
+                fs::read(&json).unwrap()
+            );
+            assert_eq!(fs::read(dest.join("mine.csv")).unwrap(), csv.into_bytes());
+            assert_eq!(
+                fs::read(dest.join("mine.overlay.png")).unwrap(),
+                fs::read(&overlay).unwrap()
+            );
+        }
+        // The second round replaced the first round's files, and listed them as clashes.
+        let again = export_to(
+            &f,
+            &folder,
+            &dest,
+            "mine",
+            ExportFormats::ALL,
+            CsvLayout::Long,
+        )
+        .unwrap();
+        assert_eq!(again.clashes, again.paths());
+    }
+
+    #[test]
+    fn export_to_writes_only_the_checked_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, folder) = figure_with_image(&dir.path().join("proj"));
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let only = |json, csv, overlay| ExportFormats { json, csv, overlay };
+        let done = export_to(
+            &f,
+            &folder,
+            &dest,
+            "x",
+            only(false, true, false),
+            CsvLayout::Long,
+        )
+        .unwrap();
+        assert_eq!(done.paths(), [dest.join("x.csv")]);
+        assert!(done.clashes.is_empty());
+        assert_eq!(file_names(&dest), ["x.csv"]);
+        // No image is read unless the Overlay is checked.
+        export_to(
+            &f,
+            &dir.path().join("no-such-folder"),
+            &dest,
+            "y",
+            only(true, false, false),
+            CsvLayout::Long,
+        )
+        .unwrap();
+        assert_eq!(file_names(&dest), ["x.csv", "y.json"]);
+    }
+
+    #[test]
+    fn plan_lists_the_files_that_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path();
+        fs::write(dest.join("n.csv"), "old").unwrap();
+        fs::write(dest.join("n.overlay.png"), "old").unwrap();
+        fs::write(dest.join("other.json"), "old").unwrap();
+        let plan = plan_export_to(dest, "n", ExportFormats::ALL).unwrap();
+        assert_eq!(
+            plan.paths(),
+            [
+                dest.join("n.json"),
+                dest.join("n.csv"),
+                dest.join("n.overlay.png")
+            ]
+        );
+        assert_eq!(
+            plan.clashes,
+            [dest.join("n.csv"), dest.join("n.overlay.png")]
+        );
+        // An unchecked format never clashes.
+        let csv_free = ExportFormats {
+            json: true,
+            ..ExportFormats::default()
+        };
+        assert!(
+            plan_export_to(dest, "n", csv_free)
+                .unwrap()
+                .clashes
+                .is_empty()
+        );
+        // Planning wrote nothing.
+        assert_eq!(fs::read_dir(dest).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn base_names_are_validated() {
+        for ok in [
+            "fig-1",
+            "My figure",
+            "a.b",
+            "fig_7 (copy)",
+            "é",
+            "com10",
+            "figure-export",
+            "CONSOLE",
+        ] {
+            assert_eq!(validate_base_name(ok), Ok(()), "{ok:?}");
+        }
+        let long = "x".repeat(201);
+        let bad = [
+            ("", BaseNameError::Empty),
+            ("   ", BaseNameError::Empty),
+            (" a", BaseNameError::OuterSpace),
+            ("a ", BaseNameError::OuterSpace),
+            ("a/b", BaseNameError::Separator),
+            ("a\\b", BaseNameError::Separator),
+            ("../x", BaseNameError::Separator),
+            ("..", BaseNameError::ParentRef),
+            ("a..b", BaseNameError::ParentRef),
+            ("a.", BaseNameError::TrailingDot),
+            (".", BaseNameError::TrailingDot),
+            ("a<b", BaseNameError::InvalidChar('<')),
+            ("a>b", BaseNameError::InvalidChar('>')),
+            ("a:b", BaseNameError::InvalidChar(':')),
+            ("a\"b", BaseNameError::InvalidChar('"')),
+            ("a|b", BaseNameError::InvalidChar('|')),
+            ("a?b", BaseNameError::InvalidChar('?')),
+            ("a*b", BaseNameError::InvalidChar('*')),
+            ("a\tb", BaseNameError::InvalidChar('\t')),
+            ("a\nb", BaseNameError::InvalidChar('\n')),
+            ("con", BaseNameError::DeviceName("con".into())),
+            ("NUL", BaseNameError::DeviceName("NUL".into())),
+            ("Com1.v2", BaseNameError::DeviceName("Com1".into())),
+            ("lpt9", BaseNameError::DeviceName("lpt9".into())),
+            ("figure", BaseNameError::ReservedName("figure".into())),
+            ("Project", BaseNameError::ReservedName("project".into())),
+            (long.as_str(), BaseNameError::TooLong),
+        ];
+        for (name, why) in bad {
+            assert_eq!(validate_base_name(name), Err(why.clone()), "{name:?}");
+            assert!(!why.to_string().is_empty());
+        }
+        assert_eq!(validate_base_name(&"x".repeat(200)), Ok(()));
+    }
+
+    #[test]
+    fn refused_input_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, folder) = figure_with_image(&dir.path().join("proj"));
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let run = |dest: &Path, base: &str, formats| {
+            export_to(&f, &folder, dest, base, formats, CsvLayout::Long)
+        };
+
+        assert!(matches!(
+            run(&dest, "", ExportFormats::ALL),
+            Err(ExportToError::BaseName(BaseNameError::Empty))
+        ));
+        for base in ["a/b", "..", "a\\b", "a:b", "nul"] {
+            assert!(
+                matches!(
+                    run(&dest, base, ExportFormats::ALL),
+                    Err(ExportToError::BaseName(_))
+                ),
+                "{base}"
+            );
+        }
+        assert!(matches!(
+            run(&dest, "ok", ExportFormats::default()),
+            Err(ExportToError::NoFormat)
+        ));
+        let missing = dir.path().join("missing");
+        assert!(matches!(
+            run(&missing, "ok", ExportFormats::ALL),
+            Err(ExportToError::MissingFolder(p)) if p == missing
+        ));
+        assert!(!missing.exists());
+        // A file is not a folder.
+        let file = dir.path().join("afile");
+        fs::write(&file, "x").unwrap();
+        assert!(matches!(
+            run(&file, "ok", ExportFormats::ALL),
+            Err(ExportToError::MissingFolder(_))
+        ));
+        assert_eq!(file_names(&dest), Vec::<String>::new());
+        // A folder in the way of a target.
+        fs::create_dir(dest.join("ok.csv")).unwrap();
+        assert!(matches!(
+            run(&dest, "ok", ExportFormats::ALL),
+            Err(ExportToError::TargetIsFolder(p)) if p == dest.join("ok.csv")
+        ));
+        assert_eq!(file_names(&dest), ["ok.csv"]);
+    }
+
+    #[test]
+    fn a_format_that_cannot_be_built_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        // The image is missing: the Overlay fails after the JSON and CSV were built.
+        let (f, _) = figure_with_image(&dir.path().join("proj"));
+        let err = export_to(
+            &f,
+            &dir.path().join("no-image-here"),
+            &dest,
+            "ok",
+            ExportFormats::ALL,
+            CsvLayout::Long,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExportToError::Image(_)), "{err}");
+        // An uncalibrated Figure.
+        let uncal = with_image(Figure::new("u"), "u", None);
+        let err = export_to(
+            &uncal,
+            dir.path(),
+            &dest,
+            "ok",
+            ExportFormats::ALL,
+            CsvLayout::Long,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExportToError::Export(_)), "{err}");
+        assert!(file_names(&dest).is_empty());
     }
 }

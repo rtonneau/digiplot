@@ -43,9 +43,10 @@ pub use calibration::{
 };
 pub use colours::{format_hex, image_colours, parse_hex, starting_colour};
 pub use export::{
-    CsvLayout, ExportAllReport, ExportError, SkipReason, digitise_args, digitise_command,
-    export_all, export_csv, export_file_name, export_name, export_order, export_wpd, format_value,
-    round_significant, save_export,
+    BaseNameError, CsvLayout, ExportAllReport, ExportError, ExportFormat, ExportFormats,
+    ExportToError, ExportToPlan, MAX_BASE_NAME_CHARS, SkipReason, digitise_args, digitise_command,
+    export_all, export_csv, export_file_name, export_name, export_order, export_to, export_wpd,
+    format_value, plan_export_to, round_significant, save_export, validate_base_name,
 };
 pub use history::{History, StepReport};
 pub use image::RgbaImage;
@@ -62,7 +63,9 @@ pub use ops::{
     OpError, OpOutcome, Operation, PointState, ProjectState, add_figure, apply, apply_shared_field,
     apply_with_image, remove_figure, rename_figure, resolve_figure, set_shared_field,
 };
-pub use overlay::{PALETTE, dataset_colour, overlay_file_name, render_overlay, save_overlay};
+pub use overlay::{
+    PALETTE, dataset_colour, overlay_file_name, overlay_file_name_for, render_overlay, save_overlay,
+};
 pub use project::{
     CropRegion, Dataset, Figure, Point, Project, ProjectError, SharedMetadata, ZoneMode, ZoneShape,
     ZoneStamp,
