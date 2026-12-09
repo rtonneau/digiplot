@@ -233,9 +233,33 @@
         "ticket": "07-snap-hover-preview",
         "commit": "fe3637e"
       }
+    },
+    {
+      "at": "2026-12-09T10:18:29.678Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-snap-help-and-docs.md",
+        "03-implement/08-snap-help-and-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-snap-help-and-docs"
+      }
+    },
+    {
+      "at": "2026-12-09T10:23:51.544Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/08-snap-help-and-docs/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-snap-help-and-docs",
+        "commit": "b13a68e"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/export-folders-empty-start-calibration-snap",
     "base_branch": "main",
