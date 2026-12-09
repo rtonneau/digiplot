@@ -1,0 +1,31 @@
+﻿digiplot 0.1.0 – notes de version / release notes
+=================================================
+
+(English below)
+
+FRANÇAIS
+--------
+
+Première version partagée avec le labo.
+
+- Ouvrir une image PNG ou JPEG d'un graphique, zoomer, recadrer.
+- Calibrer les axes (linéaires ou log10) avec quatre clics, aimantés sur les graduations.
+- Pointer les courbes à la main ou les suivre automatiquement par leur couleur.
+- Plusieurs figures par projet, plusieurs projets en onglets ; annuler / rétablir.
+- Exporter en CSV, en JSON (format WebPlotDigitizer) et en image de contrôle (overlay).
+
+Voir START-HERE.txt dans le ZIP pour démarrer.
+
+
+ENGLISH
+-------
+
+First version shared with the lab.
+
+- Open a PNG or JPEG image of a plot, zoom, crop.
+- Calibrate the axes (linear or log10) with four clicks, snapped to the tick marks.
+- Pick curves by hand or trace them automatically by their colour.
+- Several figures per Project, several Projects in tabs; undo / redo.
+- Export to CSV, to JSON (WebPlotDigitizer format) and to a check image (overlay).
+
+See START-HERE.txt in the ZIP to get started.
