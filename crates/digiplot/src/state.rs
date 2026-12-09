@@ -471,6 +471,25 @@ pub fn snap_calibration(
     }
 }
 
+/// The Snap preview of Calibrate mode: where the click about to be placed, or the cross being
+/// dragged (`slot`: the next slot of the run, or the dragged one), would land on a line or
+/// crossing. `inside` is whether the pointer is over the image (a click off it places nothing).
+/// `snap` is the Snap of the pointer position for that slot (see [`snap_calibration`]); it is not
+/// called, so costs nothing, unless a marker is possible. Nothing shows outside Calibrate mode,
+/// without a slot, off the image, with Snap off or Alt held (place freely), or when nothing is
+/// near: the result is the marker position and what it snapped to, never [`SnapKind::None`].
+pub fn snap_preview(
+    mode: Mode,
+    slot: Option<CalibrationSlot>,
+    inside: bool,
+    on: bool,
+    alt: bool,
+    snap: impl FnOnce(CalibrationSlot) -> CalibrationSnap,
+) -> Option<CalibrationSnap> {
+    let slot = slot.filter(|_| mode == Mode::Calibrate && inside && on && !alt)?;
+    Some(snap(slot)).filter(|s| s.kind != SnapKind::None)
+}
+
 /// The Trace control's kind choices, in the order of the window's list.
 pub fn trace_kind(index: i32) -> TraceKind {
     if index == 1 {
@@ -1849,6 +1868,103 @@ mod tests {
         assert_eq!(
             snap_calibration(&img, Reads::Both, at, f64::NAN, true, false),
             free
+        );
+    }
+
+    /// The preview of a pointer at `at` over `lines_image` for the slot X1 (reads X).
+    fn preview(
+        mode: Mode,
+        slot: Option<CalibrationSlot>,
+        inside: bool,
+        on: bool,
+        alt: bool,
+        at: (f64, f64),
+    ) -> Option<CalibrationSnap> {
+        let img = lines_image();
+        snap_preview(mode, slot, inside, on, alt, |_| {
+            snap_calibration(&img, Reads::X, at, 1.0, on, alt)
+        })
+    }
+
+    #[test]
+    fn the_preview_shows_a_line_and_a_crossing_where_the_click_would_land() {
+        let line = preview(Mode::Calibrate, Some(X1), true, true, false, (103.0, 150.0));
+        assert_eq!(
+            line,
+            Some(CalibrationSnap {
+                at: (100.5, 150.0),
+                kind: SnapKind::Vertical
+            })
+        );
+        let crossing = preview(Mode::Calibrate, Some(X1), true, true, false, (103.0, 247.0));
+        assert_eq!(
+            crossing,
+            Some(CalibrationSnap {
+                at: (100.5, 250.5),
+                kind: SnapKind::Crossing
+            })
+        );
+        // Both are what the click places, so preview and click agree.
+        assert_eq!(
+            crossing,
+            Some(snap(Reads::X, (103.0, 247.0))),
+            "the click snaps to the same position"
+        );
+    }
+
+    #[test]
+    fn the_preview_is_empty_when_nothing_is_near_or_the_line_is_not_read() {
+        let nothing = (200.0, 150.0);
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, true, false, nothing),
+            None
+        );
+        // A horizontal line does not move X1 (reads X): the click would not move, so no marker.
+        let horizontal = (250.0, 53.0);
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, true, false, horizontal),
+            None
+        );
+    }
+
+    #[test]
+    fn the_preview_is_empty_with_snap_off_alt_held_or_off_the_image() {
+        let near = (103.0, 247.0);
+        let never = |_: CalibrationSlot| -> CalibrationSnap { panic!("no detection needed") };
+        // Snap off, Alt held and outside the image skip the detection altogether.
+        assert_eq!(
+            snap_preview(Mode::Calibrate, Some(X1), true, false, false, never),
+            None
+        );
+        assert_eq!(
+            snap_preview(Mode::Calibrate, Some(X1), true, true, true, never),
+            None
+        );
+        assert_eq!(
+            snap_preview(Mode::Calibrate, Some(X1), false, true, false, never),
+            None
+        );
+        // Also through the real Snap.
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, false, false, near),
+            None
+        );
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, true, true, near),
+            None
+        );
+    }
+
+    #[test]
+    fn the_preview_needs_calibrate_mode_and_a_slot() {
+        let near = (103.0, 247.0);
+        for mode in [Mode::Navigate, Mode::Crop, Mode::Pick, Mode::Zone] {
+            assert_eq!(preview(mode, Some(X1), true, true, false, near), None);
+        }
+        // No next slot (no run, or all placed).
+        assert_eq!(
+            preview(Mode::Calibrate, None, true, true, false, near),
+            None
         );
     }
 

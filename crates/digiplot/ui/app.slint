@@ -100,6 +100,8 @@ global Brand {
     out property <color> crop-outline: root.dark ? #ffb47b : #ffc400;
     out property <color> pending: root.dark ? #ffb47b : #ff8c00;
     out property <color> rubber: root.dark ? #56d9cf : #00a2ff;
+    // The Snap preview: where a Calibration click would land on a line or crossing.
+    out property <color> snap: root.dark ? #56d9cf : #0a8f5a;
     // Behind the image (canvas, Loupe) and the text drawn there.
     out property <color> canvas: root.dark ? #0b1822 : #3a3d41;
     out property <color> canvas-text: root.dark ? #9cb3bc : #c8c8c8;
@@ -184,6 +186,52 @@ component CrossMark inherits Rectangle {
     }
 }
 
+// The Snap preview of a Calibration click or cross drag: a green cross where it would land on a line;
+// on a crossing also a ring around it, and bigger. Place it with x and y.
+component SnapMark inherits Rectangle {
+    // On a crossing of two lines, not on a single one.
+    in property <bool> crossing;
+    // Marker size factor (Settings); 1 is the base size.
+    in property <float> k: 1;
+    property <length> arm: (root.crossing ? 36px : 28px) * root.k;
+    width: root.arm;
+    height: root.arm;
+    if root.crossing: Rectangle {
+        width: 30px * root.k;
+        height: 30px * root.k;
+        border-radius: 15px * root.k;
+        border-width: 4px * root.k;
+        border-color: #ffffffb0;
+    }
+    if root.crossing: Rectangle {
+        width: 28px * root.k;
+        height: 28px * root.k;
+        border-radius: 14px * root.k;
+        border-width: 2px * root.k;
+        border-color: Brand.snap;
+    }
+    Rectangle {
+        width: 4px * root.k;
+        height: root.arm;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: root.arm;
+        height: 4px * root.k;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: 2px * root.k;
+        height: root.arm - 2px * root.k;
+        background: Brand.snap;
+    }
+    Rectangle {
+        width: root.arm - 2px * root.k;
+        height: 2px * root.k;
+        background: Brand.snap;
+    }
+}
+
 // The image canvas: shows the region of the image (the Crop region, else the whole image), the
 // Points and the Calibration crosses, and reports pointer, wheel and key events.
 component ImageCanvas inherits Rectangle {
@@ -206,6 +254,12 @@ component ImageCanvas inherits Rectangle {
     in property <bool> panning;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // The Snap preview (Calibrate mode): where the next click, or the cross being dragged, would
+    // land on a line or crossing; at image pixel (snap-x, snap-y).
+    in property <bool> snap-visible;
+    in property <float> snap-x;
+    in property <float> snap-y;
+    in property <bool> snap-crossing;
     // The Trace zones of the active Dataset: a translucent picture (green include, red exclude)
     // covering `zone-rect` (image pixels).
     in property <bool> zone-visible;
@@ -235,7 +289,10 @@ component ImageCanvas inherits Rectangle {
     callback drag-start(pan: bool, button: int, x: float, y: float);
     callback drag-end(button: int, x: float, y: float, alt: bool);
     callback drag-cancel();
-    callback moved(x: float, y: float);
+    // `alt`: Alt is held, which places freely (no Snap).
+    callback moved(x: float, y: float, alt: bool);
+    // Alt was pressed or released while the canvas has the keyboard focus (`alt`: it is held).
+    callback alt-changed(alt: bool);
     callback left();
     callback wheel(x: float, y: float, delta-y: float);
     callback escape();
@@ -368,6 +425,14 @@ component ImageCanvas inherits Rectangle {
         y: root.sy(c.y) - self.height / 2;
     }
 
+    // The Snap preview, over the crosses.
+    if root.has-image && root.snap-visible: SnapMark {
+        crossing: root.snap-crossing;
+        k: root.marker-scale;
+        x: root.sx(root.snap-x) - self.width / 2;
+        y: root.sy(root.snap-y) - self.height / 2;
+    }
+
     // The Crop region being dragged.
     if root.rubber-visible: Rectangle {
         x: root.sx(root.rubber.x);
@@ -392,6 +457,7 @@ component ImageCanvas inherits Rectangle {
 
     keys := FocusScope {
         key-pressed(event) => {
+            root.alt-changed(event.modifiers.alt);
             if event.text == " " {
                 root.space-held = true;
                 return accept;
@@ -424,6 +490,7 @@ component ImageCanvas inherits Rectangle {
             reject
         }
         key-released(event) => {
+            root.alt-changed(event.modifiers.alt);
             if event.text == " " {
                 root.space-held = false;
                 return accept;
@@ -454,7 +521,7 @@ component ImageCanvas inherits Rectangle {
                         root.drag-end(2, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     }
                 } else if e.kind == PointerEventKind.move {
-                    root.moved(self.mouse-x / 1px, self.mouse-y / 1px);
+                    root.moved(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                 } else if e.kind == PointerEventKind.cancel {
                     root.drag-cancel();
                 }
@@ -520,6 +587,12 @@ component ImageCanvas inherits Rectangle {
             k: root.marker-scale;
             x: root.lx(c.x) - self.width / 2;
             y: root.ly(c.y) - self.height / 2;
+        }
+        if root.snap-visible: SnapMark {
+            crossing: root.snap-crossing;
+            k: root.marker-scale;
+            x: root.lx(root.snap-x) - self.width / 2;
+            y: root.ly(root.snap-y) - self.height / 2;
         }
         // Centre crosshair, dark on a light halo so it reads on any image.
         Rectangle {
@@ -828,6 +901,11 @@ export component AppWindow inherits Window {
     in property <string> cursor-info;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // The Snap preview (see ImageCanvas).
+    in property <bool> snap-visible;
+    in property <float> snap-x;
+    in property <float> snap-y;
+    in property <bool> snap-crossing;
     in property <string> mode-hint;
     // The Loupe (see ImageCanvas), and its settings in the side panel: magnification (0 is off).
     in property <bool> loupe-visible;
@@ -992,7 +1070,8 @@ export component AppWindow inherits Window {
     callback canvas-drag-end(button: int, x: float, y: float, alt: bool);
     callback canvas-drag-cancel();
     callback report-bug();
-    callback canvas-moved(x: float, y: float);
+    callback canvas-moved(x: float, y: float, alt: bool);
+    callback canvas-alt-changed(alt: bool);
     callback canvas-left();
     callback canvas-wheel(x: float, y: float, delta-y: float);
     callback canvas-escape();
@@ -1437,6 +1516,10 @@ export component AppWindow inherits Window {
                         panning: root.panning;
                         markers: root.markers;
                         crosses: root.crosses;
+                        snap-visible: root.snap-visible;
+                        snap-x: root.snap-x;
+                        snap-y: root.snap-y;
+                        snap-crossing: root.snap-crossing;
                         marker-scale: root.marker-scale;
                         loupe-visible: root.loupe-visible;
                         loupe-size: root.loupe-size;
@@ -1449,7 +1532,8 @@ export component AppWindow inherits Window {
                         drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
                         drag-end(button, x, y, alt) => { root.canvas-drag-end(button, x, y, alt); }
                         drag-cancel => { root.canvas-drag-cancel(); }
-                        moved(x, y) => { root.canvas-moved(x, y); }
+                        moved(x, y, alt) => { root.canvas-moved(x, y, alt); }
+                        alt-changed(alt) => { root.canvas-alt-changed(alt); }
                         left => { root.canvas-left(); }
                         wheel(x, y, d) => { root.canvas-wheel(x, y, d); }
                         escape => { root.canvas-escape(); }

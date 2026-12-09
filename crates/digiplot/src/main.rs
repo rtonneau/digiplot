@@ -158,6 +158,9 @@ struct App {
     shown_brush_radius: Option<f64>,
     /// Alt was held at the last button release: a Calibration click then does not snap.
     alt: bool,
+    /// Alt is held now (from the pointer moves and the canvas's Alt key events): the Snap preview
+    /// then shows nothing, as the click would not snap.
+    hover_alt: bool,
     /// Image pixel under the pointer, if it is over the shown region.
     cursor: Option<(f64, f64)>,
     /// Screen position of the pointer over the canvas, for the Loupe.
@@ -256,6 +259,7 @@ impl App {
             shown_zones: None,
             shown_brush_radius: None,
             alt: false,
+            hover_alt: false,
             cursor: None,
             pointer: None,
             loupe_factor,
@@ -505,14 +509,14 @@ impl App {
     }
 
     /// Where a Calibration click or move of `slot` at image pixel `at` goes: through the Snap of
-    /// the image (see [`state::snap_calibration`]), unless Snap is off or Alt was held at the last
-    /// button release (`shared`: the position is the shared X1/Y1 cross's). Unchanged without a
-    /// Project.
+    /// the image (see [`state::snap_calibration`]), unless Snap is off or `alt` is held (`shared`:
+    /// the position is the shared X1/Y1 cross's). Unchanged without a Project.
     fn snapped_calibration(
         &self,
         slot: CalibrationSlot,
         shared: bool,
         at: (f64, f64),
+        alt: bool,
     ) -> state::CalibrationSnap {
         let Some(s) = self.session() else {
             return state::CalibrationSnap {
@@ -522,13 +526,38 @@ impl App {
         };
         let rotation = s.figure().calibration.rotation_correction;
         let reads = state::calibration_reads(slot, shared, rotation);
-        state::snap_calibration(
-            &s.image,
-            reads,
-            at,
-            s.view.zoom(),
+        state::snap_calibration(&s.image, reads, at, s.view.zoom(), self.settings.snap, alt)
+    }
+
+    /// The Snap preview now: where the next Calibration click, or the cross being dragged, would
+    /// land on a line or crossing (see [`state::snap_preview`]), through the same
+    /// [`App::snapped_calibration`] as the click, so the two agree.
+    fn snap_preview(&self) -> Option<state::CalibrationSnap> {
+        let tab = self.tab();
+        let s = self.session()?;
+        if tab.eyedropper {
+            return None;
+        }
+        let (slot, shared, at) = match &tab.drag {
+            // Hovering, or pressed and not yet moved: the click would place the next slot.
+            Drag::None | Drag::Click { .. } => {
+                (tab.calibrate.next_slot(), tab.calibrate.shared, self.cursor)
+            }
+            // A cross being dragged lands where the release puts it, also off the shown region.
+            drag => {
+                let (slot, at) = drag.moving_cross().unzip();
+                (slot, s.figure().calibration.shared_origin, at)
+            }
+        };
+        // Without a position the pointer is off the shown image.
+        let at = at?;
+        state::snap_preview(
+            tab.mode,
+            slot,
+            true,
             self.settings.snap,
-            self.alt,
+            self.hover_alt,
+            |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),
         )
     }
 
@@ -751,7 +780,8 @@ impl App {
         self.apply(ui, action);
     }
 
-    fn pointer_moved(&mut self, at: (f64, f64)) {
+    fn pointer_moved(&mut self, at: (f64, f64), alt: bool) {
+        self.hover_alt = alt;
         let tab = self.tabs.active_mut();
         let Some(s) = tab.session.as_mut() else {
             return;
@@ -954,7 +984,7 @@ impl App {
         let at = match self.tab().calibrate.next_slot() {
             Some(slot) => {
                 let shared = self.tab().calibrate.shared;
-                self.snapped_calibration(slot, shared, at).at
+                self.snapped_calibration(slot, shared, at, self.alt).at
             }
             None => at,
         };
@@ -1073,7 +1103,7 @@ impl App {
         };
         // The drag shows the cross where the pointer is; it lands on a line or crossing on release.
         let shared = self.figure().is_some_and(|p| p.calibration.shared_origin);
-        let to = self.snapped_calibration(slot, shared, to).at;
+        let to = self.snapped_calibration(slot, shared, to, self.alt).at;
         let point = CalibrationPoint {
             px: to.0,
             py: to.1,
@@ -2762,6 +2792,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_can_redo(false);
         ui.set_cursor_info("".into());
         ui.set_loupe_visible(false);
+        ui.set_snap_visible(false);
         ui.set_has_dataset(false);
         ui.set_has_selection(false);
         ui.set_cal_can_apply(false);
@@ -2873,6 +2904,13 @@ fn push(ui: &AppWindow, app: &mut App) {
         &app.models.crosses,
         crosses(p, &tab.calibrate, tab.mode, &tab.drag),
     );
+    let preview = app.snap_preview();
+    ui.set_snap_visible(preview.is_some());
+    if let Some(snap) = preview {
+        ui.set_snap_x(snap.at.0 as f32);
+        ui.set_snap_y(snap.at.1 as f32);
+        ui.set_snap_crossing(snap.kind == SnapKind::Crossing);
+    }
 
     // Calibration panel: during a run the pending positions, else the Calibration's.
     let calibrating = tab.mode == state::Mode::Calibrate;
@@ -4299,9 +4337,11 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         })
     });
     let c = ctx.clone();
-    ui.on_canvas_moved(move |x, y| {
-        c.update(move |_, app| app.pointer_moved((f64::from(x), f64::from(y))))
+    ui.on_canvas_moved(move |x, y, alt| {
+        c.update(move |_, app| app.pointer_moved((f64::from(x), f64::from(y)), alt))
     });
+    let c = ctx.clone();
+    ui.on_canvas_alt_changed(move |alt| c.update(move |_, app| app.hover_alt = alt));
     let c = ctx.clone();
     ui.on_canvas_drag_end(move |button, x, y, alt| {
         c.update(move |ui, app| app.drag_end(ui, button, (f64::from(x), f64::from(y)), alt))
