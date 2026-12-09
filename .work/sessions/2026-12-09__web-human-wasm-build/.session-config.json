@@ -140,6 +140,30 @@
         "ticket": "03-session-extract",
         "commit": "7bfe6fc"
       }
+    },
+    {
+      "at": "2026-12-09T12:41:14.999Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-session-storage.md",
+        "03-implement/04-session-storage/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-session-storage"
+      }
+    },
+    {
+      "at": "2026-12-09T12:47:01.341Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-session-storage/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-session-storage",
+        "commit": "8a59ee3"
+      }
     }
   ],
   "current_phase": "ship",
