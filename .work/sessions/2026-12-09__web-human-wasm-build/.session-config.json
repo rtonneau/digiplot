@@ -188,6 +188,30 @@
         "ticket": "05-project-file-zip",
         "commit": "21f9438"
       }
+    },
+    {
+      "at": "2026-12-09T13:02:22.054Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-wasm-binding.md",
+        "03-implement/06-wasm-binding/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-wasm-binding"
+      }
+    },
+    {
+      "at": "2026-12-09T13:17:26.352Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-wasm-binding/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-wasm-binding",
+        "commit": "4341cad"
+      }
     }
   ],
   "current_phase": "ship",
