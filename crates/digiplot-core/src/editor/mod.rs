@@ -736,8 +736,14 @@ pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
         "Make a Project from the image on the clipboard",
         Command::Paste,
     ),
-    help("Click (Pick)", "Add a Point to the active Dataset"),
-    help("Right click on a Point (Pick)", "Remove the Point"),
+    help(
+        "Click (Pick)",
+        "Add a Point to the active Dataset (the other Datasets' Points are locked)",
+    ),
+    help(
+        "Right click on a Point (Pick)",
+        "Remove the Point (active Dataset only)",
+    ),
     help(
         "Click (Calibrate)",
         "Place the next Calibration point; it snaps to lines and crossings",
@@ -802,10 +808,31 @@ pub fn is_click(start: (f64, f64), end: (f64, f64)) -> bool {
     distance(start, end) <= CLICK_SLOP
 }
 
+/// The nearest Point of `datasets` within [`HIT_RADIUS`] times `scale` of the screen position
+/// `at`; of Points equally near, the later one (drawn on top).
+fn nearest_point(
+    figure: &Figure,
+    view: &View,
+    at: (f64, f64),
+    datasets: impl Iterator<Item = usize>,
+    scale: f64,
+) -> Option<(usize, usize)> {
+    let mut best: Option<((usize, usize), f64)> = None;
+    for d in datasets {
+        for (i, p) in figure.datasets[d].points.iter().enumerate() {
+            let dist = distance(view.image_to_screen(p.px, p.py), at);
+            if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
+                best = Some(((d, i), dist));
+            }
+        }
+    }
+    best.map(|(hit, _)| hit)
+}
+
 /// The Point under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the marker
 /// size factor): the nearest Point of the
 /// active Dataset if one is in reach, else the nearest of the others. Of Points equally near, the
-/// later one (drawn on top).
+/// later one (drawn on top). Navigate mode's hit test.
 pub fn hit_point(
     figure: &Figure,
     view: &View,
@@ -813,23 +840,30 @@ pub fn hit_point(
     active: Option<usize>,
     scale: f64,
 ) -> Option<(usize, usize)> {
-    let nearest = |datasets: &mut dyn Iterator<Item = usize>| {
-        let mut best: Option<((usize, usize), f64)> = None;
-        for d in datasets {
-            for (i, p) in figure.datasets[d].points.iter().enumerate() {
-                let dist = distance(view.image_to_screen(p.px, p.py), at);
-                if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
-                    best = Some(((d, i), dist));
-                }
-            }
-        }
-        best.map(|(hit, _)| hit)
-    };
     let n = figure.datasets.len();
     let active = active.filter(|a| *a < n);
-    active
-        .and_then(|a| nearest(&mut std::iter::once(a)))
-        .or_else(|| nearest(&mut (0..n).filter(|d| Some(*d) != active)))
+    hit_active_point(figure, view, at, active, scale).or_else(|| {
+        nearest_point(
+            figure,
+            view,
+            at,
+            (0..n).filter(|d| Some(*d) != active),
+            scale,
+        )
+    })
+}
+
+/// Like [`hit_point`], but only the active Dataset's Points: the others are locked. Pick mode's
+/// hit test, so a click near another Dataset's Point adds a Point instead of grabbing it.
+pub fn hit_active_point(
+    figure: &Figure,
+    view: &View,
+    at: (f64, f64),
+    active: Option<usize>,
+    scale: f64,
+) -> Option<(usize, usize)> {
+    let active = active.filter(|a| *a < figure.datasets.len())?;
+    nearest_point(figure, view, at, std::iter::once(active), scale)
 }
 
 /// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the
@@ -1007,8 +1041,9 @@ impl Drag {
                 },
                 Action::None,
             ),
+            // Only the active Dataset's Points can be grabbed; the others are locked.
             Mode::Pick => {
-                match hit_point(scene.figure, view, at, scene.active, scene.marker_scale) {
+                match hit_active_point(scene.figure, view, at, scene.active, scene.marker_scale) {
                     Some((dataset, point)) => {
                         let p = scene.figure.datasets[dataset].points[point];
                         (
@@ -1164,10 +1199,15 @@ impl Drag {
             }
             Drag::Pan { start, moved, .. } => {
                 match (scene.mode, button, moved) {
-                    // A right click on a Point (any Dataset) deletes it.
+                    // A right click on a Point of the active Dataset deletes it.
                     (Mode::Pick, BUTTON_RIGHT, false) => {
-                        match hit_point(scene.figure, view, start, scene.active, scene.marker_scale)
-                        {
+                        match hit_active_point(
+                            scene.figure,
+                            view,
+                            start,
+                            scene.active,
+                            scene.marker_scale,
+                        ) {
                             Some((dataset, point)) => Action::DeletePoint { dataset, point },
                             None => Action::None,
                         }
@@ -2882,6 +2922,56 @@ mod tests {
         assert_eq!(
             d.release(&scene(Mode::Pick, &v, &p), BUTTON_LEFT, at).1,
             Action::None
+        );
+    }
+
+    #[test]
+    fn pick_locks_the_points_of_other_datasets() {
+        let p = figure();
+        let mut v = view();
+        // B is active; A's second Point is far from B's.
+        fn s<'a>(v: &'a View, p: &'a Figure) -> Scene<'a> {
+            Scene {
+                active: Some(1),
+                ..scene(Mode::Pick, v, p)
+            }
+        }
+        let on_a = screen(&v, 200.0, 300.0);
+        assert_eq!(hit_active_point(&p, &v, on_a, Some(1), 1.0), None);
+        assert_eq!(hit_active_point(&p, &v, on_a, Some(0), 1.0), Some((0, 1)));
+        assert_eq!(hit_active_point(&p, &v, on_a, None, 1.0), None);
+
+        // A left click on it adds a Point to the active Dataset; nothing is selected.
+        let (d, action) = Drag::press(&s(&v, &p), false, BUTTON_LEFT, on_a);
+        assert_eq!((&d, action), (&Drag::Click { start: on_a }, Action::None));
+        match d.release(&s(&v, &p), BUTTON_LEFT, on_a).1 {
+            Action::AddPoint { at: (x, y) } => {
+                assert!((x - 200.0).abs() < 1e-9 && (y - 300.0).abs() < 1e-9)
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A left drag from it pans; it does not move the Point.
+        let (mut d, _) = Drag::press(&s(&v, &p), false, BUTTON_LEFT, on_a);
+        assert!(d.moved(&mut v, (on_a.0 + 10.0, on_a.1)));
+        assert_eq!(d.moving_point(), None);
+        let on_a = screen(&v, 200.0, 300.0);
+
+        // A right click on it deletes nothing.
+        let (d, _) = Drag::press(&s(&v, &p), true, BUTTON_RIGHT, on_a);
+        assert_eq!(d.release(&s(&v, &p), BUTTON_RIGHT, on_a).1, Action::None);
+
+        // Navigate still selects it (and so makes A active).
+        let n = Scene {
+            active: Some(1),
+            ..scene(Mode::Navigate, &v, &p)
+        };
+        assert_eq!(
+            Drag::press(&n, false, BUTTON_LEFT, on_a).1,
+            Action::SelectPoint {
+                dataset: 0,
+                point: 1
+            }
         );
     }
 
