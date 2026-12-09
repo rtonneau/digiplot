@@ -116,6 +116,30 @@
         "ticket": "02-editor-into-core",
         "commit": "f5f62a4"
       }
+    },
+    {
+      "at": "2026-12-09T12:21:40.745Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-session-extract.md",
+        "03-implement/03-session-extract/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-session-extract"
+      }
+    },
+    {
+      "at": "2026-12-09T12:41:12.160Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-session-extract/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-session-extract",
+        "commit": "7bfe6fc"
+      }
     }
   ],
   "current_phase": "ship",
