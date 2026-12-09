@@ -55,6 +55,14 @@ _Avoid_: anchor, reference point
 The four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of their four typed values; until Apply the placed positions are pending and not in the Project.
 _Avoid_: calibration wizard, calibration sequence
 
+**Snap**:
+Moving a Calibration click (or a dragged Calibration cross) onto the centre of the nearest horizontal or vertical line in the image (tick, gridline, axis or frame line), or onto the crossing of two such lines when one is near; on by default, a View toolbar toggle, Alt held places freely.
+_Avoid_: magnet, auto-place, tick snap (the narrower axis-only snap it replaces)
+
+**Export folder**:
+The folder last chosen in a tab by Export all… or Export to…, which Open export folder opens; Export JSON, CSV and Overlay always write into the Figure's own folder instead.
+_Avoid_: output folder, destination (except inside the Export to… dialog)
+
 **Recent Projects**:
 The ten Project folders opened or created most recently, newest first, kept per user with the Settings, outside every Project.
 _Avoid_: history (that is undo/redo), MRU
