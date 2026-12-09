@@ -284,6 +284,30 @@
         "ticket": "09-web-autotrace-zones",
         "commit": "8bd9e8f"
       }
+    },
+    {
+      "at": "2026-12-09T14:10:20.358Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/10-web-figures-export-projectfile.md",
+        "03-implement/10-web-figures-export-projectfile/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "10-web-figures-export-projectfile"
+      }
+    },
+    {
+      "at": "2026-12-09T14:24:07.710Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/10-web-figures-export-projectfile/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "10-web-figures-export-projectfile",
+        "commit": "e984d30"
+      }
     }
   ],
   "current_phase": "ship",
