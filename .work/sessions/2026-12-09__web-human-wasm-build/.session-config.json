@@ -68,6 +68,30 @@
       "detail": {
         "tickets": 11
       }
+    },
+    {
+      "at": "2026-12-09T12:07:17.461Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-features-wasm.md",
+        "03-implement/01-core-features-wasm/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-features-wasm"
+      }
+    },
+    {
+      "at": "2026-12-09T12:17:44.308Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-features-wasm/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-features-wasm",
+        "commit": "4224462"
+      }
     }
   ],
   "current_phase": "ship",
@@ -76,5 +100,6 @@
     "base_branch": "main",
     "branch_created_at": "2026-12-09T12:07:11.054Z",
     "pr_url": null
-  }
+  },
+  "ship_mode": "delegate"
 }
