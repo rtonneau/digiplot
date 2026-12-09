@@ -75,6 +75,29 @@ impl MemoryStorage {
         self.bytes.files.insert(figure.image_key(), image);
     }
 
+    /// True while the files are a format-1 Project, whose one image sits at the top of the
+    /// folder (`image_file`) until a write migrates it into its Figure's folder.
+    fn is_format_1(&self) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&self.bytes.project_json)
+            .ok()
+            .and_then(|v| v.get("format_version")?.as_u64())
+            == Some(1)
+    }
+
+    /// The key the image copy of `figure` is under: its Figure's folder, or for a format-1
+    /// Project the top-level `image_file` (as a folder is read).
+    fn image_key_of(&self, figure: &Figure) -> String {
+        let key = figure.image_key();
+        if !self.bytes.files.contains_key(&key)
+            && self.is_format_1()
+            && self.bytes.files.contains_key(&figure.image_file)
+        {
+            figure.image_file.clone()
+        } else {
+            key
+        }
+    }
+
     /// Lose the image copy of `figure`.
     pub fn remove_image(&mut self, figure: &Figure) {
         self.bytes.files.remove(&figure.image_key());
@@ -85,12 +108,12 @@ impl Storage for MemoryStorage {
     fn image_stamp(&self, figure: &Figure) -> ImageStamp {
         self.bytes
             .files
-            .get(&figure.image_key())
+            .get(&self.image_key_of(figure))
             .map(|image| (image.len() as u64, None))
     }
 
     fn read_image(&self, figure: &Figure) -> Result<Vec<u8>, IoError> {
-        let key = figure.image_key();
+        let key = self.image_key_of(figure);
         self.bytes
             .files
             .get(&key)
@@ -100,6 +123,18 @@ impl Storage for MemoryStorage {
 
     fn write_project(&mut self, project: &Project) -> Result<(), IoError> {
         let written = project.to_bytes()?;
+        // A format-1 Project is migrated by the write: its image moves into its Figure's folder.
+        let moves: Vec<(String, String)> = project
+            .figures
+            .iter()
+            .map(|figure| (self.image_key_of(figure), figure.image_key()))
+            .filter(|(from, to)| from != to)
+            .collect();
+        for (from, to) in moves {
+            if let Some(image) = self.bytes.files.remove(&from) {
+                self.bytes.files.insert(to, image);
+            }
+        }
         let listed: Vec<String> = project
             .figures
             .iter()

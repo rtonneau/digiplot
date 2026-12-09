@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 
 use digiplot_core::editor::session::{ImageStamp, Resynced, Session as EditorSession, StepOutcome};
 use digiplot_core::editor::storage::Storage;
-use digiplot_core::{Figure, IoError, Moved, Project, ProjectFile, RgbaImage, StepReport};
+use digiplot_core::project_file::{FILE_SUFFIX, project_file_stem};
+use digiplot_core::{
+    Figure, IoError, Moved, Project, ProjectBytes, ProjectFile, RgbaImage, StepReport,
+};
 
 use crate::settings::is_under;
 use crate::state::{Calibrate, Drag, Mode, Selection};
@@ -789,6 +792,62 @@ pub fn open_project(
     Ok((file, project))
 }
 
+/// Open a Project file (`<name>.digiplot.zip`, see `digiplot_core::project_file`) as a new Project
+/// folder `<name>.digiplot` in `parent` (`<name>-2`... when taken), opened like [`open_project`].
+/// The Project is read and checked in memory first, so a file that is not a Project, or is
+/// refused by the limits, writes nothing; a folder that cannot be opened after it was written is
+/// removed again. Returns the Project file's name for the Project too (`<name>`).
+pub fn open_project_zip(
+    zip: &Path,
+    parent: &Path,
+    drafts: Option<&Path>,
+) -> Result<(ProjectFile, Project), IoError> {
+    let bytes = ProjectBytes::from_zip(&std::fs::read(zip)?)?;
+    bytes.open()?;
+    let name = project_file_stem(zip).unwrap_or_else(|| "project".to_string());
+    let folder = bytes.write_new_folder(&name, parent)?;
+    open_project(&folder, drafts).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&folder);
+    })
+}
+
+/// Save as Project file: write the Project folder `folder` as the Project file `target`
+/// (`<name>.digiplot.zip`, the folder's contents under `<name>.digiplot/`, `name` from `target`).
+/// The file is written whole beside `target` and renamed over it, so an existing file is never
+/// left half written.
+pub fn save_project_zip(folder: &Path, target: &Path) -> Result<(), IoError> {
+    let name = project_file_stem(target)
+        .ok_or_else(|| IoError::ZipUnsafePath(target.display().to_string()))?;
+    let zip = ProjectBytes::from_folder(folder)?.to_zip(&name)?;
+    let temp = target.with_extension("zip.part");
+    std::fs::write(&temp, zip)?;
+    std::fs::rename(&temp, target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })?;
+    Ok(())
+}
+
+/// The Project file and the Project name for what the user typed in the Save as Project file
+/// dialog: the ending `.digiplot.zip` is added when it is missing (whatever its case is, and not
+/// replacing another extension: `Fig 2.1` is `Fig 2.1.digiplot.zip`; a bare `.zip` or
+/// `.digiplot` is completed). `None` if the path has no usable name.
+pub fn project_zip_target(chosen: &Path) -> Option<(PathBuf, String)> {
+    let file = chosen.file_name()?.to_str()?;
+    let lower = file.to_ascii_lowercase();
+    let stem = [".digiplot.zip", ".zip", ".digiplot"]
+        .iter()
+        .find(|suffix| lower.ends_with(**suffix))
+        .map_or(file, |suffix| &file[..file.len() - suffix.len()])
+        .trim();
+    if stem.is_empty() {
+        return None;
+    }
+    Some((
+        chosen.with_file_name(format!("{stem}{FILE_SUFFIX}")),
+        stem.to_string(),
+    ))
+}
+
 /// What closing a tab asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseAsk {
@@ -942,6 +1001,153 @@ mod tests {
         assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-a")));
         tabs.activate(1);
         assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-b")));
+    }
+
+    /// A Project folder `name.digiplot` made in `parent`, with a Dataset added and saved.
+    fn saved_project(parent: &Path, name: &str) -> PathBuf {
+        let mut session = project(parent, name);
+        make_dirty(&mut session);
+        session.save().unwrap();
+        session.folder().to_path_buf()
+    }
+
+    #[test]
+    fn save_as_project_file_then_open_gives_the_same_project_in_a_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = saved_project(dir.path(), "study");
+        let target = dir.path().join("out").join("study.digiplot.zip");
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        save_project_zip(&folder, &target).unwrap();
+        assert!(target.is_file());
+        assert!(!target.with_extension("zip.part").exists());
+
+        // The zip holds the folder's contents under `study.digiplot/`.
+        let read = ProjectBytes::from_zip(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(read, ProjectBytes::from_folder(&folder).unwrap());
+
+        let drafts = dir.path().join("drafts");
+        let (file, opened) = open_project_zip(&target, &drafts, Some(&drafts)).unwrap();
+        assert_eq!(file.folder(), drafts.join("study.digiplot"));
+        assert_eq!(opened, Project::open(&folder).unwrap());
+        assert_eq!(opened.figures[0].datasets[0].name, "OH");
+        // It opens as a Draft session with its image.
+        let session = Session::new(file, opened).unwrap();
+        assert_eq!(session.image.dimensions(), (8, 6));
+        assert!(!session.is_dirty());
+
+        // Opened again, the name is taken: the next Draft is numbered.
+        let (second, _) = open_project_zip(&target, &drafts, Some(&drafts)).unwrap();
+        assert_eq!(second.folder(), drafts.join("study-2.digiplot"));
+    }
+
+    #[test]
+    fn saving_over_a_project_file_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = saved_project(dir.path(), "study");
+        let target = dir.path().join("study.digiplot.zip");
+        std::fs::write(&target, b"old").unwrap();
+        save_project_zip(&folder, &target).unwrap();
+        assert!(ProjectBytes::from_zip(&std::fs::read(&target).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_hand_zipped_folder_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = saved_project(dir.path(), "study");
+        // The unwrapped layout: the folder's files at the root of the zip.
+        let bytes = ProjectBytes::from_folder(&folder).unwrap();
+        let wrapped = bytes.to_zip("anything").unwrap();
+        let mut archive = zip_entries(&wrapped);
+        for (name, _) in &mut archive {
+            *name = name.split_once('/').unwrap().1.to_string();
+        }
+        let zip = dir.path().join("hand.digiplot.zip");
+        std::fs::write(&zip, zip_from(&archive)).unwrap();
+        let (file, opened) = open_project_zip(&zip, &dir.path().join("d"), None).unwrap();
+        assert_eq!(file.folder(), dir.path().join("d").join("hand.digiplot"));
+        assert_eq!(opened, Project::open(&folder).unwrap());
+    }
+
+    fn zip_entries(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+        (0..archive.len())
+            .map(|i| {
+                let mut entry = archive.by_index(i).unwrap();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (entry.name().unwrap().into_owned(), bytes)
+            })
+            .collect()
+    }
+
+    fn zip_from(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_bad_project_file_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let drafts = dir.path().join("drafts");
+        let nothing_written =
+            || !drafts.exists() || std::fs::read_dir(&drafts).unwrap().count() == 0;
+
+        let not_zip = dir.path().join("a.digiplot.zip");
+        std::fs::write(&not_zip, b"nope").unwrap();
+        assert!(matches!(
+            open_project_zip(&not_zip, &drafts, None),
+            Err(IoError::BadZip(_))
+        ));
+
+        let unsafe_zip = dir.path().join("b.digiplot.zip");
+        std::fs::write(
+            &unsafe_zip,
+            zip_from(&[("../project.json".to_string(), b"{}".to_vec())]),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_project_zip(&unsafe_zip, &drafts, None),
+            Err(IoError::ZipUnsafePath(_))
+        ));
+
+        // A zip with a project.json that is not a Project: read in memory first, nothing written.
+        let bad = dir.path().join("c.digiplot.zip");
+        std::fs::write(
+            &bad,
+            zip_from(&[("project.json".to_string(), b"{}".to_vec())]),
+        )
+        .unwrap();
+        assert!(open_project_zip(&bad, &drafts, None).is_err());
+
+        let gone = dir.path().join("gone.digiplot.zip");
+        assert!(matches!(
+            open_project_zip(&gone, &drafts, None),
+            Err(IoError::Io(_))
+        ));
+        assert!(nothing_written());
+    }
+
+    #[test]
+    fn the_save_dialog_name_of_a_project_file_gets_its_ending() {
+        let target = |s: &str| project_zip_target(Path::new(s));
+        let ok = |p: &str, n: &str| Some((PathBuf::from(p), n.to_string()));
+        assert_eq!(
+            target("d/Fig.digiplot.zip"),
+            ok("d/Fig.digiplot.zip", "Fig")
+        );
+        assert_eq!(target("d/Fig"), ok("d/Fig.digiplot.zip", "Fig"));
+        assert_eq!(target("d/Fig.zip"), ok("d/Fig.digiplot.zip", "Fig"));
+        assert_eq!(target("d/Fig.DIGIPLOT"), ok("d/Fig.digiplot.zip", "Fig"));
+        assert_eq!(target("d/Fig 2.1"), ok("d/Fig 2.1.digiplot.zip", "Fig 2.1"));
+        assert_eq!(target("d/.zip"), None);
+        assert_eq!(target("d/ .digiplot.zip"), None);
     }
 
     fn titles(tabs: &Tabs) -> Vec<String> {

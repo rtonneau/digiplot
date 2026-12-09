@@ -109,6 +109,21 @@ pub enum IoError {
     /// a Figure that was removed, and an undo then brought the Figure back): the folder would no
     /// longer open, so nothing was written.
     FigureWithoutImage(String),
+    /// A Project file (zip) is not a readable zip archive.
+    BadZip(String),
+    /// A Project file holds an entry whose name is absolute, climbs out with `..`, or is not a
+    /// usable path (reading refuses the whole file).
+    ZipUnsafePath(String),
+    /// A Project file holds two entries of the same name.
+    ZipDuplicateEntry(String),
+    /// A Project file has no `project.json` (at the top, or in its one top-level folder).
+    ZipNoProjectFile,
+    /// A Project file holds more entries than a Project needs (the limit is given).
+    ZipTooManyEntries(usize),
+    /// A Project file holds an entry that is larger than the limit (in bytes) once unzipped.
+    ZipEntryTooLarge(String, u64),
+    /// A Project file is larger than the limit (in bytes) once unzipped (a zip bomb).
+    ZipTooLarge(u64),
 }
 
 impl fmt::Display for IoError {
@@ -175,6 +190,30 @@ impl fmt::Display for IoError {
                 "the figure `{s}` has no image copy in its folder (a save deleted the folder of \
                  the removed figure), so nothing was saved. Remove the figure again, or add its \
                  image back as a new figure"
+            ),
+            Self::BadZip(e) => write!(f, "not a readable Project file (zip): {e}"),
+            Self::ZipUnsafePath(n) => write!(
+                f,
+                "the Project file holds an entry `{n}` with an absolute or `..` path: refused"
+            ),
+            Self::ZipDuplicateEntry(n) => {
+                write!(f, "the Project file holds the entry `{n}` twice: refused")
+            }
+            Self::ZipNoProjectFile => write!(
+                f,
+                "the Project file has no {PROJECT_FILE}, at its top or in its one top-level \
+                 folder: not a digiplot project"
+            ),
+            Self::ZipTooManyEntries(max) => {
+                write!(f, "the Project file holds more than {max} entries: refused")
+            }
+            Self::ZipEntryTooLarge(n, max) => write!(
+                f,
+                "the entry `{n}` of the Project file is larger than {max} bytes unzipped: refused"
+            ),
+            Self::ZipTooLarge(max) => write!(
+                f,
+                "the Project file is larger than {max} bytes unzipped: refused"
             ),
         }
     }
@@ -396,7 +435,7 @@ fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Run `create` with `base`, then `base-2`, `base-3`... until one does not fail with
 /// [`IoError::FolderExists`] (at most [`MAX_PASTED_SUFFIX`] names; then that error is returned).
 /// Any other error stops at once.
-fn first_free_name<T>(
+pub(crate) fn first_free_name<T>(
     base: &str,
     mut create: impl FnMut(&str) -> Result<T, IoError>,
 ) -> Result<T, IoError> {
@@ -448,6 +487,9 @@ pub enum Dropped {
     /// A Project folder (`<name>.digiplot`, or any folder holding a `project.json`), also when it
     /// was its `project.json` that was dropped.
     Project(PathBuf),
+    /// A Project file (`<name>.digiplot.zip`, see [`crate::project_file`]): it is unzipped to a
+    /// new Project folder.
+    ProjectFile(PathBuf),
     /// Anything else.
     Unsupported(PathBuf),
 }
@@ -467,6 +509,9 @@ pub fn classify_dropped(path: &Path) -> Dropped {
         } else {
             Dropped::Unsupported(path.to_path_buf())
         };
+    }
+    if path.is_file() && crate::project_file::is_project_file_name(path) {
+        return Dropped::ProjectFile(path.to_path_buf());
     }
     let is_project_file = path
         .file_name()

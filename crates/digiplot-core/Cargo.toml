@@ -26,5 +26,9 @@ font8x8 = "0.3.1"
 # The Agent view's PNG travels as base64 text in the Control port's JSON lines.
 base64 = { version = "0.22", optional = true }
 
+# The Project file (`project_file.rs`): zip with pure-Rust deflate, see the workspace Cargo.toml.
+zip.workspace = true
+flate2.workspace = true
+
 [dev-dependencies]
 tempfile = "3"

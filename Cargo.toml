@@ -19,3 +19,7 @@ digiplot-core = { path = "crates/digiplot-core", default-features = false }
 slint = "~1.19"
 slint-build = "~1.19"
 rfd = "0.18"
+# The Project file (`.digiplot.zip`): pure-Rust deflate only (flate2's miniz_oxide backend), no C
+# code, so digiplot-core still builds for wasm32-unknown-unknown.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

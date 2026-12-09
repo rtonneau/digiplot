@@ -35,6 +35,7 @@ pub mod metadata;
 pub mod ops;
 pub mod overlay;
 pub mod project;
+pub mod project_file;
 pub mod snap;
 pub mod trace;
 

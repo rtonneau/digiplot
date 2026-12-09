@@ -1295,6 +1295,7 @@ impl App {
                     file.new_figure_from_file(project, &image)
                 }),
                 Dropped::Project(_) => Err("a Project folder is not an image".into()),
+                Dropped::ProjectFile(_) => Err("a Project file is not an image".into()),
                 Dropped::Unsupported(_) => Err("not a PNG or JPEG image".into()),
             };
             match result {
@@ -3404,6 +3405,18 @@ impl Ctx {
         for dropped in paths.iter().map(|p| classify_dropped(p)) {
             let (name, outcome) = match dropped {
                 Dropped::Project(folder) => (file_name(&folder), self.try_open_folder(folder)),
+                Dropped::ProjectFile(zip) => {
+                    let Some((parent, verb)) = parent
+                        .get_or_insert_with(|| self.new_project_parent(zip.parent()))
+                        .clone()
+                    else {
+                        continue;
+                    };
+                    (
+                        file_name(&zip),
+                        self.try_open_project_file(&zip, &parent, verb),
+                    )
+                }
                 Dropped::Image(image) => {
                     let Some((parent, verb)) = parent
                         .get_or_insert_with(|| self.new_project_parent(image.parent()))
@@ -3424,7 +3437,7 @@ impl Ctx {
                     file_name(&path),
                     Err(Failed::new(
                         String::new(),
-                        "not a PNG or JPEG image, nor a Project folder",
+                        "not a PNG or JPEG image, nor a Project folder or Project file",
                     )),
                 ),
             };
@@ -3623,6 +3636,109 @@ impl Ctx {
             .pick_folder()
         {
             self.open_folder(folder);
+        }
+    }
+
+    /// Open Project file…: pick a `<name>.digiplot.zip`; it is unzipped to a new Draft.
+    fn open_project_file(&self) {
+        self.commit_fields();
+        let Some(zip) = self
+            .file_dialog("Open a Project file (<name>.digiplot.zip)")
+            .add_filter("digiplot Project file", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some((parent, verb)) = self.new_project_parent(zip.parent()) else {
+            return;
+        };
+        self.report(self.try_open_project_file(&zip, &parent, verb));
+    }
+
+    /// Unzip a Project file into a new Project folder in `parent` and open it in a tab (see
+    /// [`tabs::open_project_zip`]).
+    fn try_open_project_file(
+        &self,
+        zip: &Path,
+        parent: &Path,
+        verb: &'static str,
+    ) -> Result<(), Failed> {
+        let drafts = self.app.borrow().drafts_dir();
+        match tabs::open_project_zip(zip, parent, drafts.as_deref()) {
+            Ok((file, project)) => self.try_load(file, project, verb),
+            Err(e) => Err(Failed::new(format!("Could not open {}", zip.display()), e)),
+        }
+    }
+
+    /// Save as Project file…: write the active Project as a `<name>.digiplot.zip` (see
+    /// [`tabs::save_project_zip`]). Unsaved changes are saved first (a Draft asks for its name
+    /// and place then), as the file holds the folder as it is on disk.
+    fn save_project_file(&self) {
+        self.commit_fields();
+        let (id, dirty) = {
+            let app = self.app.borrow();
+            let tab = app.tab();
+            match tab.session.as_ref() {
+                Some(session) => (tab.id, session.is_dirty()),
+                None => {
+                    drop(app);
+                    self.update(|_, app| app.error("Open a Project first."));
+                    return;
+                }
+            }
+        };
+        if dirty && !self.save_tab(id) {
+            return;
+        }
+        let Some((folder, name)) =
+            self.app
+                .borrow()
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| {
+                    t.session
+                        .as_ref()
+                        .map(|s| (s.folder().to_path_buf(), s.project().name.clone()))
+                })
+        else {
+            return;
+        };
+        let start = self
+            .app
+            .borrow()
+            .settings
+            .default_folder
+            .clone()
+            .filter(|dir| dir.is_dir())
+            .or_else(|| folder.parent().map(Path::to_path_buf));
+        let mut dialog = self
+            .file_dialog("Save as Project file")
+            .add_filter("digiplot Project file", &["zip"])
+            .set_file_name(format!(
+                "{name}{}",
+                digiplot_core::project_file::FILE_SUFFIX
+            ));
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(chosen) = dialog.save_file() else {
+            return;
+        };
+        let Some((target, _)) = tabs::project_zip_target(&chosen) else {
+            self.update(|_, app| app.error("Not saved: that is not a name for a Project file."));
+            return;
+        };
+        match tabs::save_project_zip(&folder, &target) {
+            Ok(()) => self.update(move |_, app| {
+                app.info(format!("Saved the Project file {}.", target.display()))
+            }),
+            Err(e) => self.update(move |_, app| {
+                app.error(format!(
+                    "Could not write the Project file {}: {e}",
+                    target.display()
+                ))
+            }),
         }
     }
 
@@ -4238,6 +4354,10 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_open_image(move || c.open_image());
     let c = ctx.clone();
     ui.on_open_project(move || c.open_project());
+    let c = ctx.clone();
+    ui.on_open_project_file(move || c.open_project_file());
+    let c = ctx.clone();
+    ui.on_save_project_file(move || c.save_project_file());
     let c = ctx.clone();
     ui.on_paste_image(move || c.paste_image());
     let c = ctx.clone();
