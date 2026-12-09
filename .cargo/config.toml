@@ -1,0 +1,4 @@
+# Link the C runtime statically on Windows MSVC, so digiplot.exe runs on a colleague's PC without
+# the Visual C++ redistributable (ADR 0010, .work/adr/0010-windows-portable-zip.md).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
