@@ -13,3 +13,5 @@ declare module "node:path" {
 declare module "node:zlib" {
   export function inflateRawSync(data: Uint8Array): Uint8Array;
 }
+// The Playwright configs read CI from the environment.
+declare const process: { env: Record<string, string | undefined> };

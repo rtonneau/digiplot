@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      perf:
+        description: "Also run the Auto-trace timing report (perf project)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with the `wasm-bindgen` version in Cargo.lock and crates/digiplot-wasm/Cargo.toml.
+  WASM_BINDGEN_VERSION: "0.2.130"
+  CARGO_ABOUT_VERSION: "0.9.3"
+
+jobs:
+  workflows:
+    name: Lint workflows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: actionlint
+        uses: docker://rhysd/actionlint:1.7.7
+        with:
+          args: -color
+
+  desktop:
+    name: Workspace (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Core without default features (native)
+        run: cargo test -p digiplot-core --no-default-features
+      - name: Core without default features (wasm32)
+        run: |
+          cargo build -p digiplot-core --no-default-features --target wasm32-unknown-unknown
+          cargo clippy -p digiplot-core --no-default-features --target wasm32-unknown-unknown -- -D warnings
+      - name: Web binding (wasm32)
+        run: cargo clippy -p digiplot-wasm --target wasm32-unknown-unknown -- -D warnings
+
+  web:
+    name: Web (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: rustup target add wasm32-unknown-unknown
+      - name: Cache cargo tools
+        id: tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo-tools
+          key: cargo-tools-${{ runner.os }}-wbg${{ env.WASM_BINDGEN_VERSION }}-about${{ env.CARGO_ABOUT_VERSION }}
+      - name: Install wasm-bindgen-cli and cargo-about (pinned)
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked --root ~/.cargo-tools
+          cargo install cargo-about --version "$CARGO_ABOUT_VERSION" --locked --features cli --root ~/.cargo-tools
+      - run: echo "$HOME/.cargo-tools/bin" >> "$GITHUB_PATH"
+      - name: wasm-bindgen matches Cargo.lock
+        run: |
+          locked=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          echo "Cargo.lock: $locked; CLI: $WASM_BINDGEN_VERSION"
+          test "$locked" = "$WASM_BINDGEN_VERSION"
+          wasm-bindgen --version | grep -F "$WASM_BINDGEN_VERSION"
+      - name: Build the binding (web/pkg)
+        run: bash scripts/build-wasm.sh
+      - name: Node binding test
+        run: node --test crates/digiplot-wasm/tests-node/
+      - name: npm ci
+        working-directory: web
+        run: npm ci
+      - name: Licence lists
+        working-directory: web
+        run: npm run licences
+      - name: Build
+        working-directory: web
+        run: npm run build
+      - name: Vitest
+        working-directory: web
+        run: npm test
+      - name: Production build smoke check (vite preview)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          npm run e2e:prod
+      - name: Playwright browsers
+        working-directory: web
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: Playwright (chromium, firefox, webkit)
+        working-directory: web
+        env:
+          CI: "true"
+        run: npx playwright test --project=chromium --project=firefox --project=webkit
+      - name: Upload Playwright results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: web/test-results/
+          if-no-files-found: ignore
+
+  perf:
+    name: Auto-trace timing (report only)
+    if: github.event_name == 'workflow_dispatch' && inputs.perf
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked
+      - run: bash scripts/build-wasm.sh
+      - working-directory: web
+        run: npm ci
+      - working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Perf project (a runner is not the machine the baseline was taken on)
+        working-directory: web
+        run: npx playwright test --project=perf --no-deps || true

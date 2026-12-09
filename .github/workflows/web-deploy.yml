@@ -1,0 +1,108 @@
+name: Web deploy
+
+# Builds web/dist and deploys it to Vercel with the CLI (no Git connection on the Vercel side):
+# a preview on a same-repo pull request, production on main. Without the Vercel secrets (a fork
+# pull request, or before the project is set up) it skips with a notice instead of failing.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: web-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WASM_BINDGEN_VERSION: "0.2.130"
+  CARGO_ABOUT_VERSION: "0.9.3"
+  VERCEL_CLI_VERSION: "68.9.0"
+
+jobs:
+  deploy:
+    name: Deploy to Vercel
+    runs-on: ubuntu-latest
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    steps:
+      - name: Check the Vercel secrets
+        id: gate
+        run: |
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "::notice title=Vercel deploy skipped::VERCEL_TOKEN, VERCEL_ORG_ID or VERCEL_PROJECT_ID is not available (fork pull request, or the secrets are not set)."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.gate.outputs.run == 'true'
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Cache cargo tools
+        if: steps.gate.outputs.run == 'true'
+        id: tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo-tools
+          key: cargo-tools-${{ runner.os }}-wbg${{ env.WASM_BINDGEN_VERSION }}-about${{ env.CARGO_ABOUT_VERSION }}
+      - name: Install wasm-bindgen-cli and cargo-about (pinned)
+        if: steps.gate.outputs.run == 'true' && steps.tools.outputs.cache-hit != 'true'
+        run: |
+          cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked --root ~/.cargo-tools
+          cargo install cargo-about --version "$CARGO_ABOUT_VERSION" --locked --features cli --root ~/.cargo-tools
+      - name: Build web/dist
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          echo "$HOME/.cargo-tools/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo-tools/bin:$PATH"
+          rustup target add wasm32-unknown-unknown
+          bash scripts/build-wasm.sh
+          cd web
+          npm ci
+          npm run licences
+          npm run build
+      - name: Install the Vercel CLI
+        if: steps.gate.outputs.run == 'true'
+        run: npm install --global "vercel@${VERCEL_CLI_VERSION}"
+      - name: Pull Vercel settings
+        if: steps.gate.outputs.run == 'true'
+        run: vercel pull --yes --environment="${{ github.event_name == 'push' && 'production' || 'preview' }}" --token="$VERCEL_TOKEN"
+      - name: Build the Vercel output
+        if: steps.gate.outputs.run == 'true'
+        run: vercel build ${{ github.event_name == 'push' && '--prod' || '' }} --token="$VERCEL_TOKEN"
+      - name: Deploy
+        if: steps.gate.outputs.run == 'true'
+        id: deploy
+        run: |
+          url=$(vercel deploy --prebuilt ${{ github.event_name == 'push' && '--prod' || '' }} --token="$VERCEL_TOKEN")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Deployed: $url" >> "$GITHUB_STEP_SUMMARY"
+      - name: Comment the preview on the pull request
+        if: steps.gate.outputs.run == 'true' && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          DEPLOY_URL: ${{ steps.deploy.outputs.url }}
+        with:
+          script: |
+            const marker = "<!-- digiplot-web-preview -->";
+            const body = `${marker}\nWeb preview: ${process.env.DEPLOY_URL}\n\nCommit ${context.sha.slice(0, 7)}.`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const mine = comments.find((c) => c.body && c.body.startsWith(marker));
+            if (mine) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }

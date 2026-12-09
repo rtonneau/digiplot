@@ -109,6 +109,8 @@ digiplot-mcp --connect 7994           # ...and the server that drives it
 
 Modes, tools and the agent workflow are in [docs/mcp.md](docs/mcp.md).
 
+The same editor runs in the browser: [docs/web.md](docs/web.md).
+
 ## Workspace
 
 | Crate | Role |
