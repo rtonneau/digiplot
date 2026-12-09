@@ -71,6 +71,30 @@
       "detail": {
         "tickets": 4
       }
+    },
+    {
+      "at": "2026-12-09T15:23:03.991Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-point-snap.md",
+        "03-implement/01-core-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-point-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T15:28:51.029Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-point-snap",
+        "commit": "88fe444"
+      }
     }
   ],
   "git": {
@@ -80,5 +104,6 @@
     "pr_url": null,
     "worktree_path": "C:\\DEV\\RUST\\digiplot-worktrees\\2026-12-09__extend-snapping-to-datapoint-markers"
   },
-  "current_phase": "ship"
+  "current_phase": "ship",
+  "ship_mode": "delegate"
 }
