@@ -5,7 +5,8 @@
 ## Local Test Result
 
 - `cargo build --release --locked -p digiplot`: Finished release (2m 19s).
-- `dumpbin /dependents targetelease\digiplot.exe`: system DLLs only (kernel32, user32, gdi32, opengl32, dwrite, ...); no VCRUNTIME140.dll, no api-ms-win-crt-*.
+- `dumpbin /dependents target
+elease\digiplot.exe`: system DLLs only (kernel32, user32, gdi32, opengl32, dwrite, ...); no VCRUNTIME140.dll, no api-ms-win-crt-*.
 - `cargo about generate --locked --target x86_64-pc-windows-msvc -c about.toml -m crates/digiplot/Cargo.toml about.hbs -o .scratch/tests/.../01-third-party.html`: 230 KB HTML; Slint Royalty-free 2.0 section present; MIT 219, Unicode-3.0 26, Apache-2.0 12, BSD-3 2, BSL-1.0 2, Zlib 2, BSD-2 1, ISC 1; no "GPL" anywhere. Only output: 12 expected `LicenseRef-Slint-Royalty-free-2.0 has no license file` warnings.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`: clean. `cargo test`: 200 + 367 + 1 + 28 + 6 passed, 0 failed.
 

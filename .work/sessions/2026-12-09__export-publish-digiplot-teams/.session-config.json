@@ -84,6 +84,30 @@
         "ticket": "01-static-crt-and-licences",
         "commit": "8a651dc"
       }
+    },
+    {
+      "at": "2026-12-09T10:54:54.096Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-package-script.md",
+        "03-implement/02-package-script/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-package-script"
+      }
+    },
+    {
+      "at": "2026-12-09T10:57:36.432Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-package-script/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-package-script",
+        "commit": "cc72f0e"
+      }
     }
   ],
   "current_phase": "ship",
