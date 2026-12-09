@@ -1,6 +1,9 @@
 # Rust build output
 /target/
 
+# Windows Package output (scripts/package-windows.ps1)
+/dist/
+
 # Scratch and local agent state
 .scratch/
 .claude/settings.local.json

@@ -1,0 +1,74 @@
+﻿digiplot – LISEZ-MOI / START HERE
+==================================
+
+(English below)
+
+FRANÇAIS
+--------
+
+digiplot lit les valeurs d'un graphique à partir d'une image : vous calibrez ses axes,
+vous pointez les points de chaque courbe, puis vous exportez les données.
+
+Installation (aucune installation réelle n'est nécessaire)
+1. Téléchargez le fichier ZIP depuis Teams.
+2. Clic droit sur le ZIP > « Extraire tout… », vers un dossier de votre PC
+   (par exemple Documents\digiplot). Ne lancez pas le programme depuis l'intérieur du ZIP
+   ni depuis le dossier Teams/OneDrive synchronisé.
+3. Double-cliquez sur digiplot.exe.
+
+Au premier lancement, Windows peut afficher « Windows a protégé votre ordinateur »
+(SmartScreen), car digiplot n'est pas signé numériquement. Cliquez sur
+« Informations complémentaires », puis sur « Exécuter quand même ».
+
+Premiers pas
+1. File > Open image… : choisissez une image PNG ou JPEG du graphique.
+2. Calibrate : cliquez quatre fois sur l'image pour placer X1, X2, Y1 et Y2 (des graduations
+   connues sur les axes), tapez leurs quatre valeurs dans le panneau Calibration, puis Apply.
+   Cochez x log10 / y log10 pour un axe logarithmique.
+3. Pick : chaque clic ajoute un point à la série active (un Dataset par courbe).
+   Trace peut aussi suivre une courbe d'après sa couleur.
+4. Panneau Export > Export to… : cochez CSV, choisissez le dossier et le nom, puis exportez.
+
+Help > Shortcuts liste les raccourcis. Help > Report a bug ouvre un rapport de bug
+(compte GitHub nécessaire) ; sinon, prévenez Romain Tonneau.
+
+Pour mettre à jour : supprimez l'ancien dossier et extrayez le nouveau ZIP.
+Vos projets et réglages ne sont pas dans ce dossier et sont conservés.
+
+Licences : LICENSE-MIT, LICENSE-APACHE (digiplot) et THIRD-PARTY-LICENSES.html
+(composants utilisés), dans ce dossier.
+
+
+ENGLISH
+-------
+
+digiplot reads the numbers off a plot image: you calibrate its axes, pick the points of
+each curve, and export the data.
+
+Setup (nothing to install)
+1. Download the ZIP file from Teams.
+2. Right-click the ZIP > "Extract All...", to a folder on your PC (for example
+   Documents\digiplot). Do not run the program from inside the ZIP or from the synced
+   Teams/OneDrive folder.
+3. Double-click digiplot.exe.
+
+On the first start, Windows may show "Windows protected your PC" (SmartScreen), because
+digiplot is not digitally signed. Click "More info", then "Run anyway".
+
+First steps
+1. File > Open image...: choose a PNG or JPEG image of the plot.
+2. Calibrate: click the image four times to place X1, X2, Y1 and Y2 (known tick marks on the
+   axes), type their four values in the Calibration panel, then Apply. Tick x log10 / y log10
+   for a log axis.
+3. Pick: each click adds a point to the active Dataset (one Dataset per curve).
+   Trace can also follow a curve by its colour.
+4. Export panel > Export to...: tick CSV, choose the folder and the name, then export.
+
+Help > Shortcuts lists the shortcuts. Help > Report a bug opens a bug report (needs a GitHub
+account); otherwise, tell Romain Tonneau.
+
+To update: delete the old folder and extract the new ZIP. Your Projects and settings are not
+in this folder and are kept.
+
+Licences: LICENSE-MIT, LICENSE-APACHE (digiplot) and THIRD-PARTY-LICENSES.html (the
+components it uses), in this folder.
