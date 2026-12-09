@@ -6,6 +6,10 @@
 //! Nothing here changes a Figure: a release returns an [`Action`] that `main.rs` applies through
 //! core's `History`. Screen positions are logical pixels from the canvas's top-left corner;
 //! image positions are pixels of the full source image (see [`View`]).
+//!
+//! [`session::Session`] is what an open Project keeps besides where it lives: its History, the
+//! state last saved, the Figure shown with its view and image, and what is kept for the other
+//! Figures. It never touches a file: the host passes it the images it needs.
 
 use crate::{
     Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, Figure, History,
@@ -15,6 +19,7 @@ use crate::{
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use crate::{MetaField, UNSET, field_text, format_hex, parse_hex, parse_value, set_field};
 
+pub mod session;
 pub mod view;
 use view::View;
 

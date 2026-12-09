@@ -455,7 +455,8 @@ impl App {
             metric,
             tolerance,
         };
-        match apply(&mut s.history, s.active_figure, op) {
+        let active = s.active_figure;
+        match apply(&mut s.history, active, op) {
             Ok(outcome) if outcome.changed => {
                 self.info(format!("{}. Ctrl+Z undoes it.", outcome.message))
             }
@@ -623,9 +624,11 @@ impl App {
     fn edit<R, E: Display>(&mut self, f: impl FnOnce(&mut Figure) -> Result<R, E>) -> Option<R> {
         let tab = self.tabs.active_mut();
         let s = tab.session.as_mut()?;
-        match s.history.edit_figure(s.active_figure, |p| {
-            f(p).map_err(|e| Refused(e.to_string()))
-        }) {
+        let active = s.active_figure;
+        match s
+            .history
+            .edit_figure(active, |p| f(p).map_err(|e| Refused(e.to_string())))
+        {
             Ok(r) => {
                 tab.selection.normalise(s.figure());
                 Some(r)
@@ -713,7 +716,8 @@ impl App {
                 value: old.value,
             };
             let key = format!("nudge:cal:{}", slot_name(slot));
-            match s.history.edit_figure_merged(s.active_figure, &key, |p| {
+            let active = s.active_figure;
+            match s.history.edit_figure_merged(active, &key, |p| {
                 p.calibration
                     .set_point(slot, point)
                     .map_err(ProjectError::from)
@@ -736,9 +740,10 @@ impl App {
         };
         let to = (old.px + delta.0, old.py + delta.1);
         let key = format!("nudge:point:{d}:{i}");
+        let active = s.active_figure;
         match s
             .history
-            .edit_figure_merged(s.active_figure, &key, |p| p.move_point(d, i, to.0, to.1))
+            .edit_figure_merged(active, &key, |p| p.move_point(d, i, to.0, to.1))
         {
             Ok(()) => {
                 let text = self.point_text(d, i);
@@ -874,7 +879,8 @@ impl App {
             ZoneMode::Exclude => "exclude",
             ZoneMode::Erase => "erase",
         };
-        match state::add_zone_stamp(&mut s.history, s.active_figure, dataset, stamp) {
+        let active = s.active_figure;
+        match state::add_zone_stamp(&mut s.history, active, dataset, stamp) {
             Ok(outcome) => {
                 tab.selection.normalise(s.figure());
                 self.info(format!(
@@ -906,7 +912,8 @@ impl App {
         let Some(s) = self.session_mut() else {
             return;
         };
-        match state::clear_zone_stamps(&mut s.history, s.active_figure, d) {
+        let active = s.active_figure;
+        match state::clear_zone_stamps(&mut s.history, active, d) {
             Ok(outcome) => self.info(format!("{}. Ctrl+Z undoes it.", outcome.message)),
             Err(e) => self.error(format!("Refused: {e}")),
         }
@@ -1266,8 +1273,9 @@ impl App {
         let Some(s) = tab.session.as_mut() else {
             return Err("Open an image or a Project first.".into());
         };
-        let figure = make(&mut s.file, s.history.project()).map_err(|e| e.to_string())?;
-        let index = add_figure(&mut s.history, figure).map_err(|e| format!("Refused: {e}"))?;
+        let (file, editor) = s.parts();
+        let figure = make(file, editor.history.project()).map_err(|e| e.to_string())?;
+        let index = add_figure(&mut editor.history, figure).map_err(|e| format!("Refused: {e}"))?;
         let name = state::figure_label(&s.project().figures[index]);
         let shown = tab
             .show_figure(index)
@@ -1330,7 +1338,8 @@ impl App {
             // OK with the name it shows (the prefilled one): no undo step for nothing.
             return;
         }
-        match rename_figure(&mut s.history, s.active_figure, name) {
+        let active = s.active_figure;
+        match rename_figure(&mut s.history, active, name) {
             Ok(()) => {
                 let after = state::figure_label(s.figure());
                 if after != before {
@@ -1481,7 +1490,13 @@ impl App {
             sampling,
             follow_hidden: Some(follow_hidden),
         };
-        match apply_with_image(&mut s.history, s.active_figure, op, Some(&s.image)) {
+        let (_, editor) = s.parts();
+        match apply_with_image(
+            &mut editor.history,
+            editor.active_figure,
+            op,
+            Some(&editor.image),
+        ) {
             Ok(outcome) => {
                 tab.selection.point = None;
                 tab.selection.normalise(s.figure());
