@@ -14,6 +14,10 @@ Standalone first; later the digitisation tool of LiterArthur
   behaviour of its own; `default-features = false`). `scripts/build-wasm.sh` builds it into
   `web/pkg` (build output, gitignored); `crates/digiplot-wasm/tests-node/` tests that package
   with `node --test` (build first).
+- `web/`: the web page (Vite + TypeScript: toolbar, Tabs, Start page, canvas), thin over the
+  binding in `web/pkg`. `npm run build` -> `web/dist/`, `npm test` (Vitest, jsdom), `npx playwright
+  test` (Chromium, Firefox, WebKit; against the dev server, where `window.__digiplot` is the test
+  hook, absent from production builds).
 - `docs/literarthur-interface.md`: what LiterArthur needs from digiplot. Read it before any
   change to the export format, calibration or point model.
 - `scripts/package-windows.ps1`, `packaging/` (START-HERE.txt, release notes per version),

@@ -20,3 +20,9 @@ Thumbs.db
 
 # Brand kit archive (its files are extracted in assets/brand/)
 /assets/digiplot-brand-kit.zip
+
+# Web app: npm and build output (web/pkg is above)
+/web/node_modules/
+/web/dist/
+/web/test-results/
+/web/playwright-report/
