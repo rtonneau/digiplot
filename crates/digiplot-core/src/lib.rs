@@ -27,6 +27,7 @@ pub mod calibration;
 pub mod colours;
 #[cfg(feature = "control")]
 pub mod control;
+pub mod editor;
 pub mod export;
 pub mod history;
 pub mod io;
