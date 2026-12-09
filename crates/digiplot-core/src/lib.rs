@@ -14,7 +14,8 @@
 //! against a second writer and knows where each Figure's files are. [`detect_axes`] finds the
 //! plot's axis lines and tick pixels (candidates for the Calibration, which it never sets), and
 //! [`auto_trace`] finds a curve or marker symbols of a colour (the `auto_trace` Operation, which
-//! needs the source image: [`apply_with_image`]). [`control`] is the Control port protocol by
+//! needs the source image: [`apply_with_image`]). [`snap_to_line`] is the Snap: a position moved onto
+//! the centre of the nearest straight line or crossing of the image (for the Calibration click). [`control`] is the Control port protocol by
 //! which `digiplot-mcp --connect` drives a window started with `digiplot --control` (Live mode).
 //!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
@@ -31,6 +32,7 @@ pub mod metadata;
 pub mod ops;
 pub mod overlay;
 pub mod project;
+pub mod snap;
 pub mod trace;
 
 pub use agent_view::{
@@ -70,6 +72,7 @@ pub use project::{
     CropRegion, Dataset, Figure, Point, Project, ProjectError, SharedMetadata, ZoneMode, ZoneShape,
     ZoneStamp,
 };
+pub use snap::{Snap, SnapKind, snap_to_line};
 pub use trace::{
     ColourMetric, CoveringCurve, DEFAULT_DELTA_E_TOLERANCE, DEFAULT_POINTS, DEFAULT_RGB_TOLERANCE,
     LineSampling, MAX_POINTS, TraceError, TraceKind, TraceResult, ZoneCell, ZoneMask, auto_trace,
