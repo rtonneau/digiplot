@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "licences": "cargo about generate -c ../about.toml --locked ../about.hbs -o public/licences-rust.html -m ../crates/digiplot-wasm/Cargo.toml && node scripts/strip-slint-licence.mjs public/licences-rust.html && npx license-checker-rseidelsohn --production --out public/licences-npm.txt",
+    "licences": "node -e \"require('fs').mkdirSync('public',{recursive:true})\" && cargo about generate -c ../about.toml --locked ../about.hbs -o public/licences-rust.html -m ../crates/digiplot-wasm/Cargo.toml && node scripts/strip-slint-licence.mjs public/licences-rust.html && npx license-checker-rseidelsohn --production --out public/licences-npm.txt",
     "check-licences": "node -e \"for (const f of ['public/licences-rust.html','public/licences-npm.txt']) if (!require('fs').existsSync(f)) { console.error('Missing ' + f + ': run npm run licences'); process.exit(1) }\"",
     "build": "npm run check-licences && tsc --noEmit && vite build",
     "preview": "vite preview",
