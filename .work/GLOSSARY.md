@@ -115,6 +115,14 @@ _Avoid_: output, result file
 A PNG of the image (Crop region if set) with the Calibration points and the Points drawn on it: the verification evidence a human compares with the PDF figure.
 _Avoid_: preview, screenshot
 
+**Web app**:
+The browser version of digiplot for human users, hosted as static files on Vercel: a TypeScript UI over digiplot-core in WASM, with no MCP, Control port, Agent view, Drafts or Recent Projects.
+_Avoid_: web version, online digiplot, wasm build (for the product)
+
+**Project file**:
+A `.digiplot.zip` holding exactly a Project folder's contents; the Web app's only way to save and reopen a Project, which the desktop app also opens and saves.
+_Avoid_: project archive, bundle, web project
+
 ### AI assistance
 
 **Operation**:

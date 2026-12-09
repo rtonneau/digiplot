@@ -1,0 +1,80 @@
+{
+  "session_id": "2026-12-09__web-human-wasm-build",
+  "feature_name": "web-human-wasm-build",
+  "scratch_dir": ".scratch/tests/2026-12-09__web-human-wasm-build",
+  "created_at": "2026-12-09T11:38:13.304Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-09T11:38:13.304Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T12:01:12.992Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-09T12:01:36.958Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T12:01:40.391Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T12:07:11.054Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/web-app-vercel",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-09T12:07:11.135Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-features-wasm.md",
+        "02-plan/tickets/02-editor-into-core.md",
+        "02-plan/tickets/03-session-extract.md",
+        "02-plan/tickets/04-session-storage.md",
+        "02-plan/tickets/05-project-file-zip.md",
+        "02-plan/tickets/06-wasm-binding.md",
+        "02-plan/tickets/07-web-shell-canvas.md",
+        "02-plan/tickets/08-web-calibration-points.md",
+        "02-plan/tickets/09-web-autotrace-zones.md",
+        "02-plan/tickets/10-web-figures-export-projectfile.md",
+        "02-plan/tickets/11-ci-vercel-deploy.md"
+      ],
+      "detail": {
+        "tickets": 11
+      }
+    }
+  ],
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/web-app-vercel",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-09T12:07:11.054Z",
+    "pr_url": null
+  }
+}
