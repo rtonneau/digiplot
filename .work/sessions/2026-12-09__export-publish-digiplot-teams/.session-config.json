@@ -60,6 +60,30 @@
       "detail": {
         "tickets": 3
       }
+    },
+    {
+      "at": "2026-12-09T10:42:12.401Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-static-crt-and-licences.md",
+        "03-implement/01-static-crt-and-licences/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-static-crt-and-licences"
+      }
+    },
+    {
+      "at": "2026-12-09T10:54:46.552Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-static-crt-and-licences/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-static-crt-and-licences",
+        "commit": "8a651dc"
+      }
     }
   ],
   "current_phase": "ship",
@@ -68,5 +92,6 @@
     "base_branch": "main",
     "branch_created_at": "2026-12-09T10:42:08.651Z",
     "pr_url": null
-  }
+  },
+  "ship_mode": "inline"
 }
