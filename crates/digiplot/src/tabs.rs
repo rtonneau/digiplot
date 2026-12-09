@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use digiplot_core::{
-    CropRegion, DetectedAxes, Figure, History, IoError, Moved, Project, ProjectFile, StepReport,
+    CropRegion, Figure, History, IoError, Moved, Project, ProjectFile, StepReport,
 };
 
 use crate::settings::is_under;
@@ -26,7 +26,7 @@ pub struct Session {
     pub history: History,
     pub saved: Project,
     /// Index of the Figure the tab shows and edits (see [`Session::set_active_figure`]). The
-    /// fields below, from `view` to `axes`, belong to that Figure.
+    /// fields below, from `view` to `colours_for`, belong to that Figure.
     pub active_figure: usize,
     pub view: View,
     /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
@@ -38,9 +38,6 @@ pub struct Session {
     pub image_colours: Vec<[u8; 3]>,
     /// The Crop region `image_colours` was computed for; `None` until first computed.
     pub colours_for: Option<Option<CropRegion>>,
-    /// Axis detection of the image within the Crop region it was run for: computed at the first
-    /// Calibration click, and again only when the Crop region changed (see `App::axes`).
-    pub axes: Option<(Option<CropRegion>, DetectedAxes)>,
     /// The Project as it was when the last autosave of a Draft failed (the files changed on disk,
     /// say): not tried again until the Project changes (see [`Session::autosave_due`]).
     autosave_failed: Option<Project>,
@@ -108,7 +105,6 @@ struct FigureState {
     image: digiplot_core::RgbaImage,
     image_colours: Vec<[u8; 3]>,
     colours_for: Option<Option<CropRegion>>,
-    axes: Option<(Option<CropRegion>, DetectedAxes)>,
 }
 
 impl Session {
@@ -130,7 +126,6 @@ impl Session {
             image,
             image_colours: Vec::new(),
             colours_for: None,
-            axes: None,
             autosave_failed: None,
             shown,
             parked: Vec::new(),
@@ -207,7 +202,6 @@ impl Session {
                     image,
                     image_colours: Vec::new(),
                     colours_for: None,
-                    axes: None,
                 }
             }
         };
@@ -217,7 +211,6 @@ impl Session {
             image: std::mem::replace(&mut self.image, incoming.image),
             image_colours: std::mem::replace(&mut self.image_colours, incoming.image_colours),
             colours_for: std::mem::replace(&mut self.colours_for, incoming.colours_for),
-            axes: std::mem::replace(&mut self.axes, incoming.axes),
         };
         // What was shown is kept under the key it was read for (not the Project's Figure at the
         // old index, which an undo may have changed), replacing an older entry of that slug.
@@ -437,6 +430,9 @@ pub struct Tab {
     /// The eyedropper is armed: the next click on the canvas reads a colour from the image. The
     /// mode is unchanged, so it is the one the click returns to.
     pub eyedropper: bool,
+    /// The Export folder: where Export all... last wrote a file in this tab. In memory for this
+    /// run only (not in the Settings, not in the Project).
+    pub export_folder: Option<PathBuf>,
 }
 
 impl Tab {
@@ -453,6 +449,7 @@ impl Tab {
             selection,
             calibrate: Calibrate::default(),
             eyedropper: false,
+            export_folder: None,
         }
     }
 
@@ -1046,6 +1043,20 @@ mod tests {
             .unwrap();
         let (file, project) = ProjectFile::create(&image, parent).unwrap();
         Session::new(file, project).unwrap()
+    }
+
+    #[test]
+    fn each_tab_keeps_its_own_export_folder_and_a_new_tab_has_none() {
+        let mut tabs = Tabs::default();
+        assert!(tabs.active().export_folder.is_none());
+        tabs.active_mut().export_folder = Some(PathBuf::from("out-a"));
+        tabs.new_tab();
+        assert!(tabs.active().export_folder.is_none());
+        tabs.active_mut().export_folder = Some(PathBuf::from("out-b"));
+        tabs.activate(0);
+        assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-a")));
+        tabs.activate(1);
+        assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-b")));
     }
 
     fn titles(tabs: &Tabs) -> Vec<String> {

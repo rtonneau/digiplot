@@ -63,6 +63,11 @@ cargo run -p digiplot -- path/to/figure.digiplot   # open a Project at start
 - **Calibrate**: click the image four times to place X1, X2, Y1 and Y2 (Esc takes the last one
   back), type the four values in the Calibration panel and **Apply**. Tick **x log10** /
   **y log10** for log axes.
+  **Snap**: a Calibration click or a drag of a cross snaps to the horizontal and vertical
+  lines of the plot (ticks, light-grey gridlines, axis and frame lines) and to their crossings.
+  A marker on the image and in the Loupe shows where the click will land (a ring on a crossing).
+  The **Snap** toggle on the View toolbar turns it off (on by default); hold **Alt** to place a
+  point freely without turning it off.
 - **Pick**: a click adds a Point to the active Dataset; drag a Point to move it; right-click it,
   or select it and press Delete, to remove it. The Datasets panel adds, renames, deletes and
   selects Datasets.
@@ -72,9 +77,16 @@ cargo run -p digiplot -- path/to/figure.digiplot   # open a Project at start
   the clipboard.
 - **Export JSON** / **Export Overlay** write `<figure>.json` and `<figure>.overlay.png` into the
   Project folder.
+- The Export panel also has **Open Figure folder** (the Figure's folder in the Project),
+  **Open export folder** (the last folder used by **Export all...** or **Export to...** in this
+  tab) and **Export to...**: a dialog to choose JSON, CSV and Overlay, the CSV layout, the
+  folder (type it or **Browse...**) and the base name; it asks before it overwrites a file.
+- **Help > Shortcuts** lists the keyboard and mouse shortcuts.
 
-Settings (Loupe defaults, default Project folder, marker size, trace defaults) and the recent list
-are kept in `%LOCALAPPDATA%\digiplot\settings.json`.
+Settings (Loupe defaults, default Project folder, marker size, trace defaults, **Reopen last tabs
+at start**) and the recent list are kept in `%LOCALAPPDATA%\digiplot\settings.json`. The app
+starts on an empty Start page; tick **Reopen last tabs at start** to get the tabs of the last
+session back instead (off by default).
 
 ## AI assistants (MCP)
 

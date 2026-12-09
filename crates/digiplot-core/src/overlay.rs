@@ -48,7 +48,12 @@ fn stored_colour(figure: &Figure, index: usize) -> Rgba<u8> {
 
 /// File name of the Overlay: `<export_name>.overlay.png`.
 pub fn overlay_file_name(figure: &Figure) -> String {
-    format!("{}.overlay.png", export_name(figure))
+    overlay_file_name_for(&export_name(figure))
+}
+
+/// File name of the Overlay under the base name `base`: `<base>.overlay.png`.
+pub fn overlay_file_name_for(base: &str) -> String {
+    format!("{base}.overlay.png")
 }
 
 /// The image part the Overlay shows: the Crop region rounded outwards to whole pixels and
@@ -233,11 +238,17 @@ fn compose_with_band(figure: &Figure, area: &RgbaImage) -> RgbaImage {
 /// [`crate::ProjectFile::figure_folder`]) is `folder` and write it there as
 /// [`overlay_file_name`], replacing an earlier one; returns its path.
 pub fn save_overlay(figure: &Figure, folder: &Path) -> Result<PathBuf, IoError> {
-    let image = figure.load_image(folder)?.to_rgba8();
-    let overlay = render_overlay(figure, &image);
+    let overlay = render_saved_overlay(figure, folder)?;
     let path = folder.join(overlay_file_name(figure));
     write_overlay_png(&overlay, &path)?;
     Ok(path)
+}
+
+/// Render the Overlay of the Figure from the image copy in `folder` (see
+/// [`crate::ProjectFile::figure_folder`]).
+pub(crate) fn render_saved_overlay(figure: &Figure, folder: &Path) -> Result<RgbaImage, IoError> {
+    let image = figure.load_image(folder)?.to_rgba8();
+    Ok(render_overlay(figure, &image))
 }
 
 /// Write a rendered Overlay as a PNG file at `path`.

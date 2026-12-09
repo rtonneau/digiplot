@@ -34,11 +34,12 @@ use std::time::Duration;
 
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
-    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
-    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, add_figure, apply,
-    apply_shared_field, apply_with_image, classify_dropped, detect_axes, digitise_command,
-    export_all, export_csv, export_file_name, export_name, format_value, overlay_file_name,
-    pasted_name, remove_figure, rename_figure, save_export, save_overlay, set_shared_field,
+    AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, Dropped, ExportFormats,
+    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, SnapKind,
+    add_figure, apply, apply_shared_field, apply_with_image, classify_dropped, digitise_command,
+    export_all, export_csv, export_file_name, export_name, export_to, format_value,
+    overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure, save_export,
+    save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -157,6 +158,9 @@ struct App {
     shown_brush_radius: Option<f64>,
     /// Alt was held at the last button release: a Calibration click then does not snap.
     alt: bool,
+    /// Alt is held now (from the pointer moves and the canvas's Alt key events): the Snap preview
+    /// then shows nothing, as the click would not snap.
+    hover_alt: bool,
     /// Image pixel under the pointer, if it is over the shown region.
     cursor: Option<(f64, f64)>,
     /// Screen position of the pointer over the canvas, for the Loupe.
@@ -255,6 +259,7 @@ impl App {
             shown_zones: None,
             shown_brush_radius: None,
             alt: false,
+            hover_alt: false,
             cursor: None,
             pointer: None,
             loupe_factor,
@@ -332,6 +337,19 @@ impl App {
     fn set_default_loupe_always(&mut self, on: bool) {
         self.settings.loupe_always = on;
         self.loupe_always = on;
+        self.save_settings();
+    }
+
+    /// View toolbar: Snap of Calibration clicks and moves on or off. Saved, and applied now.
+    fn set_snap(&mut self, on: bool) {
+        self.settings.snap = on;
+        self.save_settings();
+    }
+
+    /// Settings dialog: reopen the last tabs at the next start. Saved. The tabs are tracked
+    /// whatever it is, so turning it on keeps the ones open now.
+    fn set_reopen_tabs(&mut self, on: bool) {
+        self.settings.reopen_tabs = on;
         self.save_settings();
     }
 
@@ -490,18 +508,57 @@ impl App {
         self.session().map(Session::figure)
     }
 
-    /// The detected axes of the image within the Project's Crop region, cached until either
-    /// the image (a new Session) or the Crop region changes.
-    fn axes(&mut self) -> Option<&DetectedAxes> {
-        let s = self.session_mut()?;
-        let crop = s.figure().crop;
-        if s.axes
-            .as_ref()
-            .is_none_or(|(for_crop, _)| *for_crop != crop)
-        {
-            s.axes = Some((crop, detect_axes(&s.image, crop)));
+    /// Where a Calibration click or move of `slot` at image pixel `at` goes: through the Snap of
+    /// the image (see [`state::snap_calibration`]), unless Snap is off or `alt` is held (`shared`:
+    /// the position is the shared X1/Y1 cross's). Unchanged without a Project.
+    fn snapped_calibration(
+        &self,
+        slot: CalibrationSlot,
+        shared: bool,
+        at: (f64, f64),
+        alt: bool,
+    ) -> state::CalibrationSnap {
+        let Some(s) = self.session() else {
+            return state::CalibrationSnap {
+                at,
+                kind: SnapKind::None,
+            };
+        };
+        let rotation = s.figure().calibration.rotation_correction;
+        let reads = state::calibration_reads(slot, shared, rotation);
+        state::snap_calibration(&s.image, reads, at, s.view.zoom(), self.settings.snap, alt)
+    }
+
+    /// The Snap preview now: where the next Calibration click, or the cross being dragged, would
+    /// land on a line or crossing (see [`state::snap_preview`]), through the same
+    /// [`App::snapped_calibration`] as the click, so the two agree.
+    fn snap_preview(&self) -> Option<state::CalibrationSnap> {
+        let tab = self.tab();
+        let s = self.session()?;
+        if tab.eyedropper {
+            return None;
         }
-        s.axes.as_ref().map(|(_, a)| a)
+        let (slot, shared, at) = match &tab.drag {
+            // Hovering, or pressed and not yet moved: the click would place the next slot.
+            Drag::None | Drag::Click { .. } => {
+                (tab.calibrate.next_slot(), tab.calibrate.shared, self.cursor)
+            }
+            // A cross being dragged lands where the release puts it, also off the shown region.
+            drag => {
+                let (slot, at) = drag.moving_cross().unzip();
+                (slot, s.figure().calibration.shared_origin, at)
+            }
+        };
+        // Without a position the pointer is off the shown image.
+        let at = at?;
+        state::snap_preview(
+            tab.mode,
+            slot,
+            true,
+            self.settings.snap,
+            self.hover_alt,
+            |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),
+        )
     }
 
     /// Recompute the cached Image colours if the Crop region changed since they were computed
@@ -723,7 +780,8 @@ impl App {
         self.apply(ui, action);
     }
 
-    fn pointer_moved(&mut self, at: (f64, f64)) {
+    fn pointer_moved(&mut self, at: (f64, f64), alt: bool) {
+        self.hover_alt = alt;
         let tab = self.tabs.active_mut();
         let Some(s) = tab.session.as_mut() else {
             return;
@@ -921,16 +979,12 @@ impl App {
     /// value field takes the keyboard focus. Without a run (the Calibration is set) it does
     /// nothing but say what to do.
     fn place_calibration(&mut self, at: (f64, f64)) {
-        // Snap to a detected tick (unless Alt): only for a click that will be taken.
+        // Snap to a line or crossing (unless Snap is off or Alt): only for a click that will be
+        // taken.
         let at = match self.tab().calibrate.next_slot() {
             Some(slot) => {
-                let zoom = self.session().map_or(1.0, |s| s.view.zoom());
-                let alt = self.alt;
-                if self.tab().calibrate.shared && slot == CalibrationSlot::X1 {
-                    state::snap_shared_calibration(at, zoom, alt, self.axes())
-                } else {
-                    state::snap_calibration(slot, at, zoom, alt, self.axes())
-                }
+                let shared = self.tab().calibrate.shared;
+                self.snapped_calibration(slot, shared, at, self.alt).at
             }
             None => at,
         };
@@ -1047,6 +1101,9 @@ impl App {
         let Some(old) = self.figure().and_then(|p| p.calibration.point(slot)) else {
             return;
         };
+        // The drag shows the cross where the pointer is; it lands on a line or crossing on release.
+        let shared = self.figure().is_some_and(|p| p.calibration.shared_origin);
+        let to = self.snapped_calibration(slot, shared, to, self.alt).at;
         let point = CalibrationPoint {
             px: to.0,
             py: to.1,
@@ -1648,10 +1705,111 @@ impl App {
                 if report.written.is_empty() {
                     self.error(message);
                 } else {
+                    self.tab_mut().export_folder = Some(out.to_path_buf());
                     self.info(message);
                 }
             }
             Err(e) => self.error(format!("Could not export all: {e}")),
+        }
+    }
+
+    /// Export panel > Export to...: fill the dialog (the tab's Export folder, else the Figure's
+    /// folder; the Figure's export name; all formats) and show it.
+    fn open_export_to(&mut self, ui: &AppWindow) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let folder = state::export_to_default_folder(
+            self.tab().export_folder.as_deref(),
+            &s.figure_folder(),
+        );
+        let name = state::export_to_default_name(s.figure());
+        ui.set_export_to_json(true);
+        ui.set_export_to_csv(true);
+        ui.set_export_to_overlay(true);
+        ui.set_export_to_folder(folder.display().to_string().into());
+        ui.set_export_to_name(name.into());
+        ui.set_export_to_error("".into());
+        ui.set_export_to_clashes("".into());
+        ui.set_export_to_confirm(false);
+        ui.invoke_show_export_to_dialog();
+    }
+
+    /// The Export to... dialog's Export (`overwrite` false) or Overwrite (true). The input is
+    /// checked and the clash list made first ([`plan_export_to`]): a refusal is shown in the
+    /// dialog; files that would be replaced make the dialog ask first and nothing is written until
+    /// it is answered with `overwrite`. After the write the folder becomes the tab's Export folder.
+    fn export_to(
+        &mut self,
+        ui: &AppWindow,
+        folder: &str,
+        name: &str,
+        formats: ExportFormats,
+        overwrite: bool,
+    ) {
+        let refuse = |ui: &AppWindow, message: String| {
+            ui.set_export_to_confirm(false);
+            ui.set_export_to_clashes("".into());
+            ui.set_export_to_error(message.into());
+        };
+        let Some(s) = self.session() else {
+            refuse(ui, "There is no Figure to export.".to_string());
+            return;
+        };
+        let folder = folder.trim();
+        if folder.is_empty() {
+            refuse(ui, "Choose a destination folder.".to_string());
+            return;
+        }
+        let dest = PathBuf::from(folder);
+        let plan = match plan_export_to(&dest, name, formats) {
+            Ok(plan) => plan,
+            Err(e) => {
+                refuse(ui, e.to_string());
+                return;
+            }
+        };
+        if !plan.clashes.is_empty() && !overwrite {
+            ui.set_export_to_error("".into());
+            ui.set_export_to_clashes(state::export_to_clash_text(&plan.clashes).into());
+            ui.set_export_to_confirm(true);
+            return;
+        }
+        let layout = self.settings.csv_layout.layout();
+        match export_to(s.figure(), &s.figure_folder(), &dest, name, formats, layout) {
+            Ok(done) => {
+                let message = state::export_to_message(&done, &dest);
+                self.tab_mut().export_folder = Some(dest);
+                self.info(message);
+                ui.set_export_to_error("".into());
+                ui.set_export_to_clashes("".into());
+                ui.set_export_to_confirm(false);
+                ui.invoke_hide_export_to_dialog();
+            }
+            Err(e) => refuse(ui, e.to_string()),
+        }
+    }
+
+    /// Export panel > Open Figure folder.
+    fn open_figure_folder(&mut self) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let folder = s.figure_folder();
+        self.open_folder(&folder);
+    }
+
+    /// Export panel > Open export folder: where Export all... last wrote in this tab.
+    fn open_export_folder(&mut self) {
+        let Some(folder) = self.tab().export_folder.clone() else {
+            return;
+        };
+        self.open_folder(&folder);
+    }
+
+    fn open_folder(&mut self, folder: &Path) {
+        if let Err(e) = state::open_folder(folder) {
+            self.error(e);
         }
     }
 
@@ -2166,9 +2324,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
             "Navigate: left drag pans; a click selects a Point or a Calibration cross (and never adds one), a click on empty canvas deselects. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans."
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
-        state::Mode::Calibrate => {
-            "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (with Shared origin: X1/Y1, X2 and Y2; Esc takes the last back), type the four values, then Apply. Once set, drag a cross to move it; Recalibrate starts over."
-        }
+        state::Mode::Calibrate => state::CALIBRATE_HINT,
         state::Mode::Pick => {
             "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
         }
@@ -2317,10 +2473,11 @@ fn calibration_prompt(app: &App, p: &Figure) -> String {
     if app.tab().mode == state::Mode::Calibrate && cal.run {
         return match cal.next_slot() {
             Some(slot) => format!(
-                "Click the image to place {} ({} of {} placed). Esc takes the last one back.",
+                "Click the image to place {} ({} of {} placed). Esc takes the last one back. {}",
                 run_slot_name(slot, cal.shared),
                 cal.pending.len(),
-                state::run_slots(cal.shared).len()
+                state::run_slots(cal.shared).len(),
+                state::CALIBRATE_PANEL_HINT
             ),
             None => "All placed. Type the four values (Enter or Tab moves on), then Apply. Esc takes the last one back."
                 .into(),
@@ -2332,8 +2489,10 @@ fn calibration_prompt(app: &App, p: &Figure) -> String {
         }
         0 => "Choose Calibrate, then click X1, X2, Y1 and Y2 on the image.".into(),
         4 => {
-            "Drag a cross to move it, or edit a value and Apply. Recalibrate places the points again."
-                .into()
+            format!(
+                "Drag a cross to move it, or edit a value and Apply. Recalibrate places the points again. {}",
+                state::CALIBRATE_PANEL_HINT
+            )
         }
         _ => "Calibration incomplete: click Recalibrate to place all four points.".into(),
     }
@@ -2551,8 +2710,10 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_eyedropper_armed(app.tab().eyedropper);
     ui.set_loupe_factor(i32::from(app.loupe_factor));
     ui.set_loupe_always(app.loupe_always);
+    ui.set_snap(app.settings.snap);
     ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
     ui.set_settings_loupe_always(app.settings.loupe_always);
+    ui.set_settings_reopen_tabs(app.settings.reopen_tabs);
     ui.set_default_folder(
         app.settings
             .default_folder
@@ -2632,6 +2793,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_can_redo(false);
         ui.set_cursor_info("".into());
         ui.set_loupe_visible(false);
+        ui.set_snap_visible(false);
         ui.set_has_dataset(false);
         ui.set_has_selection(false);
         ui.set_cal_can_apply(false);
@@ -2640,6 +2802,7 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_points_title("Points".into());
         ui.set_digitise_command("".into());
         ui.set_export_names("".into());
+        ui.set_has_export_folder(false);
         ui.set_cal_status("".into());
         ui.set_cal_prompt("".into());
         sync(&app.models.markers, Vec::new());
@@ -2742,6 +2905,13 @@ fn push(ui: &AppWindow, app: &mut App) {
         &app.models.crosses,
         crosses(p, &tab.calibrate, tab.mode, &tab.drag),
     );
+    let preview = app.snap_preview();
+    ui.set_snap_visible(preview.is_some());
+    if let Some(snap) = preview {
+        ui.set_snap_x(snap.at.0 as f32);
+        ui.set_snap_y(snap.at.1 as f32);
+        ui.set_snap_crossing(snap.kind == SnapKind::Crossing);
+    }
 
     // Calibration panel: during a run the pending positions, else the Calibration's.
     let calibrating = tab.mode == state::Mode::Calibrate;
@@ -2880,6 +3050,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     let figure_folder = s.figure_folder();
     let export_path = figure_folder.join(export_file_name(p));
     ui.set_digitise_command(digitise_command(p, &export_path).into());
+    ui.set_has_export_folder(tab.export_folder.is_some());
     let place = match figure_folder.strip_prefix(s.folder()) {
         Ok(inside) if !inside.as_os_str().is_empty() => {
             format!("{} in the Project folder", inside.display())
@@ -3289,6 +3460,22 @@ impl Ctx {
             return;
         };
         self.update(move |_, app| app.export_all(&out));
+    }
+
+    /// Export to... dialog > Browse...: pick the destination folder, starting from the one typed.
+    fn export_to_browse(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let typed = PathBuf::from(ui.get_export_to_folder().trim());
+        let mut dialog = self.file_dialog("Choose the folder to export into");
+        if typed.is_dir() {
+            dialog = dialog.set_directory(typed);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            ui.set_export_to_folder(folder.display().to_string().into());
+            ui.set_export_to_error("".into());
+        }
     }
 
     /// Edit ▸ Undo, Redo, Ctrl+Z and Ctrl+Y. A field typed in is committed first, to the Figure it
@@ -3751,10 +3938,7 @@ impl Ctx {
     fn start_tabs(&self) {
         let (folders, active) = {
             let app = self.app.borrow();
-            (
-                app.settings.open_tabs.clone(),
-                app.settings.active_tab.clone(),
-            )
+            app.settings.tabs_to_reopen()
         };
         let drafts = self.app.borrow().drafts_dir();
         let restored = tabs::restore(&folders, active.as_deref(), drafts.as_deref());
@@ -4080,6 +4264,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         c.update(move |_, app| app.set_default_loupe_always(on))
     });
     let c = ctx.clone();
+    ui.on_set_reopen_tabs(move |on| c.update(move |_, app| app.set_reopen_tabs(on)));
+    let c = ctx.clone();
     ui.on_settings_choose_folder(move || c.choose_default_folder());
     let c = ctx.clone();
     ui.on_settings_clear_folder(move || c.update(|_, app| app.set_default_folder(None)));
@@ -4152,9 +4338,11 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         })
     });
     let c = ctx.clone();
-    ui.on_canvas_moved(move |x, y| {
-        c.update(move |_, app| app.pointer_moved((f64::from(x), f64::from(y))))
+    ui.on_canvas_moved(move |x, y, alt| {
+        c.update(move |_, app| app.pointer_moved((f64::from(x), f64::from(y)), alt))
     });
+    let c = ctx.clone();
+    ui.on_canvas_alt_changed(move |alt| c.update(move |_, app| app.hover_alt = alt));
     let c = ctx.clone();
     ui.on_canvas_drag_end(move |button, x, y, alt| {
         c.update(move |ui, app| app.drag_end(ui, button, (f64::from(x), f64::from(y)), alt))
@@ -4217,6 +4405,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
+    let c = ctx.clone();
+    ui.on_snap_set(move |on| c.update(move |_, app| app.set_snap(on)));
 
     let c = ctx.clone();
     ui.on_cal_apply(move |x1, x2, y1, y2| {
@@ -4338,6 +4528,24 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_export_all(move || c.export_all());
     let c = ctx.clone();
+    ui.on_export_to_open(move || {
+        // A Figure name typed in the Metadata panel is the default name: commit it first.
+        c.commit_fields();
+        c.update(|ui, app| app.open_export_to(ui));
+    });
+    let c = ctx.clone();
+    ui.on_export_to_browse(move || c.export_to_browse());
+    let c = ctx.clone();
+    ui.on_export_to_run(move |folder, name, json, csv, overlay, overwrite| {
+        let (folder, name) = (folder.to_string(), name.to_string());
+        let formats = ExportFormats { json, csv, overlay };
+        c.update(move |ui, app| app.export_to(ui, &folder, &name, formats, overwrite));
+    });
+    let c = ctx.clone();
+    ui.on_open_figure_folder(move || c.update(|_, app| app.open_figure_folder()));
+    let c = ctx.clone();
+    ui.on_open_export_folder(move || c.update(|_, app| app.open_export_folder()));
+    let c = ctx.clone();
     ui.on_add_figure_image(move || c.add_figure_from_image());
     let c = ctx.clone();
     ui.on_add_figure_clipboard(move || c.add_figure_from_clipboard());
@@ -4371,6 +4579,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let command_line = control::parse_command_line(std::env::args_os().skip(1));
     let ui = AppWindow::new()?;
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_shortcut_rows(ModelRc::new(VecModel::from(
+        state::SHORTCUT_HELP
+            .iter()
+            .map(|h| ShortcutItem {
+                keys: h.keys.into(),
+                action: h.action.into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
     ui.set_loupe_size(LOUPE_SIZE as f32);
     ui.set_source_choices(choices(MetaField::Source));
     ui.set_type_choices(choices(MetaField::RecordType));

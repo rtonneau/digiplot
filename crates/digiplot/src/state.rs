@@ -8,9 +8,9 @@
 //! image positions are pixels of the full source image (see [`View`]).
 
 use digiplot_core::{
-    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, DetectedAxes, Figure,
-    History, Metadata, OpError, OpOutcome, Operation, Point, ProjectError, TraceKind, ZoneMode,
-    ZoneShape, ZoneStamp, apply, export_order, format_value,
+    Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, DatasetRef, Figure, History,
+    Metadata, OpError, OpOutcome, Operation, Point, ProjectError, RgbaImage, SnapKind, TraceKind,
+    ZoneMode, ZoneShape, ZoneStamp, apply, export_order, format_value, snap_to_line,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use digiplot_core::{
@@ -21,7 +21,7 @@ use crate::view::View;
 
 /// A press on a Point or a Calibration cross hits it within this distance, in screen pixels.
 pub const HIT_RADIUS: f64 = 8.0;
-/// A Calibration click snaps to a detected tick within this distance, in screen pixels.
+/// A Calibration click snaps to a line or crossing within this distance, in screen pixels.
 pub const SNAP_RADIUS: f64 = 8.0;
 /// A pointer that moves less than this (screen pixels) between press and release is a click.
 pub const CLICK_SLOP: f64 = 4.0;
@@ -400,30 +400,94 @@ impl Calibrate {
     }
 }
 
-/// Where a Calibration click at image pixel `at` places `slot`: on the nearest detected tick
-/// within [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image pixel), unless `alt` is
-/// held or nothing is detected. Only the coordinate the slot reads moves (X1 and X2 read pixel x,
-/// Y1 and Y2 read pixel y); the other keeps where the user clicked. The shared click of a run
-/// with Shared origin on is [`snap_shared_calibration`].
+/// The pixel coordinates a Calibration position is read through, so which of the snapped
+/// coordinates count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reads {
+    /// Pixel x only (X1, X2): a vertical line or a crossing moves it.
+    X,
+    /// Pixel y only (Y1, Y2): a horizontal line or a crossing moves it.
+    Y,
+    /// Both: with Rotation correction on, or for the shared X1/Y1 cross.
+    Both,
+}
+
+/// What `slot` reads: pixel x for X1 and X2, pixel y for Y1 and Y2, both with `rotation` (Rotation
+/// correction on) or for the shared X1/Y1 cross (`shared`: Shared origin on and the slot X1 or
+/// Y1, whose click or move places both).
+pub fn calibration_reads(slot: CalibrationSlot, shared: bool, rotation: bool) -> Reads {
+    let shared_cross = shared && matches!(slot, CalibrationSlot::X1 | CalibrationSlot::Y1);
+    match slot {
+        _ if rotation || shared_cross => Reads::Both,
+        CalibrationSlot::X1 | CalibrationSlot::X2 => Reads::X,
+        CalibrationSlot::Y1 | CalibrationSlot::Y2 => Reads::Y,
+    }
+}
+
+/// A Calibration position after the Snap, and what it snapped to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CalibrationSnap {
+    /// Image pixel position: the click as it is, or moved onto the line or crossing.
+    pub at: (f64, f64),
+    /// What the position snapped to, as far as the slot reads it: a line the slot does not read
+    /// (a horizontal one for X1) is [`SnapKind::None`] and leaves the position as it is.
+    pub kind: SnapKind,
+}
+
+/// Where a Calibration click or move at image pixel `at` goes: onto the nearest straight line or
+/// crossing of `image` within [`SNAP_RADIUS`] screen pixels (`zoom` screen pixels per image
+/// pixel), through [`snap_to_line`]. Nothing moves when `on` (the Snap setting) is off, `alt` is
+/// held (place freely), `zoom` is not positive or nothing is near. A crossing sets both
+/// coordinates; a single line the coordinate it fixes, when `reads` has it (a vertical line
+/// snaps X1 and X2, a horizontal one Y1 and Y2; with [`Reads::Both`] either does).
 pub fn snap_calibration(
-    slot: CalibrationSlot,
+    image: &RgbaImage,
+    reads: Reads,
     at: (f64, f64),
     zoom: f64,
+    on: bool,
     alt: bool,
-    axes: Option<&DetectedAxes>,
-) -> (f64, f64) {
-    let Some(axes) = axes.filter(|_| !alt && zoom > 0.0) else {
-        return at;
+) -> CalibrationSnap {
+    let unchanged = CalibrationSnap {
+        at,
+        kind: SnapKind::None,
     };
-    let radius = SNAP_RADIUS / zoom;
-    match slot {
-        CalibrationSlot::X1 | CalibrationSlot::X2 => {
-            (axes.nearest_x_tick(at.0, radius).unwrap_or(at.0), at.1)
-        }
-        CalibrationSlot::Y1 | CalibrationSlot::Y2 => {
-            (at.0, axes.nearest_y_tick(at.1, radius).unwrap_or(at.1))
-        }
+    if !on || alt || zoom.is_nan() || zoom <= 0.0 {
+        return unchanged;
     }
+    let snap = snap_to_line(image, at.0, at.1, SNAP_RADIUS / zoom);
+    let used = match (snap.kind, reads) {
+        (SnapKind::Crossing, _) => SnapKind::Crossing,
+        (SnapKind::Vertical, Reads::X | Reads::Both) => SnapKind::Vertical,
+        (SnapKind::Horizontal, Reads::Y | Reads::Both) => SnapKind::Horizontal,
+        _ => SnapKind::None,
+    };
+    if used == SnapKind::None {
+        return unchanged;
+    }
+    CalibrationSnap {
+        at: (snap.x, snap.y),
+        kind: used,
+    }
+}
+
+/// The Snap preview of Calibrate mode: where the click about to be placed, or the cross being
+/// dragged (`slot`: the next slot of the run, or the dragged one), would land on a line or
+/// crossing. `inside` is whether the pointer is over the image (a click off it places nothing).
+/// `snap` is the Snap of the pointer position for that slot (see [`snap_calibration`]); it is not
+/// called, so costs nothing, unless a marker is possible. Nothing shows outside Calibrate mode,
+/// without a slot, off the image, with Snap off or Alt held (place freely), or when nothing is
+/// near: the result is the marker position and what it snapped to, never [`SnapKind::None`].
+pub fn snap_preview(
+    mode: Mode,
+    slot: Option<CalibrationSlot>,
+    inside: bool,
+    on: bool,
+    alt: bool,
+    snap: impl FnOnce(CalibrationSlot) -> CalibrationSnap,
+) -> Option<CalibrationSnap> {
+    let slot = slot.filter(|_| mode == Mode::Calibrate && inside && on && !alt)?;
+    Some(snap(slot)).filter(|s| s.kind != SnapKind::None)
 }
 
 /// The Trace control's kind choices, in the order of the window's list.
@@ -609,6 +673,80 @@ pub fn shortcut(text: &str, ctrl: bool, shift: bool) -> Option<Command> {
     }
 }
 
+/// One line of the Help > Shortcuts dialog: the keys or mouse action, and what it does.
+/// `command` is the keyboard command of [`shortcut`] the line describes, if it is one.
+pub struct ShortcutHelp {
+    pub keys: &'static str,
+    pub action: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub command: Option<Command>,
+}
+
+const fn help(keys: &'static str, action: &'static str) -> ShortcutHelp {
+    ShortcutHelp {
+        keys,
+        action,
+        command: None,
+    }
+}
+
+const fn help_command(keys: &'static str, action: &'static str, command: Command) -> ShortcutHelp {
+    ShortcutHelp {
+        keys,
+        action,
+        command: Some(command),
+    }
+}
+
+/// The keyboard and mouse shortcuts of the canvas, as the Help > Shortcuts dialog lists them.
+/// Every command [`shortcut`] accepts has a line here (a test checks it).
+pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
+    help("Mouse wheel", "Zoom at the cursor"),
+    help("Middle or right drag, Space + drag", "Pan"),
+    help("Left drag (Navigate)", "Pan"),
+    help(
+        "Esc",
+        "Cancel a drag, the eyedropper or a Crop; take back the last Calibration cross of a run; deselect",
+    ),
+    help(
+        "Arrow keys, Shift + arrow keys",
+        "Nudge the selected Point or Calibration cross by 1 pixel, by 10 with Shift",
+    ),
+    help(
+        "Alt (held)",
+        "Place or drag a Calibration point freely, without Snap",
+    ),
+    help_command(
+        "Delete, Backspace",
+        "Remove the selected Point",
+        Command::Delete,
+    ),
+    help_command("Ctrl+Z", "Undo", Command::Undo),
+    help_command("Ctrl+Y, Ctrl+Shift+Z", "Redo", Command::Redo),
+    help_command("Ctrl+S", "Save the Project", Command::Save),
+    help_command("Ctrl+T", "New tab (the Start page)", Command::NewTab),
+    help_command("Ctrl+W", "Close the tab", Command::CloseTab),
+    help_command(
+        "Ctrl+V",
+        "Make a Project from the image on the clipboard",
+        Command::Paste,
+    ),
+    help("Click (Pick)", "Add a Point to the active Dataset"),
+    help("Right click on a Point (Pick)", "Remove the Point"),
+    help(
+        "Click (Calibrate)",
+        "Place the next Calibration point; it snaps to lines and crossings",
+    ),
+    help("Drag a cross", "Move a Calibration cross (it snaps too)"),
+];
+
+/// The status line on entering Calibrate mode, and the hint under the canvas.
+pub const CALIBRATE_HINT: &str = "Calibrate: click X1, X2, Y1 and Y2 on the image in turn (with Shared origin: X1/Y1, X2 and Y2; Esc takes the last back), type the four values, then Apply. Clicks and cross drags snap to lines and crossings (Snap on the View toolbar); hold Alt to place freely. Once set, drag a cross to move it; Recalibrate starts over.";
+
+/// Added to the Calibration panel's hint while points are placed or moved.
+pub const CALIBRATE_PANEL_HINT: &str =
+    "Snap pulls a click to a line or crossing; hold Alt to place freely.";
+
 /// Image-pixel displacement of an arrow-key nudge: 1 screen pixel (10 with Shift) at `zoom`, in
 /// the direction (`dx`, `dy`) of signs on the screen. `None` for a zero direction or no usable zoom.
 pub fn nudge_delta(dx: i32, dy: i32, shift: bool, zoom: f64) -> Option<(f64, f64)> {
@@ -687,19 +825,6 @@ pub fn hit_point(
     active
         .and_then(|a| nearest(&mut std::iter::once(a)))
         .or_else(|| nearest(&mut (0..n).filter(|d| Some(*d) != active)))
-}
-
-/// Where the shared X1/Y1 click at image pixel `at` goes: x snaps as X1's does (to an X tick), y as
-/// Y1's does (to a Y tick).
-pub fn snap_shared_calibration(
-    at: (f64, f64),
-    zoom: f64,
-    alt: bool,
-    axes: Option<&DetectedAxes>,
-) -> (f64, f64) {
-    let x = snap_calibration(CalibrationSlot::X1, at, zoom, alt, axes).0;
-    let y = snap_calibration(CalibrationSlot::Y1, at, zoom, alt, axes).1;
-    (x, y)
 }
 
 /// The Calibration cross under the screen position `at`, within [`HIT_RADIUS`] times `scale` (the
@@ -1383,6 +1508,35 @@ pub fn side_panel_after_click(shown: Option<SidePanel>, clicked: SidePanel) -> O
     }
 }
 
+/// The program and arguments that show `folder` in the OS file manager: `explorer` on Windows,
+/// `open` on macOS, `xdg-open` elsewhere. `os` is `std::env::consts::OS`.
+pub fn open_folder_command(
+    os: &str,
+    folder: &std::path::Path,
+) -> (&'static str, Vec<std::ffi::OsString>) {
+    let program = match os {
+        "windows" => "explorer",
+        "macos" => "open",
+        _ => "xdg-open",
+    };
+    (program, vec![folder.as_os_str().to_owned()])
+}
+
+/// Show `folder` in the OS file manager. An error text (for the status line) if it is not a
+/// folder or the opener could not be started. Explorer's exit code is not checked: it is 1 even
+/// on success.
+pub fn open_folder(folder: &std::path::Path) -> Result<(), String> {
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder.", folder.display()));
+    }
+    let (program, args) = open_folder_command(std::env::consts::OS, folder);
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open {}: {e}", folder.display()))
+}
+
 /// The status line after Export all: the files written (names, in `out`) and the Figures left
 /// out with their reasons.
 pub fn export_all_message(
@@ -1414,6 +1568,55 @@ pub fn export_all_message(
         message.push_str(&format!(" Skipped: {}.", skipped.join(", ")));
     }
     message
+}
+
+/// The folder the Export to... dialog starts with: the tab's Export folder (where an Export all
+/// or an Export to last wrote), else the Figure's folder.
+pub fn export_to_default_folder(
+    export_folder: Option<&std::path::Path>,
+    figure_folder: &std::path::Path,
+) -> std::path::PathBuf {
+    export_folder.unwrap_or(figure_folder).to_path_buf()
+}
+
+/// The base name the Export to... dialog starts with: the Figure's export name.
+pub fn export_to_default_name(figure: &Figure) -> String {
+    digiplot_core::export_name(figure)
+}
+
+/// The clash list of an Export to... as the dialog shows it: one file name per line.
+pub fn export_to_clash_text(clashes: &[std::path::PathBuf]) -> String {
+    clashes
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The status line after an Export to...: the files written (names) and the folder.
+pub fn export_to_message(plan: &digiplot_core::ExportToPlan, dest: &std::path::Path) -> String {
+    let names: Vec<String> = plan
+        .paths()
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    let replaced = if plan.clashes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} replaced)", plan.clashes.len())
+    };
+    format!(
+        "Exported {} {} to {}: {}{replaced}.",
+        names.len(),
+        if names.len() == 1 { "file" } else { "files" },
+        dest.display(),
+        names.join(", ")
+    )
 }
 
 /// The label of a Shared metadata field in the Project panel (the Metadata panel's names).
@@ -1614,75 +1817,245 @@ mod tests {
         assert_eq!(url.matches('&').count(), 1);
     }
 
-    fn ticks() -> DetectedAxes {
-        let region = digiplot_core::CropRegion::new(0.0, 0.0, 400.0, 300.0).unwrap();
-        DetectedAxes {
-            region,
-            x_axis: None,
-            y_axis: None,
-            top_frame: None,
-            right_frame: None,
-            x_ticks: vec![100.5, 200.5],
-            y_ticks: vec![50.5, 250.5],
+    /// A white 400x300 image with lines: vertical x=100 (whole height) and horizontal y=250
+    /// (whole width), crossing at (100.5, 250.5); a vertical line at x=300 over rows 100..200 and
+    /// a horizontal one at y=50 over columns 150..350, each crossing nothing.
+    fn lines_image() -> digiplot_core::RgbaImage {
+        let mut img = digiplot_core::RgbaImage::from_pixel(400, 300, [255, 255, 255, 255].into());
+        let black = [0, 0, 0, 255].into();
+        for y in 0..300 {
+            img.put_pixel(100, y, black);
+        }
+        for x in 0..400 {
+            img.put_pixel(x, 250, black);
+        }
+        for y in 100..200 {
+            img.put_pixel(300, y, black);
+        }
+        for x in 150..350 {
+            img.put_pixel(x, 50, black);
+        }
+        img
+    }
+
+    fn snap(reads: Reads, at: (f64, f64)) -> CalibrationSnap {
+        snap_calibration(&lines_image(), reads, at, 1.0, true, false)
+    }
+
+    #[test]
+    fn a_crossing_sets_both_coordinates_whatever_the_slot_reads() {
+        for reads in [Reads::X, Reads::Y, Reads::Both] {
+            assert_eq!(
+                snap(reads, (103.0, 247.0)),
+                CalibrationSnap {
+                    at: (100.5, 250.5),
+                    kind: SnapKind::Crossing
+                },
+                "{reads:?}"
+            );
         }
     }
 
     #[test]
-    fn snap_moves_only_the_coordinate_the_slot_reads() {
-        let axes = ticks();
-        let at = (203.0, 252.0);
-        assert_eq!(
-            snap_calibration(X1, at, 1.0, false, Some(&axes)),
-            (200.5, 252.0)
-        );
-        assert_eq!(
-            snap_calibration(X2, at, 1.0, false, Some(&axes)),
-            (200.5, 252.0)
-        );
-        assert_eq!(
-            snap_calibration(Y1, at, 1.0, false, Some(&axes)),
-            (203.0, 250.5)
-        );
-        assert_eq!(
-            snap_calibration(Y2, at, 1.0, false, Some(&axes)),
-            (203.0, 250.5)
-        );
+    fn a_vertical_line_snaps_x_for_the_slots_that_read_x() {
+        let at = (303.0, 150.0);
+        let snapped = CalibrationSnap {
+            at: (300.5, 150.0),
+            kind: SnapKind::Vertical,
+        };
+        let free = CalibrationSnap {
+            at,
+            kind: SnapKind::None,
+        };
+        assert_eq!(snap(Reads::X, at), snapped);
+        assert_eq!(snap(Reads::Both, at), snapped);
+        assert_eq!(snap(Reads::Y, at), free);
+    }
+
+    #[test]
+    fn a_horizontal_line_snaps_y_for_the_slots_that_read_y() {
+        let at = (250.0, 53.0);
+        let snapped = CalibrationSnap {
+            at: (250.0, 50.5),
+            kind: SnapKind::Horizontal,
+        };
+        let free = CalibrationSnap {
+            at,
+            kind: SnapKind::None,
+        };
+        assert_eq!(snap(Reads::Y, at), snapped);
+        assert_eq!(snap(Reads::Both, at), snapped);
+        assert_eq!(snap(Reads::X, at), free);
+    }
+
+    #[test]
+    fn nothing_near_leaves_the_click_as_it_is() {
+        let at = (200.0, 150.0);
+        for reads in [Reads::X, Reads::Y, Reads::Both] {
+            assert_eq!(
+                snap(reads, at),
+                CalibrationSnap {
+                    at,
+                    kind: SnapKind::None
+                }
+            );
+        }
     }
 
     #[test]
     fn snap_radius_is_in_screen_pixels() {
-        let axes = ticks();
-        // 8 screen px: 8 image px at zoom 1 (inclusive), 4 at zoom 2, 16 at zoom 0.5.
+        let img = lines_image();
+        let x_after = |at_x: f64, zoom: f64| {
+            snap_calibration(&img, Reads::X, (at_x, 150.0), zoom, true, false)
+                .at
+                .0
+        };
+        // 8 screen px: 8 image px at zoom 1, 4 at zoom 2, 16 at zoom 0.5 (line centre 300.5).
+        assert_eq!(x_after(308.0, 1.0), 300.5);
+        assert_eq!(x_after(309.5, 1.0), 309.5);
+        assert_eq!(x_after(304.0, 2.0), 300.5);
+        assert_eq!(x_after(305.5, 2.0), 305.5);
+        assert_eq!(x_after(316.0, 0.5), 300.5);
+        assert_eq!(x_after(318.0, 0.5), 318.0);
+    }
+
+    #[test]
+    fn alt_snap_off_or_no_zoom_places_the_click_as_it_is() {
+        let img = lines_image();
+        let at = (103.0, 247.0);
+        let free = CalibrationSnap {
+            at,
+            kind: SnapKind::None,
+        };
         assert_eq!(
-            snap_calibration(X1, (208.5, 9.0), 1.0, false, Some(&axes)).0,
-            200.5
+            snap_calibration(&img, Reads::Both, at, 1.0, true, true),
+            free
         );
         assert_eq!(
-            snap_calibration(X1, (209.0, 9.0), 1.0, false, Some(&axes)).0,
-            209.0
+            snap_calibration(&img, Reads::Both, at, 1.0, false, false),
+            free
         );
         assert_eq!(
-            snap_calibration(X1, (204.5, 9.0), 2.0, false, Some(&axes)).0,
-            200.5
+            snap_calibration(&img, Reads::Both, at, 0.0, true, false),
+            free
         );
         assert_eq!(
-            snap_calibration(X1, (205.0, 9.0), 2.0, false, Some(&axes)).0,
-            205.0
+            snap_calibration(&img, Reads::Both, at, f64::NAN, true, false),
+            free
         );
+    }
+
+    /// The preview of a pointer at `at` over `lines_image` for the slot X1 (reads X).
+    fn preview(
+        mode: Mode,
+        slot: Option<CalibrationSlot>,
+        inside: bool,
+        on: bool,
+        alt: bool,
+        at: (f64, f64),
+    ) -> Option<CalibrationSnap> {
+        let img = lines_image();
+        snap_preview(mode, slot, inside, on, alt, |_| {
+            snap_calibration(&img, Reads::X, at, 1.0, on, alt)
+        })
+    }
+
+    #[test]
+    fn the_preview_shows_a_line_and_a_crossing_where_the_click_would_land() {
+        let line = preview(Mode::Calibrate, Some(X1), true, true, false, (103.0, 150.0));
         assert_eq!(
-            snap_calibration(X1, (216.5, 9.0), 0.5, false, Some(&axes)).0,
-            200.5
+            line,
+            Some(CalibrationSnap {
+                at: (100.5, 150.0),
+                kind: SnapKind::Vertical
+            })
+        );
+        let crossing = preview(Mode::Calibrate, Some(X1), true, true, false, (103.0, 247.0));
+        assert_eq!(
+            crossing,
+            Some(CalibrationSnap {
+                at: (100.5, 250.5),
+                kind: SnapKind::Crossing
+            })
+        );
+        // Both are what the click places, so preview and click agree.
+        assert_eq!(
+            crossing,
+            Some(snap(Reads::X, (103.0, 247.0))),
+            "the click snaps to the same position"
         );
     }
 
     #[test]
-    fn alt_or_no_detection_places_the_click_as_it_is() {
-        let axes = ticks();
-        let at = (203.0, 252.0);
-        assert_eq!(snap_calibration(X1, at, 1.0, true, Some(&axes)), at);
-        assert_eq!(snap_calibration(Y1, at, 1.0, true, Some(&axes)), at);
-        assert_eq!(snap_calibration(X1, at, 1.0, false, None), at);
-        assert_eq!(snap_calibration(X1, at, 0.0, false, Some(&axes)), at);
+    fn the_preview_is_empty_when_nothing_is_near_or_the_line_is_not_read() {
+        let nothing = (200.0, 150.0);
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, true, false, nothing),
+            None
+        );
+        // A horizontal line does not move X1 (reads X): the click would not move, so no marker.
+        let horizontal = (250.0, 53.0);
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, true, false, horizontal),
+            None
+        );
+    }
+
+    #[test]
+    fn the_preview_is_empty_with_snap_off_alt_held_or_off_the_image() {
+        let near = (103.0, 247.0);
+        let never = |_: CalibrationSlot| -> CalibrationSnap { panic!("no detection needed") };
+        // Snap off, Alt held and outside the image skip the detection altogether.
+        assert_eq!(
+            snap_preview(Mode::Calibrate, Some(X1), true, false, false, never),
+            None
+        );
+        assert_eq!(
+            snap_preview(Mode::Calibrate, Some(X1), true, true, true, never),
+            None
+        );
+        assert_eq!(
+            snap_preview(Mode::Calibrate, Some(X1), false, true, false, never),
+            None
+        );
+        // Also through the real Snap.
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, false, false, near),
+            None
+        );
+        assert_eq!(
+            preview(Mode::Calibrate, Some(X1), true, true, true, near),
+            None
+        );
+    }
+
+    #[test]
+    fn the_preview_needs_calibrate_mode_and_a_slot() {
+        let near = (103.0, 247.0);
+        for mode in [Mode::Navigate, Mode::Crop, Mode::Pick, Mode::Zone] {
+            assert_eq!(preview(mode, Some(X1), true, true, false, near), None);
+        }
+        // No next slot (no run, or all placed).
+        assert_eq!(
+            preview(Mode::Calibrate, None, true, true, false, near),
+            None
+        );
+    }
+
+    #[test]
+    fn rotation_correction_and_the_shared_cross_read_both_coordinates() {
+        assert_eq!(calibration_reads(X1, false, false), Reads::X);
+        assert_eq!(calibration_reads(X2, false, false), Reads::X);
+        assert_eq!(calibration_reads(Y1, false, false), Reads::Y);
+        assert_eq!(calibration_reads(Y2, false, false), Reads::Y);
+        for slot in [X1, X2, Y1, Y2] {
+            assert_eq!(calibration_reads(slot, false, true), Reads::Both);
+        }
+        // Shared origin: the X1/Y1 cross places both, X2 and Y2 stay on their own axis.
+        assert_eq!(calibration_reads(X1, true, false), Reads::Both);
+        assert_eq!(calibration_reads(Y1, true, false), Reads::Both);
+        assert_eq!(calibration_reads(X2, true, false), Reads::X);
+        assert_eq!(calibration_reads(Y2, true, false), Reads::Y);
     }
 
     #[test]
@@ -2518,6 +2891,62 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_help_lists_every_command() {
+        // The exhaustive match makes a new Command a compile error until it is listed here.
+        let all = [
+            Command::Undo,
+            Command::Redo,
+            Command::Delete,
+            Command::Save,
+            Command::NewTab,
+            Command::CloseTab,
+            Command::Paste,
+        ];
+        for command in all {
+            match command {
+                Command::Undo
+                | Command::Redo
+                | Command::Delete
+                | Command::Save
+                | Command::NewTab
+                | Command::CloseTab
+                | Command::Paste => {}
+            }
+        }
+        let mut accepted = Vec::new();
+        for text in ["z", "y", "s", "t", "w", "v", "\u{7f}", "\u{8}"] {
+            for (ctrl, shift) in [(false, false), (true, false), (true, true)] {
+                accepted.extend(shortcut(text, ctrl, shift));
+            }
+        }
+        for command in all {
+            assert!(accepted.contains(&command), "{command:?} has no probe");
+            assert!(
+                SHORTCUT_HELP.iter().any(|h| h.command == Some(command)),
+                "{command:?} is not in SHORTCUT_HELP"
+            );
+        }
+        for keys in ["wheel", "Esc", "Arrow", "Alt"] {
+            assert!(
+                SHORTCUT_HELP.iter().any(|h| h.keys.contains(keys)),
+                "{keys} missing"
+            );
+        }
+        assert!(
+            SHORTCUT_HELP
+                .iter()
+                .all(|h| !h.keys.is_empty() && !h.action.is_empty())
+        );
+    }
+
+    #[test]
+    fn calibrate_hints_mention_snap_and_alt() {
+        for text in [CALIBRATE_HINT, CALIBRATE_PANEL_HINT] {
+            assert!(text.contains("Snap") && text.contains("Alt"), "{text}");
+        }
+    }
+
+    #[test]
     fn shortcuts() {
         assert_eq!(shortcut("z", true, false), Some(Command::Undo));
         assert_eq!(shortcut("Z", true, true), Some(Command::Redo));
@@ -2965,29 +3394,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_origin_click_snaps_x_like_x1_and_y_like_y1() {
-        let axes = ticks(); // x ticks 100.5, 200.5; y ticks 50.5, 250.5
-        assert_eq!(
-            snap_shared_calibration((101.0, 252.0), 1.0, false, Some(&axes)),
-            (100.5, 250.5)
-        );
-        // Each axis snaps on its own: a click far from a Y tick only snaps x.
-        assert_eq!(
-            snap_shared_calibration((101.0, 150.0), 1.0, false, Some(&axes)),
-            (100.5, 150.0)
-        );
-        assert_eq!(
-            snap_shared_calibration((101.0, 252.0), 1.0, true, Some(&axes)),
-            (101.0, 252.0),
-            "Alt keeps the click"
-        );
-        assert_eq!(
-            snap_shared_calibration((101.0, 252.0), 1.0, false, None),
-            (101.0, 252.0)
-        );
-    }
-
-    #[test]
     fn shared_origin_y1_alone_is_drawn_and_hit_while_x1_is_missing() {
         let v = view();
         let mut cal = Calibration::new();
@@ -3163,6 +3569,27 @@ mod tests {
     }
 
     #[test]
+    fn open_folder_command_picks_the_opener_of_the_os() {
+        let folder = std::path::Path::new("some/folder");
+        for (os, program) in [
+            ("windows", "explorer"),
+            ("macos", "open"),
+            ("linux", "xdg-open"),
+        ] {
+            let (p, args) = open_folder_command(os, folder);
+            assert_eq!(p, program);
+            assert_eq!(args, vec![std::ffi::OsString::from("some/folder")]);
+        }
+    }
+
+    #[test]
+    fn open_folder_refuses_a_missing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = open_folder(&dir.path().join("nope")).unwrap_err();
+        assert!(err.contains("not a folder"));
+    }
+
+    #[test]
     fn export_all_message_lists_what_was_written_and_what_was_skipped() {
         use digiplot_core::{ExportAllReport, SkipReason};
         use std::path::{Path, PathBuf};
@@ -3194,6 +3621,62 @@ mod tests {
         assert!(m.contains("b (no points)"), "{m}");
         let clean = export_all_message(&ExportAllReport::default(), out);
         assert!(!clean.contains("Skipped"), "{clean}");
+    }
+
+    #[test]
+    fn export_to_starts_in_the_export_folder_else_the_figure_folder() {
+        use std::path::Path;
+        let figure_folder = Path::new("proj/fig-a");
+        assert_eq!(
+            export_to_default_folder(None, figure_folder),
+            Path::new("proj/fig-a")
+        );
+        assert_eq!(
+            export_to_default_folder(Some(Path::new("out")), figure_folder),
+            Path::new("out")
+        );
+    }
+
+    #[test]
+    fn export_to_starts_with_the_figures_export_name() {
+        let mut figure = Figure::new("fig-a");
+        assert_eq!(export_to_default_name(&figure), "fig-a");
+        figure.metadata.figure = Some("Fig. 35".to_string());
+        assert_eq!(
+            export_to_default_name(&figure),
+            digiplot_core::export_name(&figure)
+        );
+        assert_eq!(export_to_default_name(&figure), "fig-35");
+        // `figure` would overwrite figure.json: the default name never is one.
+        figure.metadata.figure = Some("Figure".to_string());
+        assert_ne!(export_to_default_name(&figure), "figure");
+        assert!(digiplot_core::validate_base_name(&export_to_default_name(&figure)).is_ok());
+    }
+
+    #[test]
+    fn export_to_texts_name_the_files() {
+        use digiplot_core::{ExportFormat, ExportToPlan};
+        use std::path::{Path, PathBuf};
+        let plan = ExportToPlan {
+            targets: vec![
+                (ExportFormat::Json, PathBuf::from("out/a.json")),
+                (ExportFormat::Csv, PathBuf::from("out/a.csv")),
+            ],
+            clashes: vec![PathBuf::from("out/a.csv")],
+        };
+        assert_eq!(export_to_clash_text(&plan.clashes), "a.csv");
+        assert_eq!(export_to_clash_text(&[]), "");
+        let m = export_to_message(&plan, Path::new("out"));
+        assert!(m.contains("2 files"), "{m}");
+        assert!(m.contains("a.json, a.csv"), "{m}");
+        assert!(m.contains("1 replaced"), "{m}");
+        let one = ExportToPlan {
+            targets: vec![(ExportFormat::Json, PathBuf::from("out/a.json"))],
+            clashes: vec![],
+        };
+        let m = export_to_message(&one, Path::new("out"));
+        assert!(m.contains("1 file "), "{m}");
+        assert!(!m.contains("replaced"), "{m}");
     }
 
     /// A Project "paper" of two Figures: "fig-a" (one Dataset of 2 Points, one of none) and

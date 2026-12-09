@@ -48,6 +48,12 @@ export struct SlotItem {
     current: bool,
 }
 
+// One line of the Help > Shortcuts dialog.
+export struct ShortcutItem {
+    keys: string,
+    action: string,
+}
+
 // One tab of the tab strip: the Project's name, unsaved changes, and whether it is the shown one.
 export struct TabItem {
     title: string,
@@ -100,6 +106,8 @@ global Brand {
     out property <color> crop-outline: root.dark ? #ffb47b : #ffc400;
     out property <color> pending: root.dark ? #ffb47b : #ff8c00;
     out property <color> rubber: root.dark ? #56d9cf : #00a2ff;
+    // The Snap preview: where a Calibration click would land on a line or crossing.
+    out property <color> snap: root.dark ? #56d9cf : #0a8f5a;
     // Behind the image (canvas, Loupe) and the text drawn there.
     out property <color> canvas: root.dark ? #0b1822 : #3a3d41;
     out property <color> canvas-text: root.dark ? #9cb3bc : #c8c8c8;
@@ -184,6 +192,52 @@ component CrossMark inherits Rectangle {
     }
 }
 
+// The Snap preview of a Calibration click or cross drag: a green cross where it would land on a line;
+// on a crossing also a ring around it, and bigger. Place it with x and y.
+component SnapMark inherits Rectangle {
+    // On a crossing of two lines, not on a single one.
+    in property <bool> crossing;
+    // Marker size factor (Settings); 1 is the base size.
+    in property <float> k: 1;
+    property <length> arm: (root.crossing ? 36px : 28px) * root.k;
+    width: root.arm;
+    height: root.arm;
+    if root.crossing: Rectangle {
+        width: 30px * root.k;
+        height: 30px * root.k;
+        border-radius: 15px * root.k;
+        border-width: 4px * root.k;
+        border-color: #ffffffb0;
+    }
+    if root.crossing: Rectangle {
+        width: 28px * root.k;
+        height: 28px * root.k;
+        border-radius: 14px * root.k;
+        border-width: 2px * root.k;
+        border-color: Brand.snap;
+    }
+    Rectangle {
+        width: 4px * root.k;
+        height: root.arm;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: root.arm;
+        height: 4px * root.k;
+        background: #ffffffb0;
+    }
+    Rectangle {
+        width: 2px * root.k;
+        height: root.arm - 2px * root.k;
+        background: Brand.snap;
+    }
+    Rectangle {
+        width: root.arm - 2px * root.k;
+        height: 2px * root.k;
+        background: Brand.snap;
+    }
+}
+
 // The image canvas: shows the region of the image (the Crop region, else the whole image), the
 // Points and the Calibration crosses, and reports pointer, wheel and key events.
 component ImageCanvas inherits Rectangle {
@@ -206,6 +260,12 @@ component ImageCanvas inherits Rectangle {
     in property <bool> panning;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // The Snap preview (Calibrate mode): where the next click, or the cross being dragged, would
+    // land on a line or crossing; at image pixel (snap-x, snap-y).
+    in property <bool> snap-visible;
+    in property <float> snap-x;
+    in property <float> snap-y;
+    in property <bool> snap-crossing;
     // The Trace zones of the active Dataset: a translucent picture (green include, red exclude)
     // covering `zone-rect` (image pixels).
     in property <bool> zone-visible;
@@ -235,7 +295,10 @@ component ImageCanvas inherits Rectangle {
     callback drag-start(pan: bool, button: int, x: float, y: float);
     callback drag-end(button: int, x: float, y: float, alt: bool);
     callback drag-cancel();
-    callback moved(x: float, y: float);
+    // `alt`: Alt is held, which places freely (no Snap).
+    callback moved(x: float, y: float, alt: bool);
+    // Alt was pressed or released while the canvas has the keyboard focus (`alt`: it is held).
+    callback alt-changed(alt: bool);
     callback left();
     callback wheel(x: float, y: float, delta-y: float);
     callback escape();
@@ -368,6 +431,14 @@ component ImageCanvas inherits Rectangle {
         y: root.sy(c.y) - self.height / 2;
     }
 
+    // The Snap preview, over the crosses.
+    if root.has-image && root.snap-visible: SnapMark {
+        crossing: root.snap-crossing;
+        k: root.marker-scale;
+        x: root.sx(root.snap-x) - self.width / 2;
+        y: root.sy(root.snap-y) - self.height / 2;
+    }
+
     // The Crop region being dragged.
     if root.rubber-visible: Rectangle {
         x: root.sx(root.rubber.x);
@@ -392,6 +463,7 @@ component ImageCanvas inherits Rectangle {
 
     keys := FocusScope {
         key-pressed(event) => {
+            root.alt-changed(event.modifiers.alt);
             if event.text == " " {
                 root.space-held = true;
                 return accept;
@@ -424,6 +496,7 @@ component ImageCanvas inherits Rectangle {
             reject
         }
         key-released(event) => {
+            root.alt-changed(event.modifiers.alt);
             if event.text == " " {
                 root.space-held = false;
                 return accept;
@@ -454,7 +527,7 @@ component ImageCanvas inherits Rectangle {
                         root.drag-end(2, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                     }
                 } else if e.kind == PointerEventKind.move {
-                    root.moved(self.mouse-x / 1px, self.mouse-y / 1px);
+                    root.moved(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                 } else if e.kind == PointerEventKind.cancel {
                     root.drag-cancel();
                 }
@@ -520,6 +593,12 @@ component ImageCanvas inherits Rectangle {
             k: root.marker-scale;
             x: root.lx(c.x) - self.width / 2;
             y: root.ly(c.y) - self.height / 2;
+        }
+        if root.snap-visible: SnapMark {
+            crossing: root.snap-crossing;
+            k: root.marker-scale;
+            x: root.lx(root.snap-x) - self.width / 2;
+            y: root.ly(root.snap-y) - self.height / 2;
         }
         // Centre crosshair, dark on a light halo so it reads on any image.
         Rectangle {
@@ -718,6 +797,32 @@ component SideItem inherits Rectangle {
     }
 }
 
+// A toggle of the View toolbar: a small button that stays highlighted while it is on. `hovered`
+// lets the window draw its tooltip above everything else.
+component ToolbarToggle inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    out property <bool> hovered: touch.has-hover;
+    callback toggled();
+    width: label.preferred-width + 20px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 24px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: root.on ? Brand.accent : Brand.border;
+        background: root.on ? Brand.selection : (touch.has-hover ? Palette.foreground.transparentize(90%) : transparent);
+        label := Text {
+            text: root.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        clicked => { root.toggled(); }
+    }
+}
+
 component Hint inherits Text {
     wrap: word-wrap;
     font-size: 11px;
@@ -736,6 +841,7 @@ export component AppWindow inherits Window {
     init => { canvas.take-focus(); }
 
     in property <string> version;
+    in property <[ShortcutItem]> shortcut-rows;
 
     // Project state, as display text.
     in property <bool> has-project;
@@ -764,6 +870,7 @@ export component AppWindow inherits Window {
     // loupe-always, which are the current values).
     in property <int> settings-loupe-factor;
     in-out property <bool> settings-loupe-always;
+    in-out property <bool> settings-reopen-tabs;
     in property <string> default-folder;
     // The side panel shown: 0 Project, 1 Calibration, 2 Datasets, 3 Metadata, 4 Export; -1 for
     // none (collapsed). Kept per window.
@@ -801,6 +908,11 @@ export component AppWindow inherits Window {
     in property <string> cursor-info;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
+    // The Snap preview (see ImageCanvas).
+    in property <bool> snap-visible;
+    in property <float> snap-x;
+    in property <float> snap-y;
+    in property <bool> snap-crossing;
     in property <string> mode-hint;
     // The Loupe (see ImageCanvas), and its settings in the side panel: magnification (0 is off).
     in property <bool> loupe-visible;
@@ -812,6 +924,8 @@ export component AppWindow inherits Window {
     in property <float> loupe-iy;
     in property <int> loupe-factor;
     in-out property <bool> loupe-always;
+    // Snap of Calibration clicks and moves (View toolbar), from the settings.
+    in property <bool> snap;
 
     // Calibration panel.
     in property <[SlotItem]> cal-slots;
@@ -907,6 +1021,19 @@ export component AppWindow inherits Window {
     in-out property <int> csv-layout;
     in property <[string]> csv-layouts: ["Long", "WPD"];
     in property <string> export-names;
+    in property <bool> has-export-folder;
+    // The Export to... dialog (the Rust side fills it before `show-export-to-dialog`): the
+    // formats checked, the destination folder and base name typed, the message of a refusal, and
+    // (after Export, when files of those names exist) the files that would be replaced, one name
+    // per line, with `export-to-confirm` set: the dialog then asks Overwrite or Cancel.
+    in-out property <bool> export-to-json: true;
+    in-out property <bool> export-to-csv: true;
+    in-out property <bool> export-to-overlay: true;
+    in-out property <string> export-to-folder;
+    in-out property <string> export-to-name;
+    in-out property <string> export-to-error;
+    in-out property <string> export-to-clashes;
+    in-out property <bool> export-to-confirm;
 
     // Status line; errors are shown in red.
     in property <string> status;
@@ -931,6 +1058,7 @@ export component AppWindow inherits Window {
     callback save-project();
     callback set-default-loupe-factor(factor: int);
     callback set-default-loupe-always(on: bool);
+    callback set-reopen-tabs(on: bool);
     callback settings-choose-folder();
     callback settings-clear-folder();
     callback settings-marker-size(index: int);
@@ -949,7 +1077,8 @@ export component AppWindow inherits Window {
     callback canvas-drag-end(button: int, x: float, y: float, alt: bool);
     callback canvas-drag-cancel();
     callback report-bug();
-    callback canvas-moved(x: float, y: float);
+    callback canvas-moved(x: float, y: float, alt: bool);
+    callback canvas-alt-changed(alt: bool);
     callback canvas-left();
     callback canvas-wheel(x: float, y: float, delta-y: float);
     callback canvas-escape();
@@ -957,6 +1086,7 @@ export component AppWindow inherits Window {
     callback canvas-nudge(dx: int, dy: int, shift: bool);
     callback loupe-set-factor(factor: int);
     callback loupe-set-always(on: bool);
+    callback snap-set(on: bool);
     callback side-panel-click(index: int);
 
     callback cal-apply(x1: string, x2: string, y1: string, y2: string);
@@ -991,6 +1121,11 @@ export component AppWindow inherits Window {
     callback export-overlay();
     callback export-csv();
     callback export-all();
+    callback export-to-open();
+    callback export-to-browse();
+    callback export-to-run(folder: string, name: string, json: bool, csv: bool, overlay: bool, overwrite: bool);
+    callback open-figure-folder();
+    callback open-export-folder();
     callback add-figure-image();
     callback add-figure-clipboard();
     callback figure-rename(name: string);
@@ -1033,6 +1168,16 @@ export component AppWindow inherits Window {
     // (A button that closed the popup itself lost the rest of its handler, the answer included.)
     public function hide-draft-dialog() {
         draft-dialog.close();
+    }
+
+    // Show the Export to... dialog (the Rust side calls this once it has filled it).
+    public function show-export-to-dialog() {
+        export-to-dialog.show();
+    }
+
+    // The Rust side hides the dialog once the files are written.
+    public function hide-export-to-dialog() {
+        export-to-dialog.close();
     }
 
     // The canvas, or the Start page while the active tab is empty (the canvas is hidden then).
@@ -1135,6 +1280,10 @@ export component AppWindow inherits Window {
                 activated => { about.show(); }
             }
             MenuItem {
+                title: "Shortcuts";
+                activated => { shortcuts.show(); }
+            }
+            MenuItem {
                 title: "Report a bug";
                 activated => { root.report-bug(); }
             }
@@ -1164,6 +1313,11 @@ export component AppWindow inherits Window {
                     text: "always on";
                     checked <=> root.loupe-always;
                     toggled => { root.loupe-set-always(self.checked); root.focus-canvas(); }
+                }
+                snap-toggle := ToolbarToggle {
+                    text: "Snap";
+                    on: root.snap;
+                    toggled => { root.snap-set(!root.snap); root.focus-canvas(); }
                 }
             }
         }
@@ -1373,6 +1527,10 @@ export component AppWindow inherits Window {
                         panning: root.panning;
                         markers: root.markers;
                         crosses: root.crosses;
+                        snap-visible: root.snap-visible;
+                        snap-x: root.snap-x;
+                        snap-y: root.snap-y;
+                        snap-crossing: root.snap-crossing;
                         marker-scale: root.marker-scale;
                         loupe-visible: root.loupe-visible;
                         loupe-size: root.loupe-size;
@@ -1385,7 +1543,8 @@ export component AppWindow inherits Window {
                         drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
                         drag-end(button, x, y, alt) => { root.canvas-drag-end(button, x, y, alt); }
                         drag-cancel => { root.canvas-drag-cancel(); }
-                        moved(x, y) => { root.canvas-moved(x, y); }
+                        moved(x, y, alt) => { root.canvas-moved(x, y, alt); }
+                        alt-changed(alt) => { root.canvas-alt-changed(alt); }
                         left => { root.canvas-left(); }
                         wheel(x, y, d) => { root.canvas-wheel(x, y, d); }
                         escape => { root.canvas-escape(); }
@@ -2050,10 +2209,27 @@ export component AppWindow inherits Window {
                                                 }
                                                 Hint { text: "CSV layout: Long is one row per Point; WPD puts the Datasets side by side."; }
                                                 Button {
+                                                    text: "Export to…";
+                                                    clicked => { root.export-to-open(); }
+                                                }
+                                                Hint { text: "This Figure under a name, in a folder you choose, with the formats you check."; }
+                                                Button {
                                                     text: "Export all…";
                                                     clicked => { root.export-all(); canvas.take-focus(); }
                                                 }
                                                 Hint { text: "Every calibrated Figure with Points, as JSON, CSV and Overlay, into a folder you choose."; }
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    Button {
+                                                        text: "Open Figure folder";
+                                                        clicked => { root.open-figure-folder(); canvas.take-focus(); }
+                                                    }
+                                                    Button {
+                                                        text: "Open export folder";
+                                                        enabled: root.has-export-folder;
+                                                        clicked => { root.open-export-folder(); canvas.take-focus(); }
+                                                    }
+                                                }
                                                 command-edit := TextEdit {
                                                     height: 84px;
                                                     read-only: true;
@@ -2256,6 +2432,63 @@ export component AppWindow inherits Window {
         }
     }
 
+    // The tooltip of the Snap toggle, over the tab strip below the toolbar.
+    if snap-toggle.hovered: Rectangle {
+        x: snap-toggle.absolute-position.x;
+        y: snap-toggle.absolute-position.y + snap-toggle.height + 2px;
+        width: snap-tip.preferred-width + 16px;
+        height: snap-tip.preferred-height + 10px;
+        background: Brand.surface;
+        border-width: 1px;
+        border-color: Brand.border;
+        border-radius: 3px;
+        snap-tip := Text {
+            text: "Snap Calibration clicks to lines and crossings; hold Alt to place freely";
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // Help > Shortcuts: the keyboard and mouse shortcuts, from the Rust side's list.
+    shortcuts := PopupWindow {
+        x: (root.width - 640px) / 2;
+        y: 40px;
+        width: 640px;
+        Rectangle {
+            background: Brand.surface;
+            border-width: 1px;
+            border-color: Brand.border;
+            border-radius: 6px;
+            VerticalBox {
+                Text {
+                    text: "Shortcuts";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                for row in root.shortcut-rows: HorizontalBox {
+                    spacing: 12px;
+                    padding: 0px;
+                    Text {
+                        text: row.keys;
+                        font-weight: 600;
+                        width: 220px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: row.action;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                }
+                Button {
+                    text: "Close";
+                    clicked => { shortcuts.close(); }
+                }
+            }
+        }
+    }
+
     about := PopupWindow {
         x: (root.width - 440px) / 2;
         y: 60px;
@@ -2397,6 +2630,139 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Export the shown Figure under a chosen name, into a chosen folder, in the formats checked.
+    // Export asks the Rust side to check the input and write; a refusal comes back in
+    // `export-to-error`, files that would be replaced in `export-to-clashes` (Overwrite or Cancel).
+    export-to-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 480px) / 2;
+        y: 80px;
+        width: 480px;
+        Rectangle {
+            background: Brand.surface;
+            border-width: 1px;
+            border-color: Brand.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Export to…";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                if !root.export-to-confirm : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Formats";
+                        font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        CheckBox {
+                            text: "JSON";
+                            checked <=> root.export-to-json;
+                        }
+                        CheckBox {
+                            text: "CSV";
+                            checked <=> root.export-to-csv;
+                        }
+                        CheckBox {
+                            text: "Overlay";
+                            checked <=> root.export-to-overlay;
+                        }
+                    }
+                    Text {
+                        text: "CSV layout";
+                        font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        for label[index] in root.csv-layouts: Button {
+                            text: label;
+                            primary: root.csv-layout == index;
+                            clicked => { root.csv-layout-set(index); }
+                        }
+                    }
+                    Text {
+                        text: "Folder";
+                        font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.export-to-folder;
+                            placeholder-text: "Destination folder";
+                        }
+                        Button {
+                            text: "Browse…";
+                            clicked => { root.export-to-browse(); }
+                        }
+                    }
+                    Text {
+                        text: "Name (without extension)";
+                        font-weight: 600;
+                    }
+                    LineEdit {
+                        text <=> root.export-to-name;
+                        placeholder-text: "e.g. fig-35";
+                        accepted => {
+                            root.export-to-run(root.export-to-folder, root.export-to-name, root.export-to-json, root.export-to-csv, root.export-to-overlay, false);
+                        }
+                    }
+                    Hint { text: "Writes <name>.json, <name>.csv and <name>.overlay.png for the formats checked."; }
+                }
+                if root.export-to-confirm : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "These files already exist and would be replaced:";
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.export-to-clashes;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.export-to-error != "" : Text {
+                    text: root.export-to-error;
+                    color: #e0443e;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    if !root.export-to-confirm : Button {
+                        text: "Cancel";
+                        clicked => { export-to-dialog.close(); root.focus-canvas(); }
+                    }
+                    if !root.export-to-confirm : Button {
+                        text: "Export";
+                        primary: true;
+                        clicked => {
+                            root.export-to-run(root.export-to-folder, root.export-to-name, root.export-to-json, root.export-to-csv, root.export-to-overlay, false);
+                        }
+                    }
+                    // Back to the form: nothing was written, the name or folder can be changed.
+                    if root.export-to-confirm : Button {
+                        text: "Cancel";
+                        clicked => {
+                            root.export-to-confirm = false;
+                            root.export-to-clashes = "";
+                        }
+                    }
+                    if root.export-to-confirm : Button {
+                        text: "Overwrite";
+                        primary: true;
+                        clicked => {
+                            root.export-to-run(root.export-to-folder, root.export-to-name, root.export-to-json, root.export-to-csv, root.export-to-overlay, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     settings-dialog := PopupWindow {
         close-policy: no-auto-close;
         x: (root.width - 460px) / 2;
@@ -2430,6 +2796,11 @@ export component AppWindow inherits Window {
                     text: "Always show by default";
                     checked <=> root.settings-loupe-always;
                     toggled => { root.set-default-loupe-always(self.checked); }
+                }
+                CheckBox {
+                    text: "Reopen last tabs at start";
+                    checked <=> root.settings-reopen-tabs;
+                    toggled => { root.set-reopen-tabs(self.checked); }
                 }
                 Text {
                     text: "Default Project folder (where Save starts)";
