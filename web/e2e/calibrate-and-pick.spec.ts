@@ -34,6 +34,18 @@ const ZOOM = 4;
 const FIT_MARGIN = 12; // View::fit: free space on each side, screen pixels
 const SIDE_WIDTH = 300; // the side panel, see style.css
 
+/**
+ * Resize the window and wait until the canvas follows. The canvas takes its size from a
+ * ResizeObserver, which runs in a later frame than the resize; measuring before then sees the old
+ * size and makes the sizing loop below overshoot.
+ */
+async function resize(page: Page, size: { width: number; height: number }): Promise<void> {
+  await page.setViewportSize(size);
+  await page.evaluate(
+    () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
+  );
+}
+
 async function open(page: Page): Promise<void> {
   await page.goto("/");
   await page.waitForFunction(() => !!window.__digiplot);
@@ -43,14 +55,14 @@ async function open(page: Page): Promise<void> {
   // Size the window so that the fit zoom is exactly ZOOM and the image offset is whole pixels.
   const w = project.image_width * ZOOM + 2 * FIT_MARGIN;
   const h = project.image_height * ZOOM + 2 * FIT_MARGIN + 40;
-  await page.setViewportSize({ width: SIDE_WIDTH + w, height: 900 });
+  await resize(page, { width: SIDE_WIDTH + w, height: 900 });
   for (let i = 0; i < 4; i++) {
     const box = (await page.getByTestId("canvas").boundingBox())!;
     const dw = w - box.width;
     const dh = box.height - h;
     if (dw === 0 && dh >= 0 && Math.round(box.y) === box.y && (box.height - project.image_height * ZOOM) % 2 === 0) break;
     const size = page.viewportSize()!;
-    await page.setViewportSize({
+    await resize(page, {
       width: size.width + dw,
       height: size.height + (dh < 0 ? -dh : (box.height - project.image_height * ZOOM) % 2),
     });

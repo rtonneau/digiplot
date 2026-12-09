@@ -29,10 +29,11 @@ use digiplot_core::editor::{
 };
 use digiplot_core::{
     CalibrationPoint, CalibrationSlot, ColourMetric, CropRegion, CsvLayout, DatasetRef, Figure,
-    MetaField, Operation, Project, ProjectBytes, ProjectError, SHARED_FIELDS, SnapKind, add_figure,
-    apply, apply_shared_field, apply_with_image, export_all_bytes, export_all_zip,
-    export_all_zip_name, export_figure_bytes, export_name, field_text, format_hex, format_value,
-    pasted_name, rasterise_zones, remove_figure, rename_figure, set_field, set_shared_field,
+    MetaField, Operation, PointSnapKind, Project, ProjectBytes, ProjectError, SHARED_FIELDS,
+    SnapKind, add_figure, apply, apply_shared_field, apply_with_image, export_all_bytes,
+    export_all_zip, export_all_zip_name, export_figure_bytes, export_name, field_text, format_hex,
+    format_value, pasted_name, rasterise_zones, remove_figure, rename_figure, set_field,
+    set_shared_field,
 };
 use digiplot_core::{
     TraceIdentity, TraceJob, TraceOutput, ZoneShape, ZoneStamp, apply_traced_points,
@@ -538,6 +539,25 @@ impl Editor {
         let rotation = s.figure().calibration.rotation_correction;
         let reads = editor::calibration_reads(slot, shared, rotation);
         editor::snap_calibration(&s.image, reads, at, s.view.zoom(), self.snap, alt)
+    }
+
+    /// A Pick click or Point drag released at its position, resolved through the Point snap (see
+    /// [`editor::snap_point_action`]): onto the Marker symbol or curve of the Dataset colour,
+    /// unless Snap is off or Alt was held. Any other action is returned as it is.
+    fn snapped_point_action(&self, action: Action) -> Action {
+        let Some(tab) = self.tab() else {
+            return action;
+        };
+        let s = &tab.session;
+        editor::snap_point_action(
+            action,
+            &s.image,
+            s.figure(),
+            tab.selection.active,
+            s.view.zoom(),
+            self.snap,
+            self.hover_alt,
+        )
     }
 
     fn point_text(&self, dataset: usize, point: usize) -> String {
@@ -1152,7 +1172,7 @@ impl Editor {
             Some(Mode::Navigate) => "Navigate: left drag pans; a click selects a Point or a Calibration cross (and never adds one), a click on empty canvas deselects. In every mode the wheel zooms, and a middle or right drag, or Space + drag, pans.",
             Some(Mode::Crop) => "Crop: drag a rectangle over the region to keep. Esc leaves.",
             Some(Mode::Calibrate) => editor::CALIBRATE_HINT,
-            Some(Mode::Pick) => "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo.",
+            Some(Mode::Pick) => editor::PICK_HINT,
             Some(Mode::Zone) => "Zone: drag to paint the active Dataset's Trace zone with the brush (green include, red exclude, Eraser removes either). Trace then searches only the included pixels, never the excluded ones.",
             None => "",
         }
@@ -1313,6 +1333,7 @@ impl Editor {
         };
         let (drag, action) = std::mem::take(&mut tab.drag).release(&scene, button, (x, y));
         tab.drag = drag;
+        let action = self.snapped_point_action(action);
         self.apply_action(action);
     }
 
@@ -2280,7 +2301,25 @@ impl Editor {
         let view = &s.view;
         let (offset_x, offset_y) = view.offset();
 
-        let moving_point = tab.drag.moving_point();
+        // In Pick mode the Point being dragged is shown where the release would put it (the Point
+        // snap), and what it snapped to is the Snap preview.
+        let pick = tab.mode == Mode::Pick && !tab.eyedropper;
+        let moving_snap = if pick {
+            editor::moving_point_snapped(
+                &tab.drag,
+                &s.image,
+                figure,
+                view.zoom(),
+                self.snap,
+                self.hover_alt,
+            )
+        } else {
+            None
+        };
+        let moving_point = match moving_snap {
+            Some((hit, snap)) => Some((hit, (snap.x, snap.y))),
+            None => tab.drag.moving_point(),
+        };
         let n = figure.datasets.len();
         let order = (0..n)
             .filter(|d| Some(*d) != tab.selection.active)
@@ -2362,8 +2401,43 @@ impl Editor {
         };
 
         // Where the next Calibration click, or the cross being dragged, would land.
+        let point_kind = |kind: PointSnapKind| match kind {
+            PointSnapKind::MarkerSymbol => "marker",
+            _ => "curve",
+        };
         let snap_preview = if tab.eyedropper {
             None
+        } else if pick {
+            // Pick: where the dragged Point or the next click lands, when it snaps to a Marker
+            // symbol or a curve.
+            let preview = match moving_snap {
+                Some((_, snap)) => Some(snap).filter(|s| s.snapped()),
+                None => {
+                    let hovering = matches!(tab.drag, Drag::None | Drag::Click { .. });
+                    let at = self
+                        .pointer
+                        .filter(|&(x, y)| hovering && view.shows(x, y))
+                        .map(|(x, y)| view.screen_to_image(x, y));
+                    let active = tab.selection.active.and_then(|d| figure.datasets.get(d));
+                    at.and_then(|at| {
+                        editor::point_snap_preview(
+                            tab.mode,
+                            true,
+                            &s.image,
+                            at,
+                            active,
+                            view.zoom(),
+                            self.snap,
+                            self.hover_alt,
+                        )
+                    })
+                }
+            };
+            preview.map(|p| SnapOut {
+                x: p.x,
+                y: p.y,
+                kind: point_kind(p.kind),
+            })
         } else {
             let cursor = self
                 .pointer

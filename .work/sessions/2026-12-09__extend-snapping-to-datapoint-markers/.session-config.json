@@ -1,0 +1,214 @@
+{
+  "session_id": "2026-12-09__extend-snapping-to-datapoint-markers",
+  "feature_name": "extend snapping to datapoint markers",
+  "scratch_dir": ".scratch/tests/2026-12-09__extend-snapping-to-datapoint-markers",
+  "created_at": "2026-12-09T15:16:01.862Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-09T15:16:01.862Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T15:16:01.861Z",
+      "event": "branch_created",
+      "phase": "grill",
+      "detail": {
+        "branch": "feat/extend-snapping-to-datapoint-markers",
+        "base": "main",
+        "worktree": "C:\\DEV\\RUST\\digiplot-worktrees\\2026-12-09__extend-snapping-to-datapoint-markers"
+      }
+    },
+    {
+      "at": "2026-12-09T15:20:24.316Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-09T15:20:55.190Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T15:20:55.412Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T15:22:53.417Z",
+      "event": "branch_renamed",
+      "phase": "plan",
+      "detail": {
+        "from": "feat/extend-snapping-to-datapoint-markers",
+        "to": "feat/point-snap-marker-symbols"
+      }
+    },
+    {
+      "at": "2026-12-09T15:22:53.446Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-point-snap.md",
+        "02-plan/tickets/02-editor-point-snap.md",
+        "02-plan/tickets/03-desktop-point-snap.md",
+        "02-plan/tickets/04-web-point-snap.md"
+      ],
+      "detail": {
+        "tickets": 4
+      }
+    },
+    {
+      "at": "2026-12-09T15:23:03.991Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-point-snap.md",
+        "03-implement/01-core-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-point-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T15:28:51.029Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-point-snap",
+        "commit": "88fe444"
+      }
+    },
+    {
+      "at": "2026-12-09T15:28:55.159Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-editor-point-snap.md",
+        "03-implement/02-editor-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-editor-point-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T15:33:36.709Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-editor-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-editor-point-snap",
+        "commit": "f77ccaa"
+      }
+    },
+    {
+      "at": "2026-12-09T15:33:40.184Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-desktop-point-snap.md",
+        "03-implement/03-desktop-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-desktop-point-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T15:40:46.298Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-desktop-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-desktop-point-snap",
+        "commit": "54666ae"
+      }
+    },
+    {
+      "at": "2026-12-09T15:40:46.972Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-web-point-snap.md",
+        "03-implement/04-web-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-web-point-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T15:45:10.607Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/04-web-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-web-point-snap",
+        "commit": "f285104"
+      }
+    },
+    {
+      "at": "2026-12-09T15:45:18.557Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-09T15:45:26.239Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/15"
+      }
+    },
+    {
+      "at": "2026-12-09T15:45:18.887Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "git": {
+    "branch": "feat/point-snap-marker-symbols",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-09T15:16:01.861Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/15",
+    "worktree_path": "C:\\DEV\\RUST\\digiplot-worktrees\\2026-12-09__extend-snapping-to-datapoint-markers"
+  },
+  "current_phase": "finished",
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 1,
+    "path": ".work/changelog/2026-12-09__extend-snapping-to-datapoint-markers.md",
+    "written_at": "2026-12-09T15:45:18.542Z"
+  },
+  "finished_at": "2026-12-09T15:45:18.887Z"
+}

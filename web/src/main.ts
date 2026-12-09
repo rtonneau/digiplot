@@ -241,7 +241,7 @@ async function start(): Promise<void> {
       view.invalidate();
     });
     snap.append(snapBox, " Snap");
-    snap.title = "Calibration clicks and cross drags snap to lines and crossings; hold Alt to place freely";
+    snap.title = "Calibration clicks and cross drags snap to lines and crossings, Pick clicks and Point drags to the Marker symbols and curves of the Dataset colour; hold Alt to place freely";
 
     const loupeSelect = document.createElement("select");
     loupeSelect.dataset.testid = "loupe-factor";

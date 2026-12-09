@@ -34,6 +34,7 @@ pub mod io;
 pub mod metadata;
 pub mod ops;
 pub mod overlay;
+pub mod point_snap;
 pub mod project;
 pub mod project_file;
 pub mod snap;
@@ -86,6 +87,7 @@ pub use overlay::{
     PALETTE, dataset_colour, overlay_file_name, overlay_file_name_for, overlay_png_bytes,
     render_overlay,
 };
+pub use point_snap::{MAX_SYMBOL_SIZE, PointSnap, PointSnapKind, snap_point};
 pub use project::{
     CropRegion, Dataset, Figure, Point, Project, ProjectError, SharedMetadata, ZoneMode, ZoneShape,
     ZoneStamp,

@@ -760,7 +760,7 @@ fn pixel_span(lo: f64, hi: f64, max: u32) -> (usize, usize) {
 }
 
 /// One colour to match, within a tolerance by a metric.
-struct Matcher {
+pub(crate) struct Matcher {
     rgb: [f64; 3],
     lab: [f64; 3],
     metric: ColourMetric,
@@ -768,13 +768,27 @@ struct Matcher {
 }
 
 impl Matcher {
-    fn new(colour: [u8; 3], metric: ColourMetric, tolerance: f64) -> Self {
+    pub(crate) fn new(colour: [u8; 3], metric: ColourMetric, tolerance: f64) -> Self {
         Self {
             rgb: colour.map(f64::from),
             lab: srgb_to_lab(colour),
             metric,
             tolerance,
         }
+    }
+
+    /// Whether an image pixel (RGBA, composited over white) matches, with the same test Auto-trace
+    /// uses on the whole image.
+    pub(crate) fn matches_pixel(&self, pixel: [u8; 4]) -> bool {
+        let [r, g, b, a] = pixel;
+        let cover = f64::from(a) / 255.0;
+        let shown = [r, g, b].map(|c| cover * f64::from(c) + (1.0 - cover) * 255.0);
+        let lab = if self.metric == ColourMetric::DeltaE {
+            srgb_to_lab(shown.map(|c| c.round() as u8))
+        } else {
+            [0.0; 3]
+        };
+        self.matches(shown, lab)
     }
 
     /// Whether a pixel shown as `shown` (over white) matches; `lab` is its CIELAB colour.

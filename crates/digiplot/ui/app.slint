@@ -192,16 +192,31 @@ component CrossMark inherits Rectangle {
     }
 }
 
-// The Snap preview of a Calibration click or cross drag: a green cross where it would land on a line;
+// The Snap preview of a Calibration click or cross drag, or of a Pick click or Point drag: a green cross where it would land on a line;
 // on a crossing also a ring around it, and bigger. Place it with x and y.
 component SnapMark inherits Rectangle {
     // On a crossing of two lines, not on a single one.
     in property <bool> crossing;
+    // Pick mode, a Point's snap: 0 not a Point snap, 1 the centre of a Marker symbol (a square
+    // frame round the cross), 2 a curve (a smaller, plain cross).
+    in property <int> point-kind: 0;
     // Marker size factor (Settings); 1 is the base size.
     in property <float> k: 1;
-    property <length> arm: (root.crossing ? 36px : 28px) * root.k;
+    property <length> arm: (root.crossing ? 36px : root.point-kind == 2 ? 20px : 28px) * root.k;
     width: root.arm;
     height: root.arm;
+    if root.point-kind == 1: Rectangle {
+        width: 26px * root.k;
+        height: 26px * root.k;
+        border-width: 4px * root.k;
+        border-color: #ffffffb0;
+    }
+    if root.point-kind == 1: Rectangle {
+        width: 24px * root.k;
+        height: 24px * root.k;
+        border-width: 2px * root.k;
+        border-color: Brand.snap;
+    }
     if root.crossing: Rectangle {
         width: 30px * root.k;
         height: 30px * root.k;
@@ -266,6 +281,8 @@ component ImageCanvas inherits Rectangle {
     in property <float> snap-x;
     in property <float> snap-y;
     in property <bool> snap-crossing;
+    // The Point snap kind, see SnapMark.point-kind; 0 for a Calibration snap.
+    in property <int> snap-point-kind;
     // The Trace zones of the active Dataset: a translucent picture (green include, red exclude)
     // covering `zone-rect` (image pixels).
     in property <bool> zone-visible;
@@ -434,6 +451,7 @@ component ImageCanvas inherits Rectangle {
     // The Snap preview, over the crosses.
     if root.has-image && root.snap-visible: SnapMark {
         crossing: root.snap-crossing;
+        point-kind: root.snap-point-kind;
         k: root.marker-scale;
         x: root.sx(root.snap-x) - self.width / 2;
         y: root.sy(root.snap-y) - self.height / 2;
@@ -596,6 +614,7 @@ component ImageCanvas inherits Rectangle {
         }
         if root.snap-visible: SnapMark {
             crossing: root.snap-crossing;
+            point-kind: root.snap-point-kind;
             k: root.marker-scale;
             x: root.lx(root.snap-x) - self.width / 2;
             y: root.ly(root.snap-y) - self.height / 2;
@@ -913,6 +932,8 @@ export component AppWindow inherits Window {
     in property <float> snap-x;
     in property <float> snap-y;
     in property <bool> snap-crossing;
+    // The Point snap kind, see SnapMark.point-kind; 0 for a Calibration snap.
+    in property <int> snap-point-kind;
     in property <string> mode-hint;
     // The Loupe (see ImageCanvas), and its settings in the side panel: magnification (0 is off).
     in property <bool> loupe-visible;
@@ -1542,6 +1563,7 @@ export component AppWindow inherits Window {
                         snap-x: root.snap-x;
                         snap-y: root.snap-y;
                         snap-crossing: root.snap-crossing;
+                        snap-point-kind: root.snap-point-kind;
                         marker-scale: root.marker-scale;
                         loupe-visible: root.loupe-visible;
                         loupe-size: root.loupe-size;
@@ -2458,7 +2480,7 @@ export component AppWindow inherits Window {
         border-color: Brand.border;
         border-radius: 3px;
         snap-tip := Text {
-            text: "Snap Calibration clicks to lines and crossings; hold Alt to place freely";
+            text: "Snap Calibration clicks to lines and crossings, Pick Points to Marker symbols and curves; Alt places freely";
             font-size: 11px;
             horizontal-alignment: center;
             vertical-alignment: center;

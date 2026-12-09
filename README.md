@@ -78,6 +78,12 @@ notices, in Teams), use `scripts/package-windows.ps1`: [docs/release.md](docs/re
 - **Pick**: a click adds a Point to the active Dataset; drag a Point to move it; right-click it,
   or select it and press Delete, to remove it. The Datasets panel adds, renames, deletes and
   selects Datasets.
+  **Snap**: a click or a Point drag snaps to the centre of the Marker symbol (dot, circle,
+  square, triangle) of the Dataset colour under the pointer, or, with no symbol near, to the
+  centre line of the curve of that colour. A marker on the image and in the Loupe shows where the
+  Point will land (a square frame on a symbol, a smaller plain cross on a curve), and a dragged
+  Point is shown there as well. The **Snap** toggle turns it off; hold **Alt** to place a Point
+  freely.
 - **Trace**: fill the active Dataset from its colour, as a line or as markers.
 - **Ctrl+Z** / **Ctrl+Y** (or Ctrl+Shift+Z): undo and redo. **Ctrl+S** saves.
 - **Metadata**: the fields `literarthur digitise` asks for. **Copy command** puts the command in
