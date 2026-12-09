@@ -335,6 +335,13 @@ impl App {
         self.save_settings();
     }
 
+    /// Settings dialog: reopen the last tabs at the next start. Saved. The tabs are tracked
+    /// whatever it is, so turning it on keeps the ones open now.
+    fn set_reopen_tabs(&mut self, on: bool) {
+        self.settings.reopen_tabs = on;
+        self.save_settings();
+    }
+
     /// A click on an item of the side toolbar: open its panel, or collapse the one shown.
     fn side_panel_click(&mut self, panel: SidePanel) {
         self.side_panel = state::side_panel_after_click(self.side_panel, panel);
@@ -2553,6 +2560,7 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_loupe_always(app.loupe_always);
     ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
     ui.set_settings_loupe_always(app.settings.loupe_always);
+    ui.set_settings_reopen_tabs(app.settings.reopen_tabs);
     ui.set_default_folder(
         app.settings
             .default_folder
@@ -3751,10 +3759,7 @@ impl Ctx {
     fn start_tabs(&self) {
         let (folders, active) = {
             let app = self.app.borrow();
-            (
-                app.settings.open_tabs.clone(),
-                app.settings.active_tab.clone(),
-            )
+            app.settings.tabs_to_reopen()
         };
         let drafts = self.app.borrow().drafts_dir();
         let restored = tabs::restore(&folders, active.as_deref(), drafts.as_deref());
@@ -4079,6 +4084,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_set_default_loupe_always(move |on| {
         c.update(move |_, app| app.set_default_loupe_always(on))
     });
+    let c = ctx.clone();
+    ui.on_set_reopen_tabs(move |on| c.update(move |_, app| app.set_reopen_tabs(on)));
     let c = ctx.clone();
     ui.on_settings_choose_folder(move || c.choose_default_folder());
     let c = ctx.clone();

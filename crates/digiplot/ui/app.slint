@@ -764,6 +764,7 @@ export component AppWindow inherits Window {
     // loupe-always, which are the current values).
     in property <int> settings-loupe-factor;
     in-out property <bool> settings-loupe-always;
+    in-out property <bool> settings-reopen-tabs;
     in property <string> default-folder;
     // The side panel shown: 0 Project, 1 Calibration, 2 Datasets, 3 Metadata, 4 Export; -1 for
     // none (collapsed). Kept per window.
@@ -931,6 +932,7 @@ export component AppWindow inherits Window {
     callback save-project();
     callback set-default-loupe-factor(factor: int);
     callback set-default-loupe-always(on: bool);
+    callback set-reopen-tabs(on: bool);
     callback settings-choose-folder();
     callback settings-clear-folder();
     callback settings-marker-size(index: int);
@@ -2430,6 +2432,11 @@ export component AppWindow inherits Window {
                     text: "Always show by default";
                     checked <=> root.settings-loupe-always;
                     toggled => { root.set-default-loupe-always(self.checked); }
+                }
+                CheckBox {
+                    text: "Reopen last tabs at start";
+                    checked <=> root.settings-reopen-tabs;
+                    toggled => { root.set-reopen-tabs(self.checked); }
                 }
                 Text {
                     text: "Default Project folder (where Save starts)";

@@ -147,6 +147,9 @@ pub struct Settings {
     /// Whether a line trace follows its hidden stretches along the other Datasets' curves
     /// (glossary: Hidden stretch); on by default.
     pub trace_follow_hidden: bool,
+    /// Whether the next start reopens the saved tabs (Settings ▸ Reopen last tabs at start); off
+    /// by default: the app then starts on one empty Start page. The tabs are tracked either way.
+    pub reopen_tabs: bool,
     /// Recent Project folders, newest first.
     pub recent: Vec<PathBuf>,
     /// The Project folder of every open tab, in tab order, reopened fresh from disk at the next
@@ -171,6 +174,7 @@ impl Default for Settings {
             trace_n: DEFAULT_POINTS,
             trace_sampling: LineSampling::default(),
             trace_follow_hidden: true,
+            reopen_tabs: false,
             recent: Vec::new(),
             open_tabs: Vec::new(),
             active_tab: None,
@@ -225,6 +229,16 @@ impl Settings {
         self.open_tabs = folders;
         self.active_tab = active;
         changed
+    }
+
+    /// The tabs to reopen at start and the active one: the saved ones when `reopen_tabs` is on,
+    /// none when it is off.
+    pub fn tabs_to_reopen(&self) -> (Vec<PathBuf>, Option<PathBuf>) {
+        if self.reopen_tabs {
+            (self.open_tabs.clone(), self.active_tab.clone())
+        } else {
+            (Vec::new(), None)
+        }
     }
 
     /// Drop `folder` from the Recent Projects.
@@ -336,6 +350,7 @@ mod tests {
         assert!(s.trace_follow_hidden);
         assert!(s.recent.is_empty());
         assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
+        assert!(!s.reopen_tabs);
     }
 
     #[test]
@@ -443,6 +458,7 @@ mod tests {
             trace_sampling: LineSampling::EvenInX,
             trace_follow_hidden: false,
             csv_layout: CsvLayoutSetting::Wpd,
+            reopen_tabs: true,
             recent: vec![p("x"), p("y")],
             open_tabs: vec![p("x"), p("z")],
             active_tab: Some(p("z")),
@@ -555,6 +571,52 @@ mod tests {
         assert_eq!(back.active_tab, Some(p("a")));
         // The tabs are not in the Recent Projects, and the other way round.
         assert!(back.recent.is_empty());
+    }
+
+    #[test]
+    fn reopen_defaults_to_off() {
+        assert!(!Settings::default().reopen_tabs);
+    }
+
+    #[test]
+    fn reopen_an_old_file_without_it_loads_with_it_off() {
+        let old: Settings =
+            serde_json::from_str(r#"{"open_tabs": ["a"], "active_tab": "a"}"#).unwrap();
+        assert!(!old.reopen_tabs);
+        assert_eq!(old.open_tabs, [p("a")]);
+    }
+
+    #[test]
+    fn reopen_round_trips_through_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            reopen_tabs: true,
+            ..Settings::default()
+        };
+        s.save(dir.path()).unwrap();
+        assert!(Settings::load(dir.path()).reopen_tabs);
+    }
+
+    #[test]
+    fn reopen_helper_gives_the_saved_tabs_only_when_on() {
+        let mut s = Settings::default();
+        s.set_open_tabs(vec![p("a"), p("b")], Some(p("b")));
+        assert_eq!(s.tabs_to_reopen(), (vec![], None), "off: nothing");
+        s.reopen_tabs = true;
+        assert_eq!(
+            s.tabs_to_reopen(),
+            (vec![p("a"), p("b")], Some(p("b"))),
+            "on: the saved tabs"
+        );
+    }
+
+    #[test]
+    fn reopen_tabs_are_still_tracked_while_it_is_off() {
+        let mut s = Settings::default();
+        assert!(!s.reopen_tabs);
+        assert!(s.set_open_tabs(vec![p("a")], Some(p("a"))));
+        assert_eq!(s.open_tabs, [p("a")]);
+        assert_eq!(s.active_tab, Some(p("a")));
     }
 
     #[test]
