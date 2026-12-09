@@ -209,6 +209,30 @@
         "ticket": "06-gui-snap-click-drag-toggle",
         "commit": "c449ae0"
       }
+    },
+    {
+      "at": "2026-12-09T09:58:23.518Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-snap-hover-preview.md",
+        "03-implement/07-snap-hover-preview/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-snap-hover-preview"
+      }
+    },
+    {
+      "at": "2026-12-09T10:18:28.998Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-snap-hover-preview/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-snap-hover-preview",
+        "commit": "fe3637e"
+      }
     }
   ],
   "current_phase": "ship",
