@@ -1,0 +1,93 @@
+{
+  "image_file": "image.png",
+  "image_width": 240,
+  "image_height": 180,
+  "crop": null,
+  "calibration": {
+    "x_scale": "linear",
+    "y_scale": "linear",
+    "x1": {
+      "px": 20.0,
+      "py": 160.0,
+      "value": 0.0
+    },
+    "x2": {
+      "px": 200.0,
+      "py": 160.0,
+      "value": 100.0
+    },
+    "y1": {
+      "px": 20.0,
+      "py": 160.0,
+      "value": 0.0
+    },
+    "y2": {
+      "px": 20.0,
+      "py": 20.0,
+      "value": 50.0
+    },
+    "rotation_correction": false
+  },
+  "datasets": [
+    {
+      "name": "Alpha",
+      "points": [
+        {
+          "px": 30.0,
+          "py": 150.0
+        },
+        {
+          "px": 70.0,
+          "py": 141.5
+        },
+        {
+          "px": 110.0,
+          "py": 120.0
+        },
+        {
+          "px": 150.0,
+          "py": 90.0
+        }
+      ],
+      "colour": [
+        230,
+        25,
+        75
+      ]
+    },
+    {
+      "name": "Beta",
+      "points": [
+        {
+          "px": 40.0,
+          "py": 100.0
+        },
+        {
+          "px": 90.0,
+          "py": 60.5
+        },
+        {
+          "px": 180.0,
+          "py": 30.0
+        }
+      ],
+      "colour": [
+        0,
+        114,
+        255
+      ]
+    }
+  ],
+  "metadata": {
+    "paper": null,
+    "page": null,
+    "source": null,
+    "figure": "Fig. 2a",
+    "record_type": null,
+    "x_condition": null,
+    "x_unit": null,
+    "y_unit": null,
+    "note": null,
+    "snap_x": []
+  }
+}

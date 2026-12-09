@@ -16,19 +16,31 @@
 //! Format 1 (one image: everything in `project.json`, the image copy and the Exports beside it)
 //! is still read, as a Project of one Figure whose slug comes from the name. Opening it never
 //! writes; the next save migrates the folder to format 2 (see [`Project::save`]).
+//!
+//! The folder functions need the `fs` feature. Without it the same formats are read and written
+//! in memory (no file system, as in a browser): [`Project::from_bytes`] and [`Project::to_bytes`]
+//! work on the bytes of `project.json` and a map of the other files (keyed by their name in the
+//! Project folder, `/`-separated: `figures/<slug>/figure.json`, `figures/<slug>/image.png`), and
+//! the folder functions read and write through the same code.
 
+use std::collections::BTreeMap;
+#[cfg(feature = "fs")]
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(feature = "fs")]
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "fs")]
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::Calibration;
-use crate::export::{slug, unreserved};
+use crate::export::slug;
+#[cfg(feature = "fs")]
+use crate::export::unreserved;
 use crate::metadata::Metadata;
 use crate::project::{CropRegion, Dataset, Figure, Project, SharedMetadata};
 
@@ -39,16 +51,20 @@ const FORMAT_1: u32 = 1;
 
 const PROJECT_FILE: &str = "project.json";
 /// Where a migrated folder keeps its format-1 `project.json`.
+#[cfg(feature = "fs")]
 const PROJECT_V1_FILE: &str = "project.v1.json";
 /// The folder of the Figure folders, inside a Project folder.
 const FIGURES_DIR: &str = "figures";
 /// A Figure's file, inside its Figure folder.
 const FIGURE_FILE: &str = "figure.json";
+#[cfg(feature = "fs")]
 const FOLDER_SUFFIX: &str = "digiplot";
 /// How many Projects of one name get their own folder (`-2` ... `-99`) before the next one fails
 /// with [`IoError::FolderExists`]: pastes within one second, images of the same name.
+#[cfg(feature = "fs")]
 const MAX_PASTED_SUFFIX: u32 = 99;
 /// How many slugs a new Figure tries (`name`, `name-2`...) before it gives up.
+#[cfg(feature = "fs")]
 const MAX_FIGURE_SLUGS: usize = 1000;
 
 /// Why reading or writing a Project folder failed.
@@ -93,6 +109,21 @@ pub enum IoError {
     /// a Figure that was removed, and an undo then brought the Figure back): the folder would no
     /// longer open, so nothing was written.
     FigureWithoutImage(String),
+    /// A Project file (zip) is not a readable zip archive.
+    BadZip(String),
+    /// A Project file holds an entry whose name is absolute, climbs out with `..`, or is not a
+    /// usable path (reading refuses the whole file).
+    ZipUnsafePath(String),
+    /// A Project file holds two entries of the same name.
+    ZipDuplicateEntry(String),
+    /// A Project file has no `project.json` (at the top, or in its one top-level folder).
+    ZipNoProjectFile,
+    /// A Project file holds more entries than a Project needs (the limit is given).
+    ZipTooManyEntries(usize),
+    /// A Project file holds an entry that is larger than the limit (in bytes) once unzipped.
+    ZipEntryTooLarge(String, u64),
+    /// A Project file is larger than the limit (in bytes) once unzipped (a zip bomb).
+    ZipTooLarge(u64),
 }
 
 impl fmt::Display for IoError {
@@ -159,6 +190,30 @@ impl fmt::Display for IoError {
                 "the figure `{s}` has no image copy in its folder (a save deleted the folder of \
                  the removed figure), so nothing was saved. Remove the figure again, or add its \
                  image back as a new figure"
+            ),
+            Self::BadZip(e) => write!(f, "not a readable Project file (zip): {e}"),
+            Self::ZipUnsafePath(n) => write!(
+                f,
+                "the Project file holds an entry `{n}` with an absolute or `..` path: refused"
+            ),
+            Self::ZipDuplicateEntry(n) => {
+                write!(f, "the Project file holds the entry `{n}` twice: refused")
+            }
+            Self::ZipNoProjectFile => write!(
+                f,
+                "the Project file has no {PROJECT_FILE}, at its top or in its one top-level \
+                 folder: not a digiplot project"
+            ),
+            Self::ZipTooManyEntries(max) => {
+                write!(f, "the Project file holds more than {max} entries: refused")
+            }
+            Self::ZipEntryTooLarge(n, max) => write!(
+                f,
+                "the entry `{n}` of the Project file is larger than {max} bytes unzipped: refused"
+            ),
+            Self::ZipTooLarge(max) => write!(
+                f,
+                "the Project file is larger than {max} bytes unzipped: refused"
             ),
         }
     }
@@ -289,6 +344,7 @@ fn is_image_name(name: &str) -> bool {
     matches!(name, "image.png" | "image.jpg")
 }
 
+#[cfg(feature = "fs")]
 /// Fixed in-folder image name for a source extension (case-insensitive), if supported.
 fn image_name_for(path: &Path) -> Option<&'static str> {
     let ext = path
@@ -302,6 +358,7 @@ fn image_name_for(path: &Path) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "fs")]
 /// The fixed in-folder name and the pixel size of an image file to copy into a Project; refused
 /// unless it is a PNG or JPEG (by extension and content) that decodes.
 fn checked_image(image_path: &Path) -> Result<(&'static str, u32, u32), IoError> {
@@ -321,6 +378,7 @@ fn checked_image(image_path: &Path) -> Result<(&'static str, u32, u32), IoError>
     Ok((image_file, width, height))
 }
 
+#[cfg(feature = "fs")]
 /// Write `bytes` to `path` atomically: a temp file beside it (`<name>.tmp`), then a rename over
 /// it. The temp file is removed again if the rename fails.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -335,6 +393,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "fs")]
 /// Delete the folders under `figures/` of the Figures `owned` that `listed` (the slugs of the
 /// Project just saved) no longer has: a Figure removed, or an add undone, since the last Save.
 /// Only folders the saving `ProjectFile` owns are deleted (those of the Figures it opened or
@@ -362,6 +421,7 @@ fn remove_orphan_figure_folders(folder: &Path, owned: &[String], listed: &[&str]
     left
 }
 
+#[cfg(feature = "fs")]
 /// Read a file that may be absent (`None`).
 fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::read(path) {
@@ -371,10 +431,11 @@ fn read_if_there(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+#[cfg(feature = "fs")]
 /// Run `create` with `base`, then `base-2`, `base-3`... until one does not fail with
 /// [`IoError::FolderExists`] (at most [`MAX_PASTED_SUFFIX`] names; then that error is returned).
 /// Any other error stops at once.
-fn first_free_name<T>(
+pub(crate) fn first_free_name<T>(
     base: &str,
     mut create: impl FnMut(&str) -> Result<T, IoError>,
 ) -> Result<T, IoError> {
@@ -417,6 +478,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
+#[cfg(feature = "fs")]
 /// What a path dropped on the window is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dropped {
@@ -425,10 +487,14 @@ pub enum Dropped {
     /// A Project folder (`<name>.digiplot`, or any folder holding a `project.json`), also when it
     /// was its `project.json` that was dropped.
     Project(PathBuf),
+    /// A Project file (`<name>.digiplot.zip`, see [`crate::project_file`]): it is unzipped to a
+    /// new Project folder.
+    ProjectFile(PathBuf),
     /// Anything else.
     Unsupported(PathBuf),
 }
 
+#[cfg(feature = "fs")]
 /// Classify a dropped path (see [`Dropped`]). The path is looked at on disk but nothing is read:
 /// an image that is not really a PNG or JPEG, or a folder that is not a Project, is refused when
 /// it is opened.
@@ -443,6 +509,9 @@ pub fn classify_dropped(path: &Path) -> Dropped {
         } else {
             Dropped::Unsupported(path.to_path_buf())
         };
+    }
+    if path.is_file() && crate::project_file::is_project_file_name(path) {
+        return Dropped::ProjectFile(path.to_path_buf());
     }
     let is_project_file = path
         .file_name()
@@ -505,6 +574,7 @@ impl Format2Files {
     }
 
     /// The stamp of these files once written.
+    #[cfg(feature = "fs")]
     fn stamp(&self) -> ProjectStamp {
         let figures: Vec<(&str, Option<&[u8]>)> = self
             .figures
@@ -520,6 +590,7 @@ fn pretty<T: Serialize>(value: &T) -> Result<String, IoError> {
     serde_json::to_string_pretty(value).map_err(|e| IoError::BadProjectFile(e.to_string()))
 }
 
+#[cfg(feature = "fs")]
 /// What a save must migrate in a folder whose `project.json` is format 1.
 struct Format1OnDisk {
     /// The format-1 `project.json`, kept as `project.v1.json`.
@@ -530,6 +601,7 @@ struct Format1OnDisk {
     image_file: Option<String>,
 }
 
+#[cfg(feature = "fs")]
 impl Format1OnDisk {
     /// The format-1 `project.json` in `folder`; `None` when there is none, or it is another
     /// format, or it cannot be read as format 1 (then there is nothing to migrate from).
@@ -554,6 +626,7 @@ impl Format1OnDisk {
     }
 }
 
+#[cfg(feature = "fs")]
 /// The files a format-1 Export or Overlay wrote into the Project folder `folder`, with their
 /// names in the Figure folder `target`: `<name>.json` and `<name>.overlay.png` where `<name>` is a
 /// slug (as [`crate::export::export_name`] makes them), but never `project.json`. A name a Figure
@@ -594,11 +667,14 @@ fn format_1_exports(folder: &Path, target: &Path) -> io::Result<Vec<(String, Str
 /// A Project as read from its folder.
 struct Opened {
     project: Project,
+    #[cfg_attr(not(feature = "fs"), allow(dead_code))]
     stamp: ProjectStamp,
     /// Format 1: the slug of the Figure whose files are in the Project folder itself.
+    #[cfg_attr(not(feature = "fs"), allow(dead_code))]
     format_1_figure: Option<String>,
 }
 
+#[cfg(feature = "fs")]
 impl Project {
     /// Create `<name>.digiplot/` inside `parent` (name = the image's file stem) with one Figure
     /// named after the image, copy the image into its Figure folder as `image.png` /
@@ -861,13 +937,142 @@ impl Project {
         let Some(bytes) = read_if_there(&folder.join(PROJECT_FILE))? else {
             return Err(IoError::MissingProjectFile(folder.to_path_buf()));
         };
+        Self::open_source(&bytes, &FolderSource(folder))
+    }
+}
+
+/// The files of a Project, read by name: the Project folder, or a map in memory. Names are
+/// relative to the Project folder and `/`-separated (`figures/<slug>/figure.json`).
+trait ProjectSource {
+    /// The bytes of the file, `None` when there is no such file.
+    fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>>;
+    /// True if there is such a file.
+    fn has(&self, name: &str) -> bool;
+    /// The file as an error message names it.
+    fn path(&self, name: &str) -> PathBuf;
+}
+
+/// The files in a Project folder.
+#[cfg(feature = "fs")]
+struct FolderSource<'a>(&'a Path);
+
+#[cfg(feature = "fs")]
+impl ProjectSource for FolderSource<'_> {
+    fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        read_if_there(&self.path(name))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.path(name).is_file()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        name.split('/')
+            .fold(self.0.to_path_buf(), |path, part| path.join(part))
+    }
+}
+
+/// The files of a Project held in memory (the map of [`Project::from_bytes`]).
+struct MapSource<'a>(&'a BTreeMap<String, Vec<u8>>);
+
+impl ProjectSource for MapSource<'_> {
+    fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.0.get(name).cloned())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        PathBuf::from(name)
+    }
+}
+
+/// The files of a Project in memory: `project.json` and the others by name (the Figure files,
+/// and the image copies when the Project was made from images). See [`Project::to_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectBytes {
+    /// The bytes of `project.json`.
+    pub project_json: Vec<u8>,
+    /// The other files, by name in the Project folder: `figures/<slug>/figure.json`, and
+    /// `figures/<slug>/image.png` or `image.jpg` (and, for a format-1 Project, `image.png` or
+    /// `image.jpg` at the top).
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl ProjectBytes {
+    /// The Project these files hold (see [`Project::from_bytes`]).
+    pub fn open(&self) -> Result<Project, IoError> {
+        Project::from_bytes(&self.project_json, &self.files)
+    }
+}
+
+impl Project {
+    /// Read a Project (format 2, or format 1 as a Project of one Figure) from the bytes of its
+    /// `project.json` and the other files by name (see [`ProjectBytes`]): the Project folder's
+    /// files without a file system. A Dataset without a colour gets its palette colour. Fails
+    /// like [`Project::open`]: an invalid or unknown-version `project.json`, a missing or
+    /// invalid `figure.json`, a missing image copy.
+    pub fn from_bytes(
+        project_json: &[u8],
+        files: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Project, IoError> {
+        Self::open_source(project_json, &MapSource(files)).map(|opened| opened.project)
+    }
+
+    /// The Project as format 2 files in memory: `project.json` and each Figure's
+    /// `figures/<slug>/figure.json`, byte for byte what [`Project::save`] writes. Image copies are
+    /// not in the Project: add them to `files` under [`Figure::image_key`]. Refused, as a save
+    /// is, for a Project without Figures or with a Figure slug that cannot name a folder or is
+    /// used twice.
+    pub fn to_bytes(&self) -> Result<ProjectBytes, IoError> {
+        let files = Format2Files::of(self, Path::new(""))?;
+        Ok(ProjectBytes {
+            project_json: files.project.into_bytes(),
+            files: files
+                .figures
+                .into_iter()
+                .zip(&self.figures)
+                .map(|((_, _, text), figure)| (figure.file_key(FIGURE_FILE), text.into_bytes()))
+                .collect(),
+        })
+    }
+
+    /// A new Project of one Figure named `name`, made from the bytes of a PNG or JPEG image: the
+    /// image is kept as it is (`image.png` or `image.jpg`, by its content). The files are returned
+    /// with it, `figure.json` and the image copy included. Fails if the image is not a PNG or
+    /// JPEG that decodes.
+    pub fn from_image_bytes(name: &str, image: &[u8]) -> Result<(Project, ProjectBytes), IoError> {
+        let (image_file, width, height) = checked_image_bytes(image, Path::new(name))?;
+        let mut figure = Figure::new(Figure::slug_for(name, image_file));
+        figure.image_file = image_file.to_string();
+        figure.image_width = width;
+        figure.image_height = height;
+        let image_key = figure.image_key();
+        let project = Project::from_figure(name, figure);
+        let mut bytes = project.to_bytes()?;
+        bytes.files.insert(image_key, image.to_vec());
+        Ok((project, bytes))
+    }
+
+    /// [`Project::from_image_bytes`] for an image just pasted: the Project is named
+    /// `pasted-<timestamp>` (see [`pasted_name`]; `unix_secs` is the time of the paste, given by
+    /// the caller: the library has no clock).
+    pub fn pasted_from_image_bytes(
+        image: &[u8],
+        unix_secs: u64,
+    ) -> Result<(Project, ProjectBytes), IoError> {
+        Self::from_image_bytes(&pasted_name(unix_secs), image)
+    }
+
+    /// Read a Project from `source`, given the bytes of its `project.json`.
+    fn open_source(bytes: &[u8], source: &dyn ProjectSource) -> Result<Opened, IoError> {
         let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| IoError::BadProjectFile(e.to_string()))?;
+            serde_json::from_slice(bytes).map_err(|e| IoError::BadProjectFile(e.to_string()))?;
         let mut opened = match format_of(&value) {
-            Some(v) if v == u64::from(FORMAT_VERSION) => {
-                Self::open_format_2(folder, &bytes, value)?
-            }
-            Some(v) if v == u64::from(FORMAT_1) => Self::open_format_1(folder, &bytes, value)?,
+            Some(v) if v == u64::from(FORMAT_VERSION) => Self::open_format_2(source, bytes, value)?,
+            Some(v) if v == u64::from(FORMAT_1) => Self::open_format_1(source, bytes, value)?,
             other => return Err(IoError::UnknownVersion(other)),
         };
         for figure in &mut opened.project.figures {
@@ -877,7 +1082,7 @@ impl Project {
     }
 
     fn open_format_1(
-        folder: &Path,
+        source: &dyn ProjectSource,
         bytes: &[u8],
         value: serde_json::Value,
     ) -> Result<Opened, IoError> {
@@ -885,9 +1090,8 @@ impl Project {
         if !is_image_name(&file.image_file) {
             return Err(IoError::BadImageName(file.image_file));
         }
-        let image = folder.join(&file.image_file);
-        if !image.is_file() {
-            return Err(IoError::MissingImage(image));
+        if !source.has(&file.image_file) {
+            return Err(IoError::MissingImage(source.path(&file.image_file)));
         }
         let slug = file.slug();
         Ok(Opened {
@@ -898,7 +1102,7 @@ impl Project {
     }
 
     fn open_format_2(
-        folder: &Path,
+        source: &dyn ProjectSource,
         bytes: &[u8],
         value: serde_json::Value,
     ) -> Result<Opened, IoError> {
@@ -915,24 +1119,23 @@ impl Project {
             if figures.iter().any(|f| f.slug == entry.slug) {
                 return Err(IoError::DuplicateFigureSlug(entry.slug));
             }
-            let path = figure_file(folder, &entry.slug);
-            let Some(text) = read_if_there(&path)? else {
-                return Err(IoError::MissingFigureFile(path));
+            let name = figure_file_key(&entry.slug);
+            let Some(text) = source.read(&name)? else {
+                return Err(IoError::MissingFigureFile(source.path(&name)));
             };
             let read: Figure = serde_json::from_slice(&text)
-                .map_err(|e| IoError::BadFigureFile(path.clone(), e.to_string()))?;
+                .map_err(|e| IoError::BadFigureFile(source.path(&name), e.to_string()))?;
             // The slug is the folder's name, whatever the file says.
             let figure = Figure {
                 slug: entry.slug,
                 ..read
             };
-            let figure_folder = figure.folder(folder);
             if !is_image_name(&figure.image_file) {
                 return Err(IoError::BadImageName(figure.image_file));
             }
-            let image = figure.image_path(&figure_folder);
-            if !image.is_file() {
-                return Err(IoError::MissingImage(image));
+            let image = figure.image_key();
+            if !source.has(&image) {
+                return Err(IoError::MissingImage(source.path(&image)));
             }
             figures.push(figure);
             figure_bytes.push(text);
@@ -955,6 +1158,36 @@ impl Project {
     }
 }
 
+/// The name of the `figure.json` of the Figure `slug` (a checked one) in the Project folder.
+fn figure_file_key(slug: &str) -> String {
+    format!("{FIGURES_DIR}/{slug}/{FIGURE_FILE}")
+}
+
+/// The fixed name of an image copy and its pixel size, from the bytes of a PNG or JPEG image
+/// (by its content); refused when it is another format or does not decode. `label` names the
+/// image in the error.
+pub fn checked_image_bytes(
+    image: &[u8],
+    label: &Path,
+) -> Result<(&'static str, u32, u32), IoError> {
+    let reader = image::ImageReader::new(io::Cursor::new(image)).with_guessed_format()?;
+    let image_file = match reader.format() {
+        Some(image::ImageFormat::Png) => "image.png",
+        Some(image::ImageFormat::Jpeg) => "image.jpg",
+        _ => return Err(IoError::UnsupportedImage(label.to_path_buf())),
+    };
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| IoError::BadImage(label.to_path_buf(), e.to_string()))?;
+    Ok((image_file, width, height))
+}
+
+/// Decode the bytes of a PNG or JPEG image. `label` names the image in the error.
+pub fn decode_image_bytes(image: &[u8], label: &Path) -> Result<image::DynamicImage, IoError> {
+    image::load_from_memory(image)
+        .map_err(|e| IoError::BadImage(label.to_path_buf(), e.to_string()))
+}
+
 impl Figure {
     /// This Figure's folder in format 2: `figures/<slug>/` inside the Project folder, holding its
     /// `figure.json`, image copy and Exports. The slug is made a slug again (as for
@@ -970,10 +1203,47 @@ impl Figure {
         figure_folder.join(&self.image_file)
     }
 
+    /// The name of one of this Figure's files in the Project folder, `/`-separated:
+    /// `figures/<slug>/<name>` (the key of the map of [`Project::from_bytes`]).
+    pub fn file_key(&self, name: &str) -> String {
+        format!("{FIGURES_DIR}/{}/{name}", slug(&self.slug))
+    }
+
+    /// The name of the image copy in the Project folder (see [`Figure::file_key`]).
+    pub fn image_key(&self) -> String {
+        self.file_key(&self.image_file)
+    }
+
+    /// Decode the image copy from its bytes (the file named by [`Figure::image_key`]).
+    pub fn decode_image(&self, image: &[u8]) -> Result<image::DynamicImage, IoError> {
+        decode_image_bytes(image, Path::new(&self.image_key()))
+    }
+
+    /// The Figure for an image to add to `project`, from the bytes of a PNG or JPEG image: its
+    /// slug is that of `name`, made unique (`fig`, `fig-2`...). Pass it to
+    /// [`crate::ops::add_figure`] and keep the image bytes under [`Figure::image_key`] with the
+    /// Project's other files. Fails if the image is not a PNG or JPEG that decodes.
+    pub fn from_image_bytes(
+        project: &Project,
+        name: &str,
+        image: &[u8],
+    ) -> Result<Figure, IoError> {
+        let (image_file, width, height) = checked_image_bytes(image, Path::new(name))?;
+        Ok(Figure {
+            slug: project.unused_slug(name),
+            image_file: image_file.to_string(),
+            image_width: width,
+            image_height: height,
+            ..Figure::default()
+        })
+    }
+
     /// Decode the image copy in the Figure's folder (see [`ProjectFile::figure_folder`]).
+    #[cfg(feature = "fs")]
     pub fn load_image(&self, figure_folder: &Path) -> Result<image::DynamicImage, IoError> {
         let path = self.image_path(figure_folder);
-        image::open(&path).map_err(|e| IoError::BadImage(path, e.to_string()))
+        let bytes = fs::read(&path).map_err(|e| IoError::BadImage(path.clone(), e.to_string()))?;
+        decode_image_bytes(&bytes, &path)
     }
 }
 
@@ -1004,6 +1274,7 @@ impl ProjectStamp {
         }
     }
 
+    #[cfg(feature = "fs")]
     /// The stamp of the Project files as they are on disk now: `project.json` and, when it is
     /// format 2, the `figure.json` of each Figure it lists. `None` if `project.json` is not there.
     pub fn read(folder: &Path) -> Result<Option<Self>, IoError> {
@@ -1027,11 +1298,13 @@ impl ProjectStamp {
     }
 }
 
+#[cfg(feature = "fs")]
 /// The `figure.json` of the Figure `slug` (a checked one) in the Project folder `folder`.
 fn figure_file(folder: &Path, slug: &str) -> PathBuf {
     folder.join(FIGURES_DIR).join(slug).join(FIGURE_FILE)
 }
 
+#[cfg(feature = "fs")]
 /// The Figure slugs a format-2 `project.json` lists, in order; none for another format or a file
 /// that is not JSON.
 fn listed_slugs(project_json: &[u8]) -> Vec<String> {
@@ -1052,6 +1325,7 @@ fn listed_slugs(project_json: &[u8]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "fs")]
 /// A Project folder with the stamp of its files as this process last read or wrote them: the
 /// two-writer guard (ADR 0005). A checked save refuses with [`IoError::ChangedOnDisk`] when
 /// another writer (a second digiplot, an agent working on the folder) changed `project.json` or
@@ -1073,6 +1347,7 @@ pub struct ProjectFile {
     owned: Vec<String>,
 }
 
+#[cfg(feature = "fs")]
 impl ProjectFile {
     /// Open a Project folder like [`Project::open`] and record the stamp of what was read.
     pub fn open(folder: &Path) -> Result<(Self, Project), IoError> {
@@ -1372,6 +1647,7 @@ impl ProjectFile {
     }
 }
 
+#[cfg(feature = "fs")]
 /// The slugs of the real folders under `figures/` of `folder` that are not in `owned` and hold a
 /// `figure.json` or an image copy, sorted.
 fn unlisted_figure_folders(folder: &Path, owned: &[String]) -> Vec<String> {
@@ -1395,6 +1671,7 @@ fn unlisted_figure_folders(folder: &Path, owned: &[String]) -> Vec<String> {
     found
 }
 
+#[cfg(feature = "fs")]
 /// How [`move_project_folder`] got the folder to its new place.
 #[derive(Debug)]
 pub enum Moved {
@@ -1406,6 +1683,7 @@ pub enum Moved {
     Copied { left_behind: Option<io::Error> },
 }
 
+#[cfg(feature = "fs")]
 /// Move the Project folder `from` to `to` (the new folder itself, not the one to move it into),
 /// creating the folders above it: a rename when it works, else, as across drives, a copy and
 /// then the deletion of `from`. Refused with [`IoError::FolderExists`] when `to` exists (nothing
@@ -1414,6 +1692,7 @@ pub fn move_project_folder(from: &Path, to: &Path) -> Result<Moved, IoError> {
     move_folder_with(from, to, &|from, to| fs::rename(from, to), &copy_folder)
 }
 
+#[cfg(feature = "fs")]
 /// [`move_project_folder`] with the ways to rename and to copy given (a test makes the rename fail,
 /// as across drives, and the copy lose something).
 fn move_folder_with(
@@ -1457,6 +1736,7 @@ fn move_folder_with(
     })
 }
 
+#[cfg(feature = "fs")]
 /// Every file and folder under `root` (path relative to it) with the length of a file (`None`:
 /// a folder), in path order.
 fn listing(root: &Path) -> io::Result<Vec<(PathBuf, Option<u64>)>> {
@@ -1480,6 +1760,7 @@ fn listing(root: &Path) -> io::Result<Vec<(PathBuf, Option<u64>)>> {
     Ok(out)
 }
 
+#[cfg(feature = "fs")]
 /// Check that the copy `to` of the folder `from` is complete: the two hold the same files and
 /// folders with the same file lengths. (Each file was flushed as it was copied.)
 fn verify_copy(from: &Path, to: &Path) -> io::Result<()> {
@@ -1492,6 +1773,7 @@ fn verify_copy(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(feature = "fs")]
 /// Copy what is in the folder `from` into the existing folder `to`, subfolders included.
 fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     for entry in fs::read_dir(from)? {
@@ -1507,6 +1789,7 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "fs")]
 /// Copy the file `from` to the new file `to`: the bytes only (not the attributes, so a read-only
 /// source does not make a read-only copy), flushed to the disk before it returns.
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
@@ -1516,7 +1799,7 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     copy.sync_all()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fs"))]
 mod tests {
     use std::collections::BTreeMap;
     use std::time::SystemTime;

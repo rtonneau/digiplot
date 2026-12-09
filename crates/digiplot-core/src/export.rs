@@ -15,20 +15,24 @@
 //! never `10`, because LiterArthur keeps a JSON integer an integer record. The text depends only on
 //! the Figure, so exporting twice, or after save and reopen, gives the same bytes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+#[cfg(feature = "fs")]
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "fs")]
+use std::path::PathBuf;
 
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{AxisScale, CalibrationError};
+#[cfg(feature = "fs")]
 use crate::io::IoError;
-use crate::overlay::{
-    overlay_file_name_for, render_overlay, render_saved_overlay, write_overlay_png,
-};
+use crate::overlay::{overlay_file_name_for, overlay_png_bytes, render_overlay};
+#[cfg(feature = "fs")]
+use crate::overlay::{render_saved_overlay, write_overlay_png};
 use crate::project::{Figure, Project};
 
 /// WPD version written in the Export.
@@ -347,6 +351,7 @@ pub fn export_file_name(figure: &Figure) -> String {
     format!("{}.json", export_name(figure))
 }
 
+#[cfg(feature = "fs")]
 /// Write the Export into `folder`, the Figure's folder (see [`crate::ProjectFile::figure_folder`]),
 /// as [`export_file_name`], replacing an earlier one; returns its path.
 pub fn save_export(figure: &Figure, folder: &Path) -> Result<PathBuf, ExportError> {
@@ -587,6 +592,7 @@ pub fn validate_base_name(base: &str) -> Result<(), BaseNameError> {
     Ok(())
 }
 
+#[cfg(feature = "fs")]
 /// Why [`plan_export_to`] or [`export_to`] refused or failed. A refusal writes nothing.
 #[derive(Debug)]
 pub enum ExportToError {
@@ -604,6 +610,7 @@ pub enum ExportToError {
     Image(IoError),
 }
 
+#[cfg(feature = "fs")]
 impl fmt::Display for ExportToError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -623,6 +630,7 @@ impl fmt::Display for ExportToError {
     }
 }
 
+#[cfg(feature = "fs")]
 impl std::error::Error for ExportToError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -634,18 +642,21 @@ impl std::error::Error for ExportToError {
     }
 }
 
+#[cfg(feature = "fs")]
 impl From<BaseNameError> for ExportToError {
     fn from(e: BaseNameError) -> Self {
         Self::BaseName(e)
     }
 }
 
+#[cfg(feature = "fs")]
 impl From<ExportError> for ExportToError {
     fn from(e: ExportError) -> Self {
         Self::Export(e)
     }
 }
 
+#[cfg(feature = "fs")]
 /// The files an Export-to would write, and which of them already exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportToPlan {
@@ -655,6 +666,7 @@ pub struct ExportToPlan {
     pub clashes: Vec<PathBuf>,
 }
 
+#[cfg(feature = "fs")]
 impl ExportToPlan {
     /// The target paths, in order.
     pub fn paths(&self) -> Vec<PathBuf> {
@@ -662,6 +674,7 @@ impl ExportToPlan {
     }
 }
 
+#[cfg(feature = "fs")]
 /// Where an Export-to of `formats` under the name `base_name` would write in `dest_folder`
 /// (`<base>.json`, `<base>.csv`, `<base>.overlay.png`), and which of those files exist already.
 /// Writes nothing. Refused: a bad base name ([`validate_base_name`]), no format, a destination
@@ -698,12 +711,14 @@ pub fn plan_export_to(
     Ok(plan)
 }
 
+#[cfg(feature = "fs")]
 /// A file of an Export-to, built and not yet written.
 enum ExportContent {
     Text(String),
     Image(RgbaImage),
 }
 
+#[cfg(feature = "fs")]
 /// Export the Figure under a chosen name: write the checked `formats` into `dest_folder` as
 /// `<base_name>.json`, `<base_name>.csv` (in `layout`) and `<base_name>.overlay.png`, replacing
 /// files of those names (list them first with [`plan_export_to`] and ask). The content is that of
@@ -770,6 +785,7 @@ impl fmt::Display for SkipReason {
 }
 
 /// What [`export_all`] did.
+#[cfg(feature = "fs")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportAllReport {
     /// Every file written, in Figure order (JSON, CSV, Overlay of each Figure).
@@ -778,66 +794,176 @@ pub struct ExportAllReport {
     pub skipped: Vec<(String, SkipReason)>,
 }
 
-/// Export every calibrated Figure with Points into `out_folder` (created if missing): for each,
-/// `<name>.json`, `<name>.csv` (in `layout`) and `<name>.overlay.png`, where `<name>` is
-/// [`export_name`], with `-2`, `-3`... added when an earlier Figure took it. The image of each
-/// Figure is read from its folder under `project_folder` (see [`crate::ProjectFile::figure_folder`];
-/// a format-1 folder, with no `figures/` folder for the Figure, holds it in `project_folder`
-/// itself). A Figure that cannot be exported is reported in `skipped`, not an error.
-pub fn export_all(
-    project: &Project,
-    project_folder: &Path,
-    out_folder: &Path,
+/// The files of every Figure [`export_all_bytes`] could export, in memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportAllBytes {
+    /// Each file by name (`<name>.json`, `<name>.csv`, `<name>.overlay.png`) with its bytes, in
+    /// Figure order (JSON, CSV, Overlay of each Figure).
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The Figures left out: slug and reason.
+    pub skipped: Vec<(String, SkipReason)>,
+}
+
+/// The three files of one Figure's Export under `name`, as [`export_all`] writes them: the
+/// Export (`<name>.json`, see [`export_wpd`]), the CSV (`<name>.csv`, in `layout`, see
+/// [`export_csv`]) and the Overlay of `image`, the Figure's image copy
+/// (`<name>.overlay.png`, see [`render_overlay`]), each with its bytes.
+pub fn export_figure_bytes(
+    figure: &Figure,
+    image: &RgbaImage,
+    name: &str,
     layout: CsvLayout,
-) -> Result<ExportAllReport, ExportError> {
-    let mut report = ExportAllReport::default();
+) -> Result<Vec<(String, Vec<u8>)>, ExportError> {
+    let json = export_wpd(figure)?;
+    let csv = export_csv(figure, layout)?;
+    let overlay = overlay_png_bytes(&render_overlay(figure, image))
+        .map_err(|e| ExportError::Io(io::Error::other(e.to_string())))?;
+    Ok(vec![
+        (format!("{name}.json"), json.into_bytes()),
+        (format!("{name}.csv"), csv.into_bytes()),
+        (format!("{name}.overlay.png"), overlay),
+    ])
+}
+
+/// [`export_all`] in memory: the files of every calibrated Figure with Points, as
+/// [`export_figure_bytes`] makes them, named as [`export_all`] names them (`<name>` is
+/// [`export_name`], with `-2`, `-3`... added when an earlier Figure took it). The image of each
+/// Figure is read from `files`, the map of [`crate::Project::from_bytes`] (a format-1 Project
+/// holds it at the top, under its own name). A Figure that cannot be exported is reported in
+/// `skipped`.
+pub fn export_all_bytes(
+    project: &Project,
+    files: &BTreeMap<String, Vec<u8>>,
+    layout: CsvLayout,
+) -> ExportAllBytes {
+    export_all_with(project, layout, &mut |figure| {
+        let bytes = files
+            .get(&figure.image_key())
+            .or_else(|| files.get(&figure.image_file))?;
+        Some(figure.decode_image(bytes).ok()?.to_rgba8())
+    })
+}
+
+/// The files of [`export_all_bytes`], with the image of each Figure given by `image_of` (`None`
+/// when it is missing or does not decode).
+fn export_all_with(
+    project: &Project,
+    layout: CsvLayout,
+    image_of: &mut dyn FnMut(&Figure) -> Option<RgbaImage>,
+) -> ExportAllBytes {
+    let mut out = ExportAllBytes::default();
     let mut taken: HashSet<String> = HashSet::new();
     for figure in &project.figures {
-        let skip = |report: &mut ExportAllReport, why| {
-            report.skipped.push((figure.slug.clone(), why));
-        };
+        let mut skip = |why| out.skipped.push((figure.slug.clone(), why));
         if figure.calibration.to_value(0.0, 0.0).is_err() {
-            skip(&mut report, SkipReason::Uncalibrated);
+            skip(SkipReason::Uncalibrated);
             continue;
         }
         if figure.datasets.iter().all(|d| d.points.is_empty()) {
-            skip(&mut report, SkipReason::NoPoints);
+            skip(SkipReason::NoPoints);
             continue;
         }
-        let mut folder = figure.folder(project_folder);
-        if !folder.is_dir() {
-            folder = project_folder.to_path_buf();
-        }
-        let image = match figure.load_image(&folder) {
-            Ok(i) => i.to_rgba8(),
-            Err(_) => {
-                skip(&mut report, SkipReason::ImageMissing);
-                continue;
-            }
-        };
-        let (json, csv) = match (export_wpd(figure), export_csv(figure, layout)) {
-            (Ok(j), Ok(c)) => (j, c),
-            (Err(e), _) | (_, Err(e)) => {
-                skip(&mut report, SkipReason::Failed(e.to_string()));
-                continue;
-            }
+        let Some(image) = image_of(figure) else {
+            skip(SkipReason::ImageMissing);
+            continue;
         };
         let base = export_name(figure);
         let name = std::iter::once(base.clone())
             .chain((2..).map(|i| format!("{base}-{i}")))
             .find(|n| !taken.contains(n))
             .expect("an unbounded sequence has a free name");
-        taken.insert(name.clone());
+        match export_figure_bytes(figure, &image, &name, layout) {
+            Ok(files) => {
+                taken.insert(name);
+                out.files.extend(files);
+            }
+            Err(e) => skip(SkipReason::Failed(e.to_string())),
+        }
+    }
+    out
+}
 
-        fs::create_dir_all(out_folder)?;
-        let json_path = out_folder.join(format!("{name}.json"));
-        let csv_path = out_folder.join(format!("{name}.csv"));
-        let overlay_path = out_folder.join(format!("{name}.overlay.png"));
-        fs::write(&json_path, json)?;
-        fs::write(&csv_path, csv)?;
-        crate::overlay::write_overlay_png(&render_overlay(figure, &image), &overlay_path)
+/// What [`export_all_zip`] made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportAllZip {
+    /// The zip: every file of [`export_all_bytes`] at its top level, by its name.
+    pub zip: Vec<u8>,
+    /// The names of the files in the zip, in the order [`export_all_bytes`] makes them.
+    pub names: Vec<String>,
+    /// The Figures left out: slug and reason.
+    pub skipped: Vec<(String, SkipReason)>,
+}
+
+/// The name the zip of [`export_all_zip`] is offered under: `<project>-exports.zip`.
+pub fn export_all_zip_name(project_name: &str) -> String {
+    format!("{project_name}-exports.zip")
+}
+
+/// [`export_all_bytes`] as one zip, for a page that cannot write a folder: the files of every
+/// calibrated Figure with Points, at the top level of the zip (no folder), deflated and
+/// deterministic (the same files give the same bytes). With no file to write the zip is empty
+/// (`names` is empty and `skipped` says why).
+pub fn export_all_zip(
+    project: &Project,
+    files: &BTreeMap<String, Vec<u8>>,
+    layout: CsvLayout,
+) -> Result<ExportAllZip, ExportError> {
+    use std::io::Write;
+    let built = export_all_bytes(project, files, layout);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let mut names = Vec::new();
+    for (name, bytes) in &built.files {
+        writer
+            .start_file(name.as_str(), options)
             .map_err(|e| ExportError::Io(io::Error::other(e.to_string())))?;
-        report.written.extend([json_path, csv_path, overlay_path]);
+        writer.write_all(bytes)?;
+        names.push(name.clone());
+    }
+    let zip = writer
+        .finish()
+        .map_err(|e| ExportError::Io(io::Error::other(e.to_string())))?
+        .into_inner();
+    Ok(ExportAllZip {
+        zip,
+        names,
+        skipped: built.skipped,
+    })
+}
+
+/// Export every calibrated Figure with Points into `out_folder` (created if missing): for each,
+/// `<name>.json`, `<name>.csv` (in `layout`) and `<name>.overlay.png`, where `<name>` is
+/// [`export_name`], with `-2`, `-3`... added when an earlier Figure took it. The image of each
+/// Figure is read from its folder under `project_folder` (see [`crate::ProjectFile::figure_folder`];
+/// a format-1 folder, with no `figures/` folder for the Figure, holds it in `project_folder`
+/// itself). A Figure that cannot be exported is reported in `skipped`, not an error. The files
+/// are those of [`export_all_bytes`].
+#[cfg(feature = "fs")]
+pub fn export_all(
+    project: &Project,
+    project_folder: &Path,
+    out_folder: &Path,
+    layout: CsvLayout,
+) -> Result<ExportAllReport, ExportError> {
+    let built = export_all_with(project, layout, &mut |figure| {
+        let mut folder = figure.folder(project_folder);
+        if !folder.is_dir() {
+            folder = project_folder.to_path_buf();
+        }
+        Some(figure.load_image(&folder).ok()?.to_rgba8())
+    });
+    let mut report = ExportAllReport {
+        written: Vec::new(),
+        skipped: built.skipped,
+    };
+    if !built.files.is_empty() {
+        fs::create_dir_all(out_folder)?;
+    }
+    for (name, bytes) in built.files {
+        let path = out_folder.join(name);
+        fs::write(&path, bytes)?;
+        report.written.push(path);
     }
     Ok(report)
 }
@@ -919,6 +1045,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn export_all_zip_holds_the_files_of_export_all_bytes_at_its_top_level() {
+        use std::io::Read;
+        let mut figure = figure();
+        figure.slug = "fig-a".to_string();
+        let mut project = Project::new("p");
+        project.figures = vec![figure.clone()];
+        let mut second = Figure::new("fig-b"); // not calibrated: left out
+        second.slug = "fig-b".to_string();
+        project.figures.push(second);
+        let mut img = image::RgbaImage::new(40, 30);
+        img.pixels_mut()
+            .for_each(|p| *p = image::Rgba([255, 255, 255, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let files: BTreeMap<String, Vec<u8>> = project
+            .figures
+            .iter()
+            .map(|f| (f.image_key(), png.clone()))
+            .collect();
+        let direct = export_all_bytes(&project, &files, CsvLayout::Long);
+        assert_eq!(direct.files.len(), 3);
+        let out = export_all_zip(&project, &files, CsvLayout::Long).unwrap();
+        assert_eq!(out.skipped, direct.skipped);
+        assert_eq!(out.skipped.len(), 1);
+        let again = export_all_zip(&project, &files, CsvLayout::Long).unwrap();
+        assert_eq!(out, again, "the zip is deterministic");
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(out.zip.clone())).unwrap();
+        assert_eq!(archive.len(), 3);
+        for (name, bytes) in &direct.files {
+            assert!(!name.contains('/'));
+            let mut entry = archive.by_name(name).unwrap();
+            let mut read = Vec::new();
+            entry.read_to_end(&mut read).unwrap();
+            assert!(read == *bytes, "{name}");
+        }
+        assert_eq!(
+            out.names,
+            direct.files.iter().map(|f| f.0.clone()).collect::<Vec<_>>()
+        );
+        // Nothing to export: an empty zip, and the reason.
+        let none = export_all_zip(&project, &BTreeMap::new(), CsvLayout::Long).unwrap();
+        assert!(none.names.is_empty());
+        assert_eq!(none.skipped.len(), 2);
+        assert_eq!(export_all_zip_name("p"), "p-exports.zip");
+    }
+
+    #[test]
     fn export_name_re_slugs_a_figure_slug_read_from_a_file() {
         let mut figure = Figure::new("x");
         figure.slug = "../My Fig".to_string();
@@ -926,6 +1100,7 @@ mod tests {
     }
     use crate::calibration::{CalibrationPoint, CalibrationSlot::*};
     use crate::metadata::{RecordType, Source, XCondition};
+    #[cfg(feature = "fs")]
     use crate::project::Project;
     use serde_json::Value;
 
@@ -1121,6 +1296,7 @@ mod tests {
         assert_eq!(first["y"].as_f64(), Some(250.25));
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn export_is_byte_identical_and_survives_save_and_open() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1288,6 +1464,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn a_format_1_project_keeps_the_file_names_of_its_old_project_name() {
         // What the Project name alone gave before Figures: its slug, else `export`.
@@ -1454,6 +1631,7 @@ l2\""
         assert_eq!(json, csv);
     }
 
+    #[cfg(feature = "fs")]
     fn save_png(folder: &Path, w: u32, h: u32) {
         fs::create_dir_all(folder).unwrap();
         image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]))
@@ -1461,6 +1639,7 @@ l2\""
             .unwrap();
     }
 
+    #[cfg(feature = "fs")]
     fn with_image(mut f: Figure, slug: &str, name: Option<&str>) -> Figure {
         f.slug = slug.to_string();
         f.image_file = "image.png".to_string();
@@ -1468,6 +1647,7 @@ l2\""
         f
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn export_all_writes_each_figure_and_suffixes_clashes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1505,6 +1685,7 @@ l2\""
         );
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn export_all_reports_skipped_figures() {
         let dir = tempfile::tempdir().unwrap();
@@ -1536,6 +1717,7 @@ l2\""
         );
     }
 
+    #[cfg(feature = "fs")]
     fn figure_with_image(root: &Path) -> (Figure, PathBuf) {
         let f = with_image(figure(), "fig", Some("Fig 1"));
         let folder = f.folder(root);
@@ -1543,6 +1725,7 @@ l2\""
         (f, folder)
     }
 
+    #[cfg(feature = "fs")]
     fn file_names(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -1552,6 +1735,7 @@ l2\""
         v
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn export_to_writes_the_checked_formats_byte_identical_to_the_project_export() {
         let dir = tempfile::tempdir().unwrap();
@@ -1600,6 +1784,7 @@ l2\""
         assert_eq!(again.clashes, again.paths());
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn export_to_writes_only_the_checked_formats() {
         let dir = tempfile::tempdir().unwrap();
@@ -1632,6 +1817,7 @@ l2\""
         assert_eq!(file_names(&dest), ["x.csv", "y.json"]);
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn plan_lists_the_files_that_exist() {
         let dir = tempfile::tempdir().unwrap();
@@ -1718,6 +1904,7 @@ l2\""
         assert_eq!(validate_base_name(&"x".repeat(200)), Ok(()));
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn refused_input_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1768,6 +1955,7 @@ l2\""
         assert_eq!(file_names(&dest), ["ok.csv"]);
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn a_format_that_cannot_be_built_writes_no_file() {
         let dir = tempfile::tempdir().unwrap();

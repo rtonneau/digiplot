@@ -6,7 +6,9 @@
 //! Calibration or Points inside the Crop region: what is set is drawn, what falls outside is
 //! clipped.
 
-use std::path::{Path, PathBuf};
+#[cfg(feature = "fs")]
+use std::path::Path;
+use std::path::PathBuf;
 
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use image::{DynamicImage, Rgba, RgbaImage};
@@ -234,6 +236,7 @@ fn compose_with_band(figure: &Figure, area: &RgbaImage) -> RgbaImage {
     out
 }
 
+#[cfg(feature = "fs")]
 /// Render the Overlay of the Figure whose folder (holding its image copy, see
 /// [`crate::ProjectFile::figure_folder`]) is `folder` and write it there as
 /// [`overlay_file_name`], replacing an earlier one; returns its path.
@@ -246,16 +249,33 @@ pub fn save_overlay(figure: &Figure, folder: &Path) -> Result<PathBuf, IoError> 
 
 /// Render the Overlay of the Figure from the image copy in `folder` (see
 /// [`crate::ProjectFile::figure_folder`]).
+#[cfg(feature = "fs")]
 pub(crate) fn render_saved_overlay(figure: &Figure, folder: &Path) -> Result<RgbaImage, IoError> {
     let image = figure.load_image(folder)?.to_rgba8();
     Ok(render_overlay(figure, &image))
 }
 
-/// Write a rendered Overlay as a PNG file at `path`.
-pub(crate) fn write_overlay_png(overlay: &RgbaImage, path: &Path) -> Result<(), IoError> {
+/// A rendered Overlay as the bytes of a PNG file (what [`save_overlay`] writes).
+pub fn overlay_png_bytes(overlay: &RgbaImage) -> Result<Vec<u8>, IoError> {
+    let mut bytes = Vec::new();
     DynamicImage::ImageRgba8(overlay.clone())
-        .save_with_format(path, image::ImageFormat::Png)
-        .map_err(|e| IoError::BadImage(path.to_path_buf(), e.to_string()))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .map_err(|e| IoError::BadImage(PathBuf::from("overlay.png"), e.to_string()))?;
+    Ok(bytes)
+}
+
+/// Write a rendered Overlay as a PNG file at `path`.
+#[cfg(feature = "fs")]
+pub(crate) fn write_overlay_png(overlay: &RgbaImage, path: &Path) -> Result<(), IoError> {
+    let bad = |e: String| IoError::BadImage(path.to_path_buf(), e);
+    let bytes = overlay_png_bytes(overlay).map_err(|e| match e {
+        IoError::BadImage(_, e) => bad(e),
+        other => other,
+    })?;
+    std::fs::write(path, bytes).map_err(|e| bad(e.to_string()))
 }
 
 pub(crate) fn put(img: &mut RgbaImage, x: i64, y: i64, c: Rgba<u8>) {
@@ -417,7 +437,10 @@ fn draw_glyphs(img: &mut RgbaImage, x: i64, y: i64, text: &str, c: Rgba<u8>) {
 mod tests {
     use super::*;
     use crate::calibration::CalibrationPoint;
-    use crate::project::{CropRegion, Project};
+    use crate::project::CropRegion;
+    #[cfg(feature = "fs")]
+    use crate::project::Project;
+    #[cfg(feature = "fs")]
     use std::fs;
 
     fn grey(w: u32, h: u32) -> RgbaImage {
@@ -570,6 +593,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "fs")]
     #[test]
     fn rendering_is_deterministic_and_saved_next_to_the_export() {
         let dir = tempfile::tempdir().unwrap();

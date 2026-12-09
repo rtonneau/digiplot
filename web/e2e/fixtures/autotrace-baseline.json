@@ -1,0 +1,31 @@
+{
+  "calibration": {
+    "values": [
+      0,
+      100,
+      0,
+      50
+    ],
+    "x1": [
+      400,
+      2600
+    ],
+    "x2": [
+      3800,
+      2600
+    ],
+    "y2": [
+      400,
+      200
+    ]
+  },
+  "colour": "#e6194b",
+  "height": 3000,
+  "image": "crates/digiplot-core/tests/fixtures/large-plot.png",
+  "limitFactor": 3,
+  "nativeDecodeMs": 35.4,
+  "nativeMs": 1071.6,
+  "points": 100,
+  "runs": 5,
+  "width": 4000
+}

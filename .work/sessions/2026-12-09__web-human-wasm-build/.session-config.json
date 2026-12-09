@@ -1,0 +1,390 @@
+{
+  "session_id": "2026-12-09__web-human-wasm-build",
+  "feature_name": "web-human-wasm-build",
+  "scratch_dir": ".scratch/tests/2026-12-09__web-human-wasm-build",
+  "created_at": "2026-12-09T11:38:13.304Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-09T11:38:13.304Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T12:01:12.992Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-09T12:01:36.958Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T12:01:40.391Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T12:07:11.054Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/web-app-vercel",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-09T12:07:11.135Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-features-wasm.md",
+        "02-plan/tickets/02-editor-into-core.md",
+        "02-plan/tickets/03-session-extract.md",
+        "02-plan/tickets/04-session-storage.md",
+        "02-plan/tickets/05-project-file-zip.md",
+        "02-plan/tickets/06-wasm-binding.md",
+        "02-plan/tickets/07-web-shell-canvas.md",
+        "02-plan/tickets/08-web-calibration-points.md",
+        "02-plan/tickets/09-web-autotrace-zones.md",
+        "02-plan/tickets/10-web-figures-export-projectfile.md",
+        "02-plan/tickets/11-ci-vercel-deploy.md"
+      ],
+      "detail": {
+        "tickets": 11
+      }
+    },
+    {
+      "at": "2026-12-09T12:07:17.461Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-features-wasm.md",
+        "03-implement/01-core-features-wasm/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-features-wasm"
+      }
+    },
+    {
+      "at": "2026-12-09T12:17:44.308Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-features-wasm/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-features-wasm",
+        "commit": "4224462"
+      }
+    },
+    {
+      "at": "2026-12-09T12:17:48.047Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-editor-into-core.md",
+        "03-implement/02-editor-into-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-editor-into-core"
+      }
+    },
+    {
+      "at": "2026-12-09T12:21:37.162Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-editor-into-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-editor-into-core",
+        "commit": "f5f62a4"
+      }
+    },
+    {
+      "at": "2026-12-09T12:21:40.745Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-session-extract.md",
+        "03-implement/03-session-extract/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-session-extract"
+      }
+    },
+    {
+      "at": "2026-12-09T12:41:12.160Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-session-extract/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-session-extract",
+        "commit": "7bfe6fc"
+      }
+    },
+    {
+      "at": "2026-12-09T12:41:14.999Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-session-storage.md",
+        "03-implement/04-session-storage/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-session-storage"
+      }
+    },
+    {
+      "at": "2026-12-09T12:47:01.341Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-session-storage/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-session-storage",
+        "commit": "8a59ee3"
+      }
+    },
+    {
+      "at": "2026-12-09T12:47:01.846Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-project-file-zip.md",
+        "03-implement/05-project-file-zip/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-project-file-zip"
+      }
+    },
+    {
+      "at": "2026-12-09T13:02:08.272Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-project-file-zip/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-project-file-zip",
+        "commit": "21f9438"
+      }
+    },
+    {
+      "at": "2026-12-09T13:02:22.054Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-wasm-binding.md",
+        "03-implement/06-wasm-binding/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-wasm-binding"
+      }
+    },
+    {
+      "at": "2026-12-09T13:17:26.352Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-wasm-binding/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-wasm-binding",
+        "commit": "4341cad"
+      }
+    },
+    {
+      "at": "2026-12-09T13:17:32.264Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-web-shell-canvas.md",
+        "03-implement/07-web-shell-canvas/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-web-shell-canvas"
+      }
+    },
+    {
+      "at": "2026-12-09T13:25:47.921Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/07-web-shell-canvas/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-web-shell-canvas",
+        "commit": "b8eb718"
+      }
+    },
+    {
+      "at": "2026-12-09T13:25:51.785Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/08-web-calibration-points.md",
+        "03-implement/08-web-calibration-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-web-calibration-points"
+      }
+    },
+    {
+      "at": "2026-12-09T13:36:35.182Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/08-web-calibration-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "08-web-calibration-points",
+        "commit": "f778a0d"
+      }
+    },
+    {
+      "at": "2026-12-09T13:36:35.657Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/09-web-autotrace-zones.md",
+        "03-implement/09-web-autotrace-zones/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "09-web-autotrace-zones"
+      }
+    },
+    {
+      "at": "2026-12-09T14:10:16.110Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/09-web-autotrace-zones/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "09-web-autotrace-zones",
+        "commit": "8bd9e8f"
+      }
+    },
+    {
+      "at": "2026-12-09T14:10:20.358Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/10-web-figures-export-projectfile.md",
+        "03-implement/10-web-figures-export-projectfile/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "10-web-figures-export-projectfile"
+      }
+    },
+    {
+      "at": "2026-12-09T14:24:07.710Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/10-web-figures-export-projectfile/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "10-web-figures-export-projectfile",
+        "commit": "e984d30"
+      }
+    },
+    {
+      "at": "2026-12-09T14:24:18.010Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/11-ci-vercel-deploy.md",
+        "03-implement/11-ci-vercel-deploy/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "11-ci-vercel-deploy"
+      }
+    },
+    {
+      "at": "2026-12-09T14:34:21.458Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/11-ci-vercel-deploy/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "11-ci-vercel-deploy",
+        "commit": "f85f19d"
+      }
+    },
+    {
+      "at": "2026-12-09T14:34:32.399Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-09T14:34:42.655Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/14"
+      }
+    },
+    {
+      "at": "2026-12-09T14:34:35.350Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T14:34:42.871Z",
+      "event": "scratch_cleaned",
+      "phase": "finished",
+      "detail": {
+        "policy": "build-artifacts",
+        "removed": [
+          ".scratch/tests/2026-12-09__web-human-wasm-build/evidence/yamlchk/node_modules"
+        ],
+        "freedBytes": 688325
+      }
+    }
+  ],
+  "current_phase": "finished",
+  "git": {
+    "branch": "feat/web-app-vercel",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-09T12:07:11.054Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/14"
+  },
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 3,
+    "path": ".work/changelog/2026-12-09__web-human-wasm-build.md",
+    "written_at": "2026-12-09T14:34:32.390Z"
+  },
+  "finished_at": "2026-12-09T14:34:35.350Z"
+}

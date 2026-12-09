@@ -285,19 +285,17 @@ fn apply(s: &mut Session, at: Place, index: usize, op: Operation) -> Handled {
         (figure.crop, figure.calibration.clone())
     };
     // The image of a Figure that is not the shown one is read for this request only.
-    let other;
-    let image = if s.shows_figure(index) {
-        &s.image
+    let other = if s.shows_figure(index) {
+        None
     } else {
         match s.image_of(index) {
-            Ok(image) => {
-                other = image;
-                &other
-            }
+            Ok(image) => Some(image),
             Err(e) => return Handled::error(e),
         }
     };
-    match apply_with_image(&mut s.history, index, op, Some(image)) {
+    let (_, editor) = s.parts();
+    let image = other.as_ref().unwrap_or(&editor.image);
+    match apply_with_image(&mut editor.history, index, op, Some(image)) {
         Ok(outcome) if outcome.changed => {
             let figure = &s.project().figures[index];
             let what = if shown {
@@ -328,7 +326,8 @@ fn apply(s: &mut Session, at: Place, index: usize, op: Operation) -> Handled {
 /// Add a Figure from an image file as one undo step; the tab keeps showing the Figure it showed.
 fn add_figure(s: &mut Session, at: Place, image: &Path, name: Option<&str>) -> Handled {
     let active = Some(s.active_figure);
-    match add_figure_from_file(&mut s.file, &mut s.history, image, name, active) {
+    let (file, editor) = s.parts();
+    match add_figure_from_file(file, &mut editor.history, image, name, active) {
         Ok(added) => Handled {
             change: Change::OtherFigure { tab: at.id },
             status: Some(agent_status(s, at, &added.message)),
@@ -405,9 +404,8 @@ fn step(s: &mut Session, at: Place, back: bool) -> Handled {
 fn save(s: &mut Session) -> Handled {
     let folder = absolute(s.folder());
     let project = s.project().clone();
-    match s.file.save_checked(&project) {
+    match s.save() {
         Ok(()) => {
-            s.saved_as(project);
             Handled {
                 reply: Reply::Saved(Saved {
                     message: "Project files saved (project.json and each figure.json), as the user's Save does"
@@ -887,9 +885,10 @@ mod tests {
             .save(&second)
             .unwrap();
         let session = s(&mut tabs);
+        let current = session.project().clone();
         let figure = session
             .file
-            .new_figure_from_file(session.history.project(), &second)
+            .new_figure_from_file(&current, &second)
             .unwrap();
         digiplot_core::add_figure(&mut session.history, figure).unwrap();
         session

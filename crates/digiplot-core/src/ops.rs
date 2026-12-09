@@ -41,9 +41,8 @@ use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
 use crate::project::{
     CropRegion, Figure, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
 };
-use crate::trace::{
-    ColourMetric, CoveringCurve, LineSampling, TraceError, TraceKind, auto_trace_covered,
-};
+use crate::trace::{ColourMetric, LineSampling, TraceError, TraceKind};
+use crate::trace_job::{TraceIdentity, TraceJob};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +437,10 @@ pub enum OpError {
         points: usize,
     },
     Trace(TraceError),
+    /// A traced result arrived after the Project changed (see [`apply_traced_points`]).
+    StaleTrace {
+        dataset: String,
+    },
 }
 
 impl fmt::Display for OpError {
@@ -494,6 +497,10 @@ impl fmt::Display for OpError {
                 "dataset `{dataset}` already has {points} points; auto_trace would replace them, so pass \"replace\": true to do that (one undo step), or trace into a new dataset"
             ),
             Self::Trace(e) => e.fmt(f),
+            Self::StaleTrace { dataset } => write!(
+                f,
+                "the Project changed while dataset `{dataset}` was being traced, so the traced Points were not applied; trace again"
+            ),
         }
     }
 }
@@ -544,6 +551,59 @@ pub fn apply_with_image(
     if !outcome.changed {
         outcome.message = format!("no change (already so): {}", outcome.message);
     }
+    Ok(outcome)
+}
+
+/// Put the Points an Auto-trace found elsewhere (a worker: see [`TraceJob`]) into the Dataset its
+/// `identity` names, as `Operation::AutoTrace` would: one undo step, refused with the History
+/// untouched when the Dataset has Points and `replace` is false, or when the Project is no longer
+/// in the state the job was made from ([`OpError::StaleTrace`]). `message` is the job's sentence
+/// ([`TraceJob::describe`]).
+pub fn apply_traced_points(
+    history: &mut History,
+    identity: &TraceIdentity,
+    points: Vec<Point>,
+    message: &str,
+    replace: bool,
+) -> Result<OpOutcome, OpError> {
+    let (figure, dataset) = (identity.figure, identity.dataset);
+    let current = history.project();
+    let Some(figure_now) = current.figures.get(figure) else {
+        return Err(OpError::StaleTrace {
+            dataset: identity.dataset_name.clone(),
+        });
+    };
+    if dataset >= figure_now.datasets.len() {
+        return Err(OpError::NoSuchDataset {
+            wanted: DatasetRef::Index(dataset),
+            available: figure_now.datasets.iter().map(|d| d.name.clone()).collect(),
+        });
+    }
+    if TraceIdentity::of(current, figure, dataset) != *identity {
+        return Err(OpError::StaleTrace {
+            dataset: identity.dataset_name.clone(),
+        });
+    }
+    let before = history.project().clone();
+    let mut outcome = history.edit_figure(figure, |f| {
+        let d = &f.datasets[dataset];
+        let existing = d.points.len();
+        if existing > 0 && !replace {
+            return Err(OpError::DatasetNotEmpty {
+                dataset: d.name.clone(),
+                points: existing,
+            });
+        }
+        let mut message = message.to_string();
+        if existing > 0 {
+            message.push_str(&format!("; replaced its {existing} earlier points"));
+        }
+        let mut outcome = on_dataset(dataset, message);
+        outcome.new_points = (0..points.len()).collect();
+        f.datasets[dataset].points = points;
+        Ok(outcome)
+    })?;
+    outcome.changed = *history.project() != before;
     Ok(outcome)
 }
 
@@ -852,43 +912,16 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
                     points: existing,
                 });
             }
-            let (metric, tolerance) = p.datasets[index].trace_settings(metric, tolerance);
-            let covering: Vec<CoveringCurve> = if follow_hidden.unwrap_or(true) {
-                (0..p.datasets.len())
-                    .filter(|&other| other != index)
-                    .map(|other| {
-                        let (metric, tolerance) = p.datasets[other].trace_settings(None, None);
-                        CoveringCurve {
-                            name: p.datasets[other].name.clone(),
-                            colour: p.colour_of(other),
-                            metric,
-                            tolerance,
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let traced = auto_trace_covered(
-                image,
+            let job = TraceJob::new(
                 p,
-                p.colour_of(index),
+                index,
                 kind,
                 (n, sampling),
                 (metric, tolerance),
-                &p.datasets[index].zones,
-                &covering,
-            )?;
-            let mut message = format!(
-                "dataset {index} `{}`: {} (colour metric {}, tolerance {tolerance})",
-                p.datasets[index].name,
-                traced.describe(),
-                metric.name()
+                follow_hidden,
             );
-            let zones = p.datasets[index].zones.len();
-            if zones > 0 {
-                message.push_str(&format!("; limited by its {zones} trace zone stamps"));
-            }
+            let traced = job.run(image)?;
+            let mut message = job.describe(&traced);
             if existing > 0 {
                 message.push_str(&format!("; replaced its {existing} earlier points"));
             }

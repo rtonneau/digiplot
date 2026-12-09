@@ -1,0 +1,38 @@
+{
+  "version": [4, 2],
+  "axesColl": [
+    {
+      "name": "XY",
+      "type": "XYAxes",
+      "isLogX": false,
+      "isLogY": false,
+      "noRotation": true,
+      "calibrationPoints": [
+        {"px": 20.0, "py": 160.0, "dx": 0.0, "dy": 0.0},
+        {"px": 200.0, "py": 160.0, "dx": 100.0, "dy": 0.0},
+        {"px": 20.0, "py": 160.0, "dx": 0.0, "dy": 0.0},
+        {"px": 20.0, "py": 20.0, "dx": 0.0, "dy": 50.0}
+      ]
+    }
+  ],
+  "datasetColl": [
+    {
+      "name": "Traced",
+      "axesName": "XY",
+      "colorRGB": [230, 25, 75, 255],
+      "data": [
+        {"x": 40.0, "y": 150.0, "value": [11.1111, 3.57143]},
+        {"x": 100.0, "y": 128.0, "value": [44.4444, 11.4286]},
+        {"x": 170.0, "y": 68.0, "value": [83.3333, 32.8571]}
+      ]
+    },
+    {
+      "name": "Other",
+      "axesName": "XY",
+      "colorRGB": [0, 114, 255, 255],
+      "data": [
+        {"x": 50.0, "y": 90.0, "value": [16.6667, 25.0]}
+      ]
+    }
+  ]
+}

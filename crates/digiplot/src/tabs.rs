@@ -7,171 +7,147 @@
 //! `main.rs` wires this to the window; `control.rs` drives the active tab for an agent (Live
 //! mode). A change to the list of tabs or to the active tab is not saved here: the App keeps the
 //! Settings in step (see `App::persist_tabs`).
+//!
+//! A [`Session`] is the Project folder's side of an open Project: its [`ProjectFile`] (the
+//! two-writer guard, where each Figure's files are) and the autosave of a Draft, around the
+//! editor session of `digiplot_core::editor::session` (History, saved state, the Figure shown
+//! with its view and image, the dirty mark), which the web build shares. Where a Session needs
+//! the image of a Figure it has not shown, it is read from the folder here.
 
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
+use digiplot_core::editor::session::{ImageStamp, Resynced, Session as EditorSession, StepOutcome};
+use digiplot_core::editor::storage::Storage;
+use digiplot_core::project_file::{FILE_SUFFIX, project_file_stem};
 use digiplot_core::{
-    CropRegion, Figure, History, IoError, Moved, Project, ProjectFile, StepReport,
+    Figure, IoError, Moved, Project, ProjectBytes, ProjectFile, RgbaImage, StepReport,
 };
 
 use crate::settings::is_under;
 use crate::state::{Calibrate, Drag, Mode, Selection};
-use crate::view::View;
 
 /// An open Project: its folder (with the stamp of `project.json` as last read or written, for
-/// the two-writer guard), its History, the state last saved, the Figure shown (its image, view and
-/// edits) and the view of that image.
+/// the two-writer guard) and the editor session that keeps its History, the state last saved, the
+/// Figure shown (its image, view and edits) and the view of that image. A Session derefs to the
+/// editor session, so the window code reads `s.history`, `s.view` and `s.image` as fields of one
+/// struct; what needs the folder (the images of Figures not shown yet, the saves) is a method
+/// of the Session itself.
 pub struct Session {
     pub file: ProjectFile,
-    pub history: History,
-    pub saved: Project,
-    /// Index of the Figure the tab shows and edits (see [`Session::set_active_figure`]). The
-    /// fields below, from `view` to `colours_for`, belong to that Figure.
-    pub active_figure: usize,
-    pub view: View,
-    /// Re-fit whenever the canvas is resized, until the user zooms or pans. The canvas goes
-    /// through transient sizes while the window opens, so one fit at load time is not enough.
-    pub auto_fit: bool,
-    /// The full source image, kept to compute the Image colours.
-    pub image: digiplot_core::RgbaImage,
-    /// Image colours of the Crop region in `colours_for` (see `App::refresh_colours`).
-    pub image_colours: Vec<[u8; 3]>,
-    /// The Crop region `image_colours` was computed for; `None` until first computed.
-    pub colours_for: Option<Option<CropRegion>>,
+    editor: EditorSession,
     /// The Project as it was when the last autosave of a Draft failed (the files changed on disk,
     /// say): not tried again until the Project changes (see [`Session::autosave_due`]).
     autosave_failed: Option<Project>,
-    /// What identifies the Figure whose state the fields above hold (see [`FigureKey`]).
-    shown: FigureKey,
-    /// What the Figures that are not the shown one keep of the fields above (their view, so its
-    /// zoom and pan come back, and the image read for them). A Figure never shown has no entry.
-    /// An entry is reused only for a Figure with the same [`FigureKey`], and dropped by
-    /// [`Session::forget_figure`].
-    parked: Vec<(FigureKey, FigureState)>,
 }
 
-/// What [`Session::resync`] did.
-#[derive(Debug)]
-pub struct Resynced {
-    /// Another Figure is shown than before: its image is in the Session, and what belongs to the
-    /// Figure shown (selection, Calibration run) starts afresh (see [`Tab::figure_switched`]).
-    pub changed: bool,
-    /// Why the Figure asked for could not be shown (its image cannot be read), if it could not.
-    pub error: Option<IoError>,
-}
+impl Deref for Session {
+    type Target = EditorSession;
 
-/// What a parked [`FigureState`] was read for: the Figure's slug and image (its file name and
-/// pixel size, and the length and modification time of the image copy on disk). A Figure that
-/// takes the slug of one removed has another key unless its image is the same file, so it never
-/// inherits that Figure's view and image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FigureKey {
-    slug: String,
-    image_file: String,
-    width: u32,
-    height: u32,
-    /// Length and modification time of the image copy; none if it cannot be read.
-    stamp: Option<(u64, Option<std::time::SystemTime>)>,
-}
-
-impl FigureKey {
-    /// True if `figure` is the Figure this key was read for, by slug, image file and pixel size
-    /// (not the stamp of the copy on disk, which a Save may change under a Figure that is shown).
-    fn is_figure_of(&self, figure: &Figure) -> bool {
-        self.slug == figure.slug
-            && self.image_file == figure.image_file
-            && self.width == figure.image_width
-            && self.height == figure.image_height
+    fn deref(&self) -> &EditorSession {
+        &self.editor
     }
+}
 
-    fn of(figure: &Figure, folder: &Path) -> Self {
-        let stamp = std::fs::metadata(figure.image_path(folder))
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
-        Self {
-            slug: figure.slug.clone(),
-            image_file: figure.image_file.clone(),
-            width: figure.image_width,
-            height: figure.image_height,
-            stamp,
+impl DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut EditorSession {
+        &mut self.editor
+    }
+}
+
+/// The stamp of the image copy of `figure` in `folder`: its length and modification time, none if
+/// it cannot be read.
+fn image_stamp(figure: &Figure, folder: &Path) -> ImageStamp {
+    std::fs::metadata(figure.image_path(folder))
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+/// The Project folder as the [`Storage`] of an editor session: each Figure's image is read from
+/// its folder (see [`ProjectFile::figure_folder`]), and a write is the guarded save of the
+/// [`ProjectFile`]. Made for one call, from a shared borrow of the file (to read, as an image
+/// request does: a write is refused) or an exclusive one.
+enum FolderStorage<'a> {
+    Read(&'a ProjectFile),
+    ReadWrite(&'a mut ProjectFile),
+}
+
+impl FolderStorage<'_> {
+    fn file(&self) -> &ProjectFile {
+        match self {
+            Self::Read(file) => file,
+            Self::ReadWrite(file) => file,
         }
     }
 }
 
-/// The per-Figure state of a [`Session`] while its Figure is not the shown one.
-struct FigureState {
-    view: View,
-    auto_fit: bool,
-    image: digiplot_core::RgbaImage,
-    image_colours: Vec<[u8; 3]>,
-    colours_for: Option<Option<CropRegion>>,
+impl Storage for FolderStorage<'_> {
+    fn image_stamp(&self, figure: &Figure) -> ImageStamp {
+        image_stamp(figure, &self.file().figure_folder(figure))
+    }
+
+    fn read_image(&self, figure: &Figure) -> Result<Vec<u8>, IoError> {
+        let path = figure.image_path(&self.file().figure_folder(figure));
+        std::fs::read(&path).map_err(|e| IoError::BadImage(path, e.to_string()))
+    }
+
+    fn write_project(&mut self, project: &Project) -> Result<(), IoError> {
+        match self {
+            Self::ReadWrite(file) => file.save_checked(project),
+            Self::Read(_) => Err(IoError::Io(std::io::Error::other(
+                "the Project folder was opened to read",
+            ))),
+        }
+    }
+
+    fn can_save_in_place(&self) -> bool {
+        matches!(self.file().changed_on_disk(), Ok(false))
+    }
+
+    fn has_images(&self, project: &Project) -> bool {
+        self.file().has_images(project)
+    }
 }
 
 impl Session {
     /// A Project as opened or created, with the image of its first Figure decoded.
     pub fn new(file: ProjectFile, project: Project) -> Result<Self, IoError> {
-        let active_figure = 0;
-        let figure = &project.figures[active_figure];
+        let figure = &project.figures[0];
         let folder = file.figure_folder(figure);
-        let shown = FigureKey::of(figure, &folder);
+        let stamp = image_stamp(figure, &folder);
         let image = figure.load_image(&folder)?.to_rgba8();
-        let (w, h) = image.dimensions();
         Ok(Self {
             file,
-            history: History::new(project.clone()),
-            saved: project,
-            active_figure,
-            view: View::new(f64::from(w), f64::from(h)),
-            auto_fit: true,
-            image,
-            image_colours: Vec::new(),
-            colours_for: None,
+            editor: EditorSession::new(project, image, stamp),
             autosave_failed: None,
-            shown,
-            parked: Vec::new(),
         })
+    }
+
+    /// The folder file and the editor session as two borrows, for a call that changes one while
+    /// it reads the other (a Figure made in the folder from the Project's History, say): the
+    /// Session itself cannot lend both at once, as the editor session is reached through it.
+    pub fn parts(&mut self) -> (&mut ProjectFile, &mut EditorSession) {
+        (&mut self.file, &mut self.editor)
     }
 
     /// True if Figure `index` of the Project is the one shown.
     pub fn shows_figure(&self, index: usize) -> bool {
-        self.active_figure == index
-            && self
-                .history
-                .project()
-                .figures
-                .get(index)
-                .is_some_and(|f| self.shown.is_figure_of(f))
+        self.editor.shows_figure(index)
     }
 
     /// The decoded image of the Figure at `index`, for a request (an agent's) that names a Figure
     /// without showing it: the shown image, a parked one, else read from the Figure's folder. The
     /// Session is not changed: the Figure shown stays shown and nothing is parked.
-    pub fn image_of(&self, index: usize) -> Result<digiplot_core::RgbaImage, String> {
-        let target = self
-            .history
-            .project()
-            .figure(index)
-            .map_err(|e| e.to_string())?;
-        if self.shows_figure(index) {
-            return Ok(self.image.clone());
-        }
-        let folder = self.file.figure_folder(target);
-        let key = FigureKey::of(target, &folder);
-        if let Some((_, parked)) = self.parked.iter().find(|(k, _)| *k == key) {
-            return Ok(parked.image.clone());
-        }
-        target
-            .load_image(&folder)
-            .map(|image| image.to_rgba8())
-            .map_err(|e| format!("cannot read the image of Figure `{}`: {e}", target.slug))
+    pub fn image_of(&self, index: usize) -> Result<RgbaImage, String> {
+        self.editor
+            .image_of(index, &FolderStorage::Read(&self.file))
     }
 
     /// Drop what is kept for the Figure with `slug` while it is not shown (its view and image):
     /// to call when that Figure is removed, or its add undone, so a Figure that later takes the
-    /// slug starts afresh. (A kept entry is checked against the Figure's image before it is
-    /// reused, so this is a release of memory and a second guard, not the only one.)
+    /// slug starts afresh (see [`EditorSession::forget_figure`]).
     pub fn forget_figure(&mut self, slug: &str) {
-        self.parked.retain(|(key, _)| key.slug != slug);
+        self.editor.forget_figure(slug);
     }
 
     /// Show and edit the Figure at `index`: the shown Figure's view (zoom, pan, framing) and
@@ -181,137 +157,59 @@ impl Session {
     /// before it was removed) and for an index that names none. On an error (its image cannot
     /// be read) nothing changes.
     pub fn set_active_figure(&mut self, index: usize) -> Result<bool, IoError> {
-        let project = self.history.project();
-        let Some(target) = project.figures.get(index) else {
-            return Ok(false);
-        };
-        if self.shown.is_figure_of(target) {
-            self.active_figure = index;
-            return Ok(false);
-        }
-        let folder = self.file.figure_folder(target);
-        let target_key = FigureKey::of(target, &folder);
-        let incoming = match self.parked.iter().position(|(key, _)| *key == target_key) {
-            Some(i) => self.parked.remove(i).1,
-            None => {
-                let image = target.load_image(&folder)?.to_rgba8();
-                let (w, h) = image.dimensions();
-                FigureState {
-                    view: View::new(f64::from(w), f64::from(h)),
-                    auto_fit: true,
-                    image,
-                    image_colours: Vec::new(),
-                    colours_for: None,
-                }
-            }
-        };
-        let outgoing = FigureState {
-            view: std::mem::replace(&mut self.view, incoming.view),
-            auto_fit: std::mem::replace(&mut self.auto_fit, incoming.auto_fit),
-            image: std::mem::replace(&mut self.image, incoming.image),
-            image_colours: std::mem::replace(&mut self.image_colours, incoming.image_colours),
-            colours_for: std::mem::replace(&mut self.colours_for, incoming.colours_for),
-        };
-        // What was shown is kept under the key it was read for (not the Project's Figure at the
-        // old index, which an undo may have changed), replacing an older entry of that slug.
-        let left = std::mem::replace(&mut self.shown, target_key);
-        self.parked.retain(|(key, _)| key.slug != left.slug);
-        self.parked.push((left, outgoing));
-        self.active_figure = index;
-        self.history.end_run();
-        self.forget_gone_figures();
-        Ok(true)
-    }
-
-    /// Drop what is kept for Figures the Project no longer has (a removed one, an add that was
-    /// undone), through [`Session::forget_figure`].
-    fn forget_gone_figures(&mut self) {
-        let gone: Vec<String> = self
-            .parked
-            .iter()
-            .map(|(key, _)| key.slug.as_str())
-            .filter(|slug| {
-                self.history
-                    .project()
-                    .figures
-                    .iter()
-                    .all(|f| f.slug != *slug)
-            })
-            .map(str::to_string)
-            .collect();
-        for slug in gone {
-            self.forget_figure(&slug);
-        }
+        self.editor
+            .set_active_figure(index, &FolderStorage::Read(&self.file))
     }
 
     /// After a change that may have changed the list of Figures (a Figure added or removed, an
     /// undo or a redo of either): put the Session on the Figure it should show, and keep
-    /// `active_figure` inside the Project. `prefer` is the Figure to show (an undo's changed
-    /// Figure, clamped to the Figures there are); without it the Figure shown stays shown (at the
-    /// index it has now), or, if it is gone, the one at the same place. A Figure whose image
-    /// cannot be read is skipped for the next one, with the reason in the result.
+    /// `active_figure` inside the Project (see [`EditorSession::resync`]).
     pub fn resync(&mut self, prefer: Option<usize>) -> Resynced {
-        let project = self.history.project();
-        let last = project.figures.len().saturating_sub(1);
-        let here = project
-            .figures
-            .iter()
-            .position(|f| self.shown.is_figure_of(f));
-        let target = prefer
-            .map(|i| i.min(last))
-            .or(here)
-            .unwrap_or(self.active_figure.min(last));
-        let mut error = None;
-        for index in std::iter::once(target).chain(here).chain(0..=last) {
-            match self.set_active_figure(index) {
-                Ok(changed) => {
-                    // The Figure shown may be one that was parked: nothing kept for what is gone.
-                    self.forget_gone_figures();
-                    return Resynced { changed, error };
-                }
-                Err(e) => error = error.or(Some(e)),
-            }
-        }
-        // No Figure could be shown: keep what is shown, but inside the Project.
-        self.active_figure = self.active_figure.min(last);
-        Resynced {
-            changed: false,
-            error,
-        }
+        self.editor.resync(prefer, &FolderStorage::Read(&self.file))
     }
 
     /// [`Session::resync`] after an undo or a redo that reported `report`, when the Project had
-    /// `figures_before` Figures before the step. A step that left fewer Figures (an add undone, a
-    /// remove redone) changed a Figure that is gone: its index would only be clamped onto
-    /// another Figure, so the Figure shown stays shown when it is still there.
+    /// `figures_before` Figures before the step (see [`EditorSession::follow_step`]).
     pub fn follow_step(&mut self, report: StepReport, figures_before: usize) -> Resynced {
-        let gone = self.history.project().figures.len() < figures_before;
-        self.resync(report.figure.filter(|_| !gone))
+        self.editor
+            .follow_step(report, figures_before, &FolderStorage::Read(&self.file))
+    }
+
+    /// Undo (`back`) or redo one step of the History and follow it to the Figure it changed
+    /// (see [`EditorSession::step`]); `None` if there is no step to take.
+    pub fn step(&mut self, back: bool) -> Option<StepOutcome> {
+        self.editor.step(back, &FolderStorage::Read(&self.file))
     }
 
     /// The Project was saved as `project`: it is the state last saved. The Save deleted the
     /// folders of the Figures it no longer lists, so the History forgets the steps that would
-    /// bring one back (see [`History::prune`]).
+    /// bring one back (see [`History::prune`](digiplot_core::History::prune)).
     pub fn saved_as(&mut self, project: Project) {
-        let file = &self.file;
-        self.history.prune(|p| file.has_images(p));
-        self.saved = project;
+        self.editor
+            .saved_as(project, &FolderStorage::Read(&self.file));
+    }
+
+    /// Save the Project to its folder through the two-writer guard (never over files changed on
+    /// disk), and make it the state last saved (see [`EditorSession::save`]).
+    pub fn save(&mut self) -> Result<(), IoError> {
+        self.editor
+            .save(&mut FolderStorage::ReadWrite(&mut self.file))
     }
 
     /// The Project has changes not written to its folder, and writing them has not just failed:
     /// what a Draft is autosaved for (see [`Session::autosave`]).
     pub fn autosave_due(&self) -> bool {
-        self.is_dirty() && self.autosave_failed.as_ref() != Some(self.history.project())
+        self.is_dirty() && self.autosave_failed.as_ref() != Some(self.editor.project())
     }
 
     /// Write a Draft after a change (see [`ProjectFile::autosave`]: the two-writer guard applies,
     /// and nothing is deleted, so no undo step is lost). On an error the Project is not tried
     /// again until it changes.
     pub fn autosave(&mut self) -> Result<(), IoError> {
-        let project = self.history.project().clone();
+        let project = self.editor.project().clone();
         match self.file.autosave(&project) {
             Ok(()) => {
-                self.saved = project;
+                self.editor.saved = project;
                 self.autosave_failed = None;
                 Ok(())
             }
@@ -335,11 +233,8 @@ impl Session {
     ) -> Result<DraftSaved, IoError> {
         let moved = self.file.move_to(target)?;
         // The Project is called what its folder is; an undo step like any rename.
-        let _ = self.history.edit(|p| {
-            p.name = name.to_string();
-            Ok::<(), std::convert::Infallible>(())
-        });
-        let project = self.history.project().clone();
+        self.editor.name_project(name);
+        let project = self.editor.project().clone();
         let saved = if overwrite {
             self.file.save_overwriting(&project)
         } else {
@@ -358,12 +253,12 @@ impl Session {
     }
 
     pub fn project(&self) -> &Project {
-        self.history.project()
+        self.editor.project()
     }
 
-    /// The Figure the tab shows and edits (see [`Session::active_figure`]).
+    /// The Figure the tab shows and edits (see [`EditorSession::active_figure`]).
     pub fn figure(&self) -> &Figure {
-        &self.history.project().figures[self.active_figure]
+        self.editor.figure()
     }
 
     /// The folder of the Figure the tab shows: where its image copy is and its Exports go
@@ -373,7 +268,7 @@ impl Session {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.history.project() != &self.saved
+        self.editor.is_dirty()
     }
 
     /// Opening this Project again should reload it: it has no unsaved changes and `project.json`
@@ -529,24 +424,17 @@ impl Tab {
         let Some(s) = self.session.as_mut() else {
             return out;
         };
-        let crop = s.figure().crop;
-        let figures_before = s.project().figures.len();
-        let report = if back {
-            s.history.undo_step()
-        } else {
-            s.history.redo_step()
-        };
-        let Some(report) = report else {
+        let Some(step) = s.step(back) else {
             return out;
         };
         out.done = true;
-        let resynced = s.follow_step(report, figures_before);
+        let resynced = step.resynced;
         out.error = resynced.error.map(|e| e.to_string());
         out.figure_switched = resynced.changed;
         if resynced.changed {
             self.figure_switched();
         } else {
-            out.crop_changed = s.figure().crop != crop;
+            out.crop_changed = step.crop_changed;
             // Indexes may now name other Points: drop the selected one.
             self.selection.point = None;
             self.selection.normalise(s.figure());
@@ -904,6 +792,62 @@ pub fn open_project(
     Ok((file, project))
 }
 
+/// Open a Project file (`<name>.digiplot.zip`, see `digiplot_core::project_file`) as a new Project
+/// folder `<name>.digiplot` in `parent` (`<name>-2`... when taken), opened like [`open_project`].
+/// The Project is read and checked in memory first, so a file that is not a Project, or is
+/// refused by the limits, writes nothing; a folder that cannot be opened after it was written is
+/// removed again. Returns the Project file's name for the Project too (`<name>`).
+pub fn open_project_zip(
+    zip: &Path,
+    parent: &Path,
+    drafts: Option<&Path>,
+) -> Result<(ProjectFile, Project), IoError> {
+    let bytes = ProjectBytes::from_zip(&std::fs::read(zip)?)?;
+    bytes.open()?;
+    let name = project_file_stem(zip).unwrap_or_else(|| "project".to_string());
+    let folder = bytes.write_new_folder(&name, parent)?;
+    open_project(&folder, drafts).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&folder);
+    })
+}
+
+/// Save as Project file: write the Project folder `folder` as the Project file `target`
+/// (`<name>.digiplot.zip`, the folder's contents under `<name>.digiplot/`, `name` from `target`).
+/// The file is written whole beside `target` and renamed over it, so an existing file is never
+/// left half written.
+pub fn save_project_zip(folder: &Path, target: &Path) -> Result<(), IoError> {
+    let name = project_file_stem(target)
+        .ok_or_else(|| IoError::ZipUnsafePath(target.display().to_string()))?;
+    let zip = ProjectBytes::from_folder(folder)?.to_zip(&name)?;
+    let temp = target.with_extension("zip.part");
+    std::fs::write(&temp, zip)?;
+    std::fs::rename(&temp, target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })?;
+    Ok(())
+}
+
+/// The Project file and the Project name for what the user typed in the Save as Project file
+/// dialog: the ending `.digiplot.zip` is added when it is missing (whatever its case is, and not
+/// replacing another extension: `Fig 2.1` is `Fig 2.1.digiplot.zip`; a bare `.zip` or
+/// `.digiplot` is completed). `None` if the path has no usable name.
+pub fn project_zip_target(chosen: &Path) -> Option<(PathBuf, String)> {
+    let file = chosen.file_name()?.to_str()?;
+    let lower = file.to_ascii_lowercase();
+    let stem = [".digiplot.zip", ".zip", ".digiplot"]
+        .iter()
+        .find(|suffix| lower.ends_with(**suffix))
+        .map_or(file, |suffix| &file[..file.len() - suffix.len()])
+        .trim();
+    if stem.is_empty() {
+        return None;
+    }
+    Some((
+        chosen.with_file_name(format!("{stem}{FILE_SUFFIX}")),
+        stem.to_string(),
+    ))
+}
+
 /// What closing a tab asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseAsk {
@@ -1057,6 +1001,153 @@ mod tests {
         assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-a")));
         tabs.activate(1);
         assert_eq!(tabs.active().export_folder, Some(PathBuf::from("out-b")));
+    }
+
+    /// A Project folder `name.digiplot` made in `parent`, with a Dataset added and saved.
+    fn saved_project(parent: &Path, name: &str) -> PathBuf {
+        let mut session = project(parent, name);
+        make_dirty(&mut session);
+        session.save().unwrap();
+        session.folder().to_path_buf()
+    }
+
+    #[test]
+    fn save_as_project_file_then_open_gives_the_same_project_in_a_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = saved_project(dir.path(), "study");
+        let target = dir.path().join("out").join("study.digiplot.zip");
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        save_project_zip(&folder, &target).unwrap();
+        assert!(target.is_file());
+        assert!(!target.with_extension("zip.part").exists());
+
+        // The zip holds the folder's contents under `study.digiplot/`.
+        let read = ProjectBytes::from_zip(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(read, ProjectBytes::from_folder(&folder).unwrap());
+
+        let drafts = dir.path().join("drafts");
+        let (file, opened) = open_project_zip(&target, &drafts, Some(&drafts)).unwrap();
+        assert_eq!(file.folder(), drafts.join("study.digiplot"));
+        assert_eq!(opened, Project::open(&folder).unwrap());
+        assert_eq!(opened.figures[0].datasets[0].name, "OH");
+        // It opens as a Draft session with its image.
+        let session = Session::new(file, opened).unwrap();
+        assert_eq!(session.image.dimensions(), (8, 6));
+        assert!(!session.is_dirty());
+
+        // Opened again, the name is taken: the next Draft is numbered.
+        let (second, _) = open_project_zip(&target, &drafts, Some(&drafts)).unwrap();
+        assert_eq!(second.folder(), drafts.join("study-2.digiplot"));
+    }
+
+    #[test]
+    fn saving_over_a_project_file_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = saved_project(dir.path(), "study");
+        let target = dir.path().join("study.digiplot.zip");
+        std::fs::write(&target, b"old").unwrap();
+        save_project_zip(&folder, &target).unwrap();
+        assert!(ProjectBytes::from_zip(&std::fs::read(&target).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_hand_zipped_folder_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = saved_project(dir.path(), "study");
+        // The unwrapped layout: the folder's files at the root of the zip.
+        let bytes = ProjectBytes::from_folder(&folder).unwrap();
+        let wrapped = bytes.to_zip("anything").unwrap();
+        let mut archive = zip_entries(&wrapped);
+        for (name, _) in &mut archive {
+            *name = name.split_once('/').unwrap().1.to_string();
+        }
+        let zip = dir.path().join("hand.digiplot.zip");
+        std::fs::write(&zip, zip_from(&archive)).unwrap();
+        let (file, opened) = open_project_zip(&zip, &dir.path().join("d"), None).unwrap();
+        assert_eq!(file.folder(), dir.path().join("d").join("hand.digiplot"));
+        assert_eq!(opened, Project::open(&folder).unwrap());
+    }
+
+    fn zip_entries(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+        use std::io::Read;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+        (0..archive.len())
+            .map(|i| {
+                let mut entry = archive.by_index(i).unwrap();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (entry.name().unwrap().into_owned(), bytes)
+            })
+            .collect()
+    }
+
+    fn zip_from(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_bad_project_file_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let drafts = dir.path().join("drafts");
+        let nothing_written =
+            || !drafts.exists() || std::fs::read_dir(&drafts).unwrap().count() == 0;
+
+        let not_zip = dir.path().join("a.digiplot.zip");
+        std::fs::write(&not_zip, b"nope").unwrap();
+        assert!(matches!(
+            open_project_zip(&not_zip, &drafts, None),
+            Err(IoError::BadZip(_))
+        ));
+
+        let unsafe_zip = dir.path().join("b.digiplot.zip");
+        std::fs::write(
+            &unsafe_zip,
+            zip_from(&[("../project.json".to_string(), b"{}".to_vec())]),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_project_zip(&unsafe_zip, &drafts, None),
+            Err(IoError::ZipUnsafePath(_))
+        ));
+
+        // A zip with a project.json that is not a Project: read in memory first, nothing written.
+        let bad = dir.path().join("c.digiplot.zip");
+        std::fs::write(
+            &bad,
+            zip_from(&[("project.json".to_string(), b"{}".to_vec())]),
+        )
+        .unwrap();
+        assert!(open_project_zip(&bad, &drafts, None).is_err());
+
+        let gone = dir.path().join("gone.digiplot.zip");
+        assert!(matches!(
+            open_project_zip(&gone, &drafts, None),
+            Err(IoError::Io(_))
+        ));
+        assert!(nothing_written());
+    }
+
+    #[test]
+    fn the_save_dialog_name_of_a_project_file_gets_its_ending() {
+        let target = |s: &str| project_zip_target(Path::new(s));
+        let ok = |p: &str, n: &str| Some((PathBuf::from(p), n.to_string()));
+        assert_eq!(
+            target("d/Fig.digiplot.zip"),
+            ok("d/Fig.digiplot.zip", "Fig")
+        );
+        assert_eq!(target("d/Fig"), ok("d/Fig.digiplot.zip", "Fig"));
+        assert_eq!(target("d/Fig.zip"), ok("d/Fig.digiplot.zip", "Fig"));
+        assert_eq!(target("d/Fig.DIGIPLOT"), ok("d/Fig.digiplot.zip", "Fig"));
+        assert_eq!(target("d/Fig 2.1"), ok("d/Fig 2.1.digiplot.zip", "Fig 2.1"));
+        assert_eq!(target("d/.zip"), None);
+        assert_eq!(target("d/ .digiplot.zip"), None);
     }
 
     fn titles(tabs: &Tabs) -> Vec<String> {
@@ -1316,6 +1407,32 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_storage_saves_in_place_until_the_files_change_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = project(dir.path(), "a");
+        let folder = session.folder().to_path_buf();
+        assert!(FolderStorage::Read(&session.file).can_save_in_place());
+        make_dirty(&mut session);
+        session.save().unwrap();
+        assert!(!session.is_dirty());
+        assert!(Project::open(&folder).unwrap().figures[0].datasets.len() == 1);
+
+        let mut theirs = Project::open(&folder).unwrap();
+        theirs.figures[0].add_dataset("theirs").unwrap();
+        theirs.save(&folder).unwrap();
+        assert!(!FolderStorage::Read(&session.file).can_save_in_place());
+        session.name_project("renamed");
+        assert!(matches!(session.save(), Err(IoError::ChangedOnDisk(_))));
+        // A read-only view writes nothing.
+        let project = session.project().clone();
+        assert!(
+            FolderStorage::Read(&session.file)
+                .write_project(&project)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn closing_the_active_tab_activates_the_next_one_else_the_previous_and_never_leaves_none() {
         let dir = tempfile::tempdir().unwrap();
         let mut tabs = Tabs::new();
@@ -1546,30 +1663,6 @@ mod tests {
         assert_eq!(restore(&[], None, None).tabs.len(), 1);
     }
 
-    #[test]
-    fn a_session_shows_its_active_figure_which_is_the_first_one_for_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut session = project(dir.path(), "a");
-        assert_eq!(session.active_figure, 0);
-        assert!(std::ptr::eq(
-            session.figure(),
-            &session.project().figures[0]
-        ));
-        assert_eq!(session.figure().slug, "a");
-
-        // The Figure is the one the index names; the tab is named after the Project.
-        session
-            .history
-            .edit(|p| {
-                p.figures.push(Figure::new("other"));
-                Ok::<_, digiplot_core::ProjectError>(())
-            })
-            .unwrap();
-        session.active_figure = 1;
-        assert_eq!(session.figure().slug, "other");
-        assert_eq!(session.project().name, "a");
-    }
-
     /// A session of two Figures: the Project "a" with its image, and a second image added
     /// through core's operation (a 20 x 10 image, so the two views differ).
     fn two_figures(parent: &Path) -> Session {
@@ -1579,10 +1672,8 @@ mod tests {
             .unwrap()
             .save(&image)
             .unwrap();
-        let figure = session
-            .file
-            .new_figure_from_file(session.history.project(), &image)
-            .unwrap();
+        let current = session.project().clone();
+        let figure = session.file.new_figure_from_file(&current, &image).unwrap();
         digiplot_core::add_figure(&mut session.history, figure).unwrap();
         session
     }
@@ -1697,10 +1788,8 @@ mod tests {
             .unwrap()
             .save(&other)
             .unwrap();
-        let mut figure = session
-            .file
-            .new_figure_from_file(session.history.project(), &other)
-            .unwrap();
+        let current = session.project().clone();
+        let mut figure = session.file.new_figure_from_file(&current, &other).unwrap();
         figure.slug = "second".into();
         std::fs::create_dir_all(session.file.figure_folder(&figure)).unwrap();
         std::fs::copy(
@@ -1744,10 +1833,8 @@ mod tests {
             .save(&third)
             .unwrap();
         let s = tabs.session_mut().unwrap();
-        let figure = s
-            .file
-            .new_figure_from_file(s.history.project(), &third)
-            .unwrap();
+        let current = s.project().clone();
+        let figure = s.file.new_figure_from_file(&current, &third).unwrap();
         digiplot_core::add_figure(&mut s.history, figure).unwrap();
         assert_eq!(s.project().figures.len(), 3);
         // A is shown (the first Figure never left).

@@ -1045,6 +1045,8 @@ export component AppWindow inherits Window {
 
     callback open-image();
     callback open-project();
+    callback open-project-file();
+    callback save-project-file();
     callback paste-image();
     callback tab-select(index: int);
     callback tab-close(index: int);
@@ -1209,6 +1211,10 @@ export component AppWindow inherits Window {
                 title: "Open Project…";
                 activated => { root.open-project(); root.focus-canvas(); }
             }
+            MenuItem {
+                title: "Open Project file…";
+                activated => { root.open-project-file(); root.focus-canvas(); }
+            }
             Menu {
                 title: "Open Recent";
                 if root.recent-titles.length == 0 : MenuItem {
@@ -1229,6 +1235,11 @@ export component AppWindow inherits Window {
                 title: "Save";
                 enabled: root.has-project;
                 activated => { root.save-project(); root.focus-canvas(); }
+            }
+            MenuItem {
+                title: "Save as Project file…";
+                enabled: root.has-project;
+                activated => { root.save-project-file(); root.focus-canvas(); }
             }
             MenuSeparator { }
             MenuItem {
@@ -2352,7 +2363,7 @@ export component AppWindow inherits Window {
                                 border-color: root.drop-hover ? Brand.accent : Palette.foreground.transparentize(40%);
                                 background: root.drop-hover ? Palette.selection-background.transparentize(70%) : transparent;
                                 Text {
-                                    text: root.drop-hover ? "Release to open" : "Drop a figure image (PNG, JPEG) or a Project folder here";
+                                    text: root.drop-hover ? "Release to open" : "Drop a figure image (PNG, JPEG), a Project folder or a Project file here";
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                     color: Palette.foreground.transparentize(20%);
@@ -2373,6 +2384,10 @@ export component AppWindow inherits Window {
                                 Button {
                                     text: "Open Project…";
                                     clicked => { root.open-project(); root.focus-canvas(); }
+                                }
+                                Button {
+                                    text: "Open Project file…";
+                                    clicked => { root.open-project-file(); root.focus-canvas(); }
                                 }
                             }
                             Text {
