@@ -92,6 +92,30 @@
         "ticket": "01-core-features-wasm",
         "commit": "4224462"
       }
+    },
+    {
+      "at": "2026-12-09T12:17:48.047Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-editor-into-core.md",
+        "03-implement/02-editor-into-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-editor-into-core"
+      }
+    },
+    {
+      "at": "2026-12-09T12:21:37.162Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-editor-into-core/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-editor-into-core",
+        "commit": "f5f62a4"
+      }
     }
   ],
   "current_phase": "ship",
