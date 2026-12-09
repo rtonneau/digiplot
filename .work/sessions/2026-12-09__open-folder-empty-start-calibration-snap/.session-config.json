@@ -185,6 +185,30 @@
         "ticket": "05-core-line-snap",
         "commit": "c1c040f"
       }
+    },
+    {
+      "at": "2026-12-09T09:48:44.727Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-gui-snap-click-drag-toggle.md",
+        "03-implement/06-gui-snap-click-drag-toggle/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-gui-snap-click-drag-toggle"
+      }
+    },
+    {
+      "at": "2026-12-09T09:58:22.783Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-gui-snap-click-drag-toggle/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-gui-snap-click-drag-toggle",
+        "commit": "c449ae0"
+      }
     }
   ],
   "current_phase": "ship",
