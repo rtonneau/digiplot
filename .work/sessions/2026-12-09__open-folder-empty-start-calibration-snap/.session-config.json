@@ -65,6 +65,30 @@
       "detail": {
         "tickets": 8
       }
+    },
+    {
+      "at": "2026-12-09T09:20:26.774Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-reopen-tabs-setting.md",
+        "03-implement/01-reopen-tabs-setting/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-reopen-tabs-setting"
+      }
+    },
+    {
+      "at": "2026-12-09T09:24:04.298Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-reopen-tabs-setting/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-reopen-tabs-setting",
+        "commit": "b218551"
+      }
     }
   ],
   "current_phase": "ship",
@@ -73,5 +97,6 @@
     "base_branch": "main",
     "branch_created_at": "2026-12-09T09:20:10.882Z",
     "pr_url": null
-  }
+  },
+  "ship_mode": "delegate"
 }
