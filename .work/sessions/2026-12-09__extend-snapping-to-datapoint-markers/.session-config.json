@@ -119,6 +119,30 @@
         "ticket": "02-editor-point-snap",
         "commit": "f77ccaa"
       }
+    },
+    {
+      "at": "2026-12-09T15:33:40.184Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-desktop-point-snap.md",
+        "03-implement/03-desktop-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-desktop-point-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T15:40:46.298Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-desktop-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-desktop-point-snap",
+        "commit": "54666ae"
+      }
     }
   ],
   "git": {
