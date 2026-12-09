@@ -35,11 +35,11 @@ use std::time::Duration;
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, Dropped, ExportFormats,
-    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, SnapKind,
-    add_figure, apply, apply_shared_field, apply_with_image, classify_dropped, digitise_command,
-    export_all, export_csv, export_file_name, export_name, export_to, format_value,
-    overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure, save_export,
-    save_overlay, set_shared_field,
+    Figure, IoError, Operation, PointSnapKind, Project, ProjectError, ProjectFile, RgbaImage,
+    SnapKind, add_figure, apply, apply_shared_field, apply_with_image, classify_dropped,
+    digitise_command, export_all, export_csv, export_file_name, export_name, export_to,
+    format_value, overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure,
+    save_export, save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -562,6 +562,72 @@ impl App {
         )
     }
 
+    /// A Pick click or Point drag released at its position, resolved through the Point snap (see
+    /// [`state::snap_point_action`]): onto the Marker symbol or curve of the Dataset colour, unless
+    /// Snap is off or Alt was held at the release. Any other action is returned as it is.
+    fn snapped_point_action(&self, action: Action) -> Action {
+        let Some(s) = self.session() else {
+            return action;
+        };
+        state::snap_point_action(
+            action,
+            &s.image,
+            s.figure(),
+            self.tab().selection.active,
+            s.view.zoom(),
+            self.settings.snap,
+            self.alt,
+        )
+    }
+
+    /// The Point snap now, in Pick mode: for a Point being dragged where it is shown (and what it
+    /// snapped to, if anything), else for the pointer hovering the image, where the next click
+    /// would land. The same [`state::snap_dataset_point`] as the release, so the two agree.
+    fn point_snap_now(&self) -> PointSnapNow {
+        let tab = self.tab();
+        let none = PointSnapNow {
+            moving: None,
+            preview: None,
+        };
+        let Some(s) = self.session() else {
+            return none;
+        };
+        if tab.mode != state::Mode::Pick || tab.eyedropper {
+            return none;
+        }
+        let zoom = s.view.zoom();
+        let on = self.settings.snap;
+        if let Some((hit, snap)) =
+            state::moving_point_snapped(&tab.drag, &s.image, s.figure(), zoom, on, self.hover_alt)
+        {
+            return PointSnapNow {
+                moving: Some((hit, (snap.x, snap.y))),
+                preview: Some(snap).filter(|s| s.snapped()),
+            };
+        }
+        let hovering = matches!(tab.drag, Drag::None | Drag::Click { .. });
+        let at = self.cursor.filter(|_| hovering);
+        let active = tab
+            .selection
+            .active
+            .and_then(|d| s.figure().datasets.get(d));
+        PointSnapNow {
+            moving: None,
+            preview: at.and_then(|at| {
+                state::point_snap_preview(
+                    tab.mode,
+                    true,
+                    &s.image,
+                    at,
+                    active,
+                    zoom,
+                    on,
+                    self.hover_alt,
+                )
+            }),
+        }
+    }
+
     /// Recompute the cached Image colours if the Crop region changed since they were computed
     /// (or they never were). Every Crop change and every load goes through [`App::frame`].
     fn refresh_colours(&mut self) {
@@ -823,6 +889,7 @@ impl App {
         };
         let (drag, action) = std::mem::take(&mut tab.drag).release(&scene, button, at);
         tab.drag = drag;
+        let action = self.snapped_point_action(action);
         self.apply(ui, action);
     }
 
@@ -2334,6 +2401,15 @@ fn hint(app: &App) -> &'static str {
     }
 }
 
+/// The Slint `snap-point-kind` of a Point snap: 1 a Marker symbol centre, 2 a curve, else 0.
+fn point_snap_kind(kind: PointSnapKind) -> i32 {
+    match kind {
+        PointSnapKind::None => 0,
+        PointSnapKind::MarkerSymbol => 1,
+        PointSnapKind::Curve => 2,
+    }
+}
+
 fn mode_hint(mode: state::Mode) -> &'static str {
     match mode {
         state::Mode::Navigate => {
@@ -2341,9 +2417,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
         }
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => state::CALIBRATE_HINT,
-        state::Mode::Pick => {
-            "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Ctrl+Z / Ctrl+Y undo, redo."
-        }
+        state::Mode::Pick => state::PICK_HINT,
         state::Mode::Zone => {
             "Zone: drag to paint the active Dataset's Trace zone with the brush (green include, red exclude, Eraser removes either). Trace then searches only the included pixels, never the excluded ones."
         }
@@ -2407,10 +2481,21 @@ fn colour(p: &Figure, index: usize) -> Color {
     rgb_color(p.colour_of(index))
 }
 
+/// What the Point snap shows in Pick mode (see [`App::point_snap_now`]).
+struct PointSnapNow {
+    /// The Point being dragged and where it is shown: snapped, if the release would snap.
+    moving: Option<((usize, usize), (f64, f64))>,
+    /// The preview marker: where the drag or the next click lands, when it snaps.
+    preview: Option<digiplot_core::PointSnap>,
+}
+
 /// The Points to draw: every Dataset in its colour, the active one last (on top), the Point
-/// being dragged where it is dragged.
-fn markers(p: &Figure, sel: &Selection, drag: &Drag) -> Vec<PointMarker> {
-    let moving = drag.moving_point();
+/// being dragged where `moving` shows it (see [`PointSnapNow`]).
+fn markers(
+    p: &Figure,
+    sel: &Selection,
+    moving: Option<((usize, usize), (f64, f64))>,
+) -> Vec<PointMarker> {
     let n = p.datasets.len();
     let order = (0..n)
         .filter(|d| Some(*d) != sel.active)
@@ -2916,17 +3001,25 @@ fn push(ui: &AppWindow, app: &mut App) {
         &mut app.shown_zones,
         &mut app.shown_brush_radius,
     );
-    sync(&app.models.markers, markers(p, &tab.selection, &tab.drag));
+    let point_snap = app.point_snap_now();
+    let moving = point_snap.moving.or_else(|| tab.drag.moving_point());
+    sync(&app.models.markers, markers(p, &tab.selection, moving));
     sync(
         &app.models.crosses,
         crosses(p, &tab.calibrate, tab.mode, &tab.drag),
     );
     let preview = app.snap_preview();
-    ui.set_snap_visible(preview.is_some());
+    ui.set_snap_visible(preview.is_some() || point_snap.preview.is_some());
+    ui.set_snap_point_kind(0);
     if let Some(snap) = preview {
         ui.set_snap_x(snap.at.0 as f32);
         ui.set_snap_y(snap.at.1 as f32);
         ui.set_snap_crossing(snap.kind == SnapKind::Crossing);
+    } else if let Some(snap) = point_snap.preview {
+        ui.set_snap_x(snap.x as f32);
+        ui.set_snap_y(snap.y as f32);
+        ui.set_snap_crossing(false);
+        ui.set_snap_point_kind(point_snap_kind(snap.kind));
     }
 
     // Calibration panel: during a run the pending positions, else the Calibration's.
@@ -4914,6 +5007,106 @@ mod tests {
         let mut app = App::new(Settings::default(), None);
         app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
         app
+    }
+
+    /// An App in Pick mode on a 40 x 40 white figure with a red disk (radius 5) centred on pixel
+    /// (20, 20) and a red 2 pixel line along rows 34 and 35, and an active Dataset of that red. The view is at zoom 1.
+    fn app_with_red_marker(dir: &Path) -> App {
+        let image = dir.join("m.png");
+        let mut raw = Vec::new();
+        for y in 0..40 {
+            for x in 0..40 {
+                let (dx, dy) = (x as f64 - 19.5, y as f64 - 19.5);
+                let red = dx * dx + dy * dy <= 25.0 || y == 34 || y == 35;
+                raw.extend_from_slice(if red {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[255, 255, 255, 255]
+                });
+            }
+        }
+        let img = RgbaImage::from_raw(40, 40, raw).unwrap();
+        img.save(&image).unwrap();
+        let (file, project) = ProjectFile::create(&image, dir).unwrap();
+        let mut app = App::new(Settings::default(), None);
+        app.tabs = tabs::Tabs::from_sessions(vec![Session::new(file, project).unwrap()], None);
+        let d = app
+            .edit(|p| {
+                let d = p.add_dataset("red")?;
+                p.set_dataset_colour(d, [255, 0, 0])?;
+                Ok::<_, ProjectError>(d)
+            })
+            .unwrap();
+        app.tab_mut().selection.active = Some(d);
+        app.tab_mut().mode = state::Mode::Pick;
+        let view = &mut app.session_mut().unwrap().view;
+        view.zoom_at(0.0, 0.0, 1.0 / view.zoom());
+        app
+    }
+
+    #[test]
+    fn a_pick_click_snaps_to_the_marker_symbol_unless_snap_is_off_or_alt_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        let near = (22.0, 19.0);
+        // Snap on, no Alt: the Point lands on the symbol centre, not where the pointer was.
+        app.alt = false;
+        let Action::AddPoint { at } = app.snapped_point_action(Action::AddPoint { at: near })
+        else {
+            panic!("an AddPoint stays an AddPoint");
+        };
+        assert!(
+            (at.0 - 19.5).abs() < 1.0 && (at.1 - 19.5).abs() < 1.0,
+            "snapped to {at:?}"
+        );
+        // Alt held at the release: placed freely.
+        app.alt = true;
+        assert!(matches!(
+            app.snapped_point_action(Action::AddPoint { at: near }),
+            Action::AddPoint { at } if at == near
+        ));
+        // Snap off: placed freely.
+        app.alt = false;
+        app.settings.snap = false;
+        assert!(matches!(
+            app.snapped_point_action(Action::AddPoint { at: near }),
+            Action::AddPoint { at } if at == near
+        ));
+    }
+
+    #[test]
+    fn a_pick_hover_previews_the_snap_and_the_drag_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.cursor = Some((22.0, 19.0));
+        let now = app.point_snap_now();
+        let preview = now.preview.expect("a preview near the symbol");
+        assert_eq!(preview.kind, PointSnapKind::MarkerSymbol);
+        assert_eq!(point_snap_kind(preview.kind), 1);
+        // On a curve: the other kind, drawn differently.
+        app.cursor = Some((5.0, 37.0));
+        let curve = app
+            .point_snap_now()
+            .preview
+            .expect("a preview near the line");
+        assert_eq!(curve.kind, PointSnapKind::Curve);
+        assert_eq!(point_snap_kind(curve.kind), 2);
+        assert!((curve.y - 35.0).abs() < 1.0, "centre line, got {}", curve.y);
+        app.cursor = Some((22.0, 19.0));
+        // Alt, or Snap off: no preview.
+        app.hover_alt = true;
+        assert!(app.point_snap_now().preview.is_none());
+        app.hover_alt = false;
+        app.settings.snap = false;
+        assert!(app.point_snap_now().preview.is_none());
+        // Away from every symbol: no preview.
+        app.settings.snap = true;
+        app.cursor = Some((2.0, 2.0));
+        assert!(app.point_snap_now().preview.is_none());
+        // Not in Pick mode: none.
+        app.cursor = Some((22.0, 19.0));
+        app.tab_mut().mode = state::Mode::Navigate;
+        assert!(app.point_snap_now().preview.is_none());
     }
 
     fn image_file(path: &Path, width: u32, height: u32) {
