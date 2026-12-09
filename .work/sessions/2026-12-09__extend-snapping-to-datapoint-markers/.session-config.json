@@ -143,6 +143,30 @@
         "ticket": "03-desktop-point-snap",
         "commit": "54666ae"
       }
+    },
+    {
+      "at": "2026-12-09T15:40:46.972Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-web-point-snap.md",
+        "03-implement/04-web-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-web-point-snap"
+      }
+    },
+    {
+      "at": "2026-12-09T15:45:10.607Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/04-web-point-snap/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-web-point-snap",
+        "commit": "f285104"
+      }
     }
   ],
   "git": {
@@ -152,6 +176,6 @@
     "pr_url": null,
     "worktree_path": "C:\\DEV\\RUST\\digiplot-worktrees\\2026-12-09__extend-snapping-to-datapoint-markers"
   },
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "ship_mode": "delegate"
 }
