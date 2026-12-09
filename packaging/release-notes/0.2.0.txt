@@ -1,0 +1,57 @@
+﻿digiplot 0.2.0 – notes de version / release notes
+=================================================
+
+(English below)
+
+FRANÇAIS
+--------
+
+Grosse mise à jour : nouvelle barre de menus, projets multi-figures, export plus souple, et un serveur MCP pour piloter digiplot depuis un agent IA.
+
+Nouveautés
+- Plusieurs figures par projet (arbre dans le panneau Projet) ; métadonnées partagées (article, source, type, condition X, unités) copiées dans chaque nouvelle figure.
+- Barre de menus Fichier / Édition / Aide, fichiers récents, fenêtre Paramètres, Aide > Raccourcis et Aide > Signaler un bug.
+- Les nouveaux projets démarrent en brouillon (sauvegarde automatique) ; le premier Enregistrer les déplace où vous voulez.
+- Démarrage sur une page d'accueil vide ; option « Rouvrir les derniers onglets au démarrage » dans les Paramètres.
+- Coller une image (Ctrl+V) ou glisser-déposer des PNG/JPEG ou des dossiers .digiplot pour créer ou ouvrir un projet.
+- Calibration plus simple : quatre clics à la suite (trois avec l'option origine commune X1 = Y1), une seule validation, un seul « annuler ».
+- Aimantation (Snap) des clics de calibration sur les graduations, les lignes de grille, les axes et leurs croisements, avec aperçu ; Alt pour placer librement.
+- Tracé automatique des courbes et des marqueurs par couleur (distance CIELAB), avec zones à inclure ou exclure peintes au pinceau, échantillonnage régulier le long de la courbe, et suivi des courbes cachées par une autre courbe.
+- Export CSV (deux dispositions), « Exporter vers… » (dossier et nom au choix, confirmation avant écrasement), « Tout exporter », boutons pour ouvrir les dossiers dans l'Explorateur.
+- Barre d'outils verticale à droite, position du pointeur en pixels et en valeurs, loupe plus accessible, icône et couleurs de la marque.
+- Serveur MCP digiplot-mcp : un agent IA peut calibrer, tracer et exporter, en mode autonome ou en pilotant la fenêtre ouverte (digiplot --control). Voir docs/mcp.md.
+- digiplot.exe fonctionne sans installer le runtime Visual C++.
+
+Changements à connaître
+- Un projet plus ancien s'ouvre normalement et passe au nouveau format à son prochain enregistrement (une copie project.v1.json est conservée). Les exports ne changent pas.
+- Un export nommé « figure » ou « project » est écrit sous le nom figure-export.json ou project-export.json.
+- Côté MCP : « tolerance » est désormais un ΔE (sauf metric = rgb) ; lancez digiplot-mcp et la fenêtre depuis la même version.
+
+Voir START-HERE.txt dans le ZIP pour démarrer.
+
+
+ENGLISH
+-------
+
+Big update: a menu bar, multi-Figure Projects, more flexible export, and an MCP server so an AI agent can drive digiplot.
+
+What's new
+- Several Figures per Project (a tree in the Project panel); Shared metadata (paper, source, type, X condition, units) copied into every new Figure.
+- File / Edit / Help menu bar, Open Recent, a Settings dialog, Help > Shortcuts and Help > Report a bug.
+- New Projects start as Drafts (autosaved); the first Save moves them wherever you choose.
+- digiplot starts on an empty Start page; a "Reopen last tabs at start" setting is available in Settings.
+- Paste an image (Ctrl+V) or drop PNG/JPEG files or .digiplot folders to create or open a Project.
+- Simpler calibration: four clicks in a row (three with the shared origin X1 = Y1 option), one Apply, one undo step.
+- Calibration Snap to ticks, gridlines, axes and their crossings, with a preview marker; hold Alt to place a point freely.
+- Auto-trace of curves and markers by colour (CIELAB distance), with Trace zones painted to include or exclude areas, even sampling along the curve, and following curves hidden under another curve.
+- CSV export (two layouts), "Export to…" (any folder and base name, asks before overwriting), "Export all", and buttons that open the folders in Explorer.
+- Vertical toolbar on the right, pointer position in pixels and data values, easier Loupe controls, app icon and brand colours.
+- digiplot-mcp MCP server: an AI agent can calibrate, trace and export, standalone or by driving the open window (digiplot --control). See docs/mcp.md.
+- digiplot.exe runs without installing the Visual C++ runtime.
+
+Changes to know about
+- An older Project opens as before and is converted to the new format at its next Save (a project.v1.json backup is kept). Exports are unchanged.
+- An Export named "figure" or "project" is written as figure-export.json or project-export.json.
+- MCP: "tolerance" now means ΔE (unless metric = rgb); run digiplot-mcp and the window from the same build.
+
+See START-HERE.txt in the ZIP to get started.
