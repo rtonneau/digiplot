@@ -152,3 +152,7 @@ _Avoid_: spacing, distribution, resampling
 **Hidden stretch**:
 A stretch of a Dataset's curve covered by another Dataset's curve drawn on top of it, so none of its own colour shows; a Line Auto-trace that follows hidden stretches reads it along the covering curve, and keeps to its own colour wherever that shows.
 _Avoid_: occlusion gap, overlap
+
+**Package**:
+The ZIP colleagues download, `digiplot-<version>-windows-x64.zip`: `digiplot.exe`, START-HERE.txt and the licence notices, built from the commit tagged `v<version>`; it is published next to that version's Release notes.txt.
+_Avoid_: bundle, installer, distribution

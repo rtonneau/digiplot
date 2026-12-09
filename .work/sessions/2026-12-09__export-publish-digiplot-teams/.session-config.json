@@ -1,0 +1,72 @@
+{
+  "session_id": "2026-12-09__export-publish-digiplot-teams",
+  "feature_name": "export-publish-digiplot-teams",
+  "scratch_dir": ".scratch/tests/2026-12-09__export-publish-digiplot-teams",
+  "created_at": "2026-12-09T10:37:10.763Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-09T10:37:10.763Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T10:40:58.504Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-09T10:41:23.147Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T10:41:23.399Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-09T10:42:08.651Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/windows-package-teams",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-09T10:42:08.681Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-static-crt-and-licences.md",
+        "02-plan/tickets/02-package-script.md",
+        "02-plan/tickets/03-release-docs.md"
+      ],
+      "detail": {
+        "tickets": 3
+      }
+    }
+  ],
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/windows-package-teams",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-09T10:42:08.651Z",
+    "pr_url": null
+  }
+}
