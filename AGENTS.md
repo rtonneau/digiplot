@@ -12,6 +12,9 @@ Standalone first; later the digitisation tool of LiterArthur
   `--control`. `docs/mcp.md` describes its modes, tools and workflow.
 - `docs/literarthur-interface.md`: what LiterArthur needs from digiplot. Read it before any
   change to the export format, calibration or point model.
+- `scripts/package-windows.ps1`, `packaging/` (START-HERE.txt, release notes per version),
+  `about.toml` and `about.hbs` (licence notices): the Windows Package colleagues get from Teams.
+  `docs/release.md` is the release checklist.
 - `.work/`: grill-plan-ship sessions (`/gps`).
 
 ## Rules
