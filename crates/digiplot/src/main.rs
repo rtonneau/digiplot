@@ -35,10 +35,11 @@ use std::time::Duration;
 use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, DetectedAxes, Dropped,
-    Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage, add_figure, apply,
-    apply_shared_field, apply_with_image, classify_dropped, detect_axes, digitise_command,
-    export_all, export_csv, export_file_name, export_name, format_value, overlay_file_name,
-    pasted_name, remove_figure, rename_figure, save_export, save_overlay, set_shared_field,
+    ExportFormats, Figure, IoError, Operation, Project, ProjectError, ProjectFile, RgbaImage,
+    add_figure, apply, apply_shared_field, apply_with_image, classify_dropped, detect_axes,
+    digitise_command, export_all, export_csv, export_file_name, export_name, export_to,
+    format_value, overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure,
+    save_export, save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -1660,6 +1661,83 @@ impl App {
                 }
             }
             Err(e) => self.error(format!("Could not export all: {e}")),
+        }
+    }
+
+    /// Export panel > Export to...: fill the dialog (the tab's Export folder, else the Figure's
+    /// folder; the Figure's export name; all formats) and show it.
+    fn open_export_to(&mut self, ui: &AppWindow) {
+        let Some(s) = self.session() else {
+            return;
+        };
+        let folder = state::export_to_default_folder(
+            self.tab().export_folder.as_deref(),
+            &s.figure_folder(),
+        );
+        let name = state::export_to_default_name(s.figure());
+        ui.set_export_to_json(true);
+        ui.set_export_to_csv(true);
+        ui.set_export_to_overlay(true);
+        ui.set_export_to_folder(folder.display().to_string().into());
+        ui.set_export_to_name(name.into());
+        ui.set_export_to_error("".into());
+        ui.set_export_to_clashes("".into());
+        ui.set_export_to_confirm(false);
+        ui.invoke_show_export_to_dialog();
+    }
+
+    /// The Export to... dialog's Export (`overwrite` false) or Overwrite (true). The input is
+    /// checked and the clash list made first ([`plan_export_to`]): a refusal is shown in the
+    /// dialog; files that would be replaced make the dialog ask first and nothing is written until
+    /// it is answered with `overwrite`. After the write the folder becomes the tab's Export folder.
+    fn export_to(
+        &mut self,
+        ui: &AppWindow,
+        folder: &str,
+        name: &str,
+        formats: ExportFormats,
+        overwrite: bool,
+    ) {
+        let refuse = |ui: &AppWindow, message: String| {
+            ui.set_export_to_confirm(false);
+            ui.set_export_to_clashes("".into());
+            ui.set_export_to_error(message.into());
+        };
+        let Some(s) = self.session() else {
+            refuse(ui, "There is no Figure to export.".to_string());
+            return;
+        };
+        let folder = folder.trim();
+        if folder.is_empty() {
+            refuse(ui, "Choose a destination folder.".to_string());
+            return;
+        }
+        let dest = PathBuf::from(folder);
+        let plan = match plan_export_to(&dest, name, formats) {
+            Ok(plan) => plan,
+            Err(e) => {
+                refuse(ui, e.to_string());
+                return;
+            }
+        };
+        if !plan.clashes.is_empty() && !overwrite {
+            ui.set_export_to_error("".into());
+            ui.set_export_to_clashes(state::export_to_clash_text(&plan.clashes).into());
+            ui.set_export_to_confirm(true);
+            return;
+        }
+        let layout = self.settings.csv_layout.layout();
+        match export_to(s.figure(), &s.figure_folder(), &dest, name, formats, layout) {
+            Ok(done) => {
+                let message = state::export_to_message(&done, &dest);
+                self.tab_mut().export_folder = Some(dest);
+                self.info(message);
+                ui.set_export_to_error("".into());
+                ui.set_export_to_clashes("".into());
+                ui.set_export_to_confirm(false);
+                ui.invoke_hide_export_to_dialog();
+            }
+            Err(e) => refuse(ui, e.to_string()),
         }
     }
 
@@ -3325,6 +3403,22 @@ impl Ctx {
         self.update(move |_, app| app.export_all(&out));
     }
 
+    /// Export to... dialog > Browse...: pick the destination folder, starting from the one typed.
+    fn export_to_browse(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        let typed = PathBuf::from(ui.get_export_to_folder().trim());
+        let mut dialog = self.file_dialog("Choose the folder to export into");
+        if typed.is_dir() {
+            dialog = dialog.set_directory(typed);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            ui.set_export_to_folder(folder.display().to_string().into());
+            ui.set_export_to_error("".into());
+        }
+    }
+
     /// Edit ▸ Undo, Redo, Ctrl+Z and Ctrl+Y. A field typed in is committed first, to the Figure it
     /// was typed under: the step may show another one.
     fn history_step(&self, back: bool) {
@@ -4370,6 +4464,20 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_export_all(move || c.export_all());
+    let c = ctx.clone();
+    ui.on_export_to_open(move || {
+        // A Figure name typed in the Metadata panel is the default name: commit it first.
+        c.commit_fields();
+        c.update(|ui, app| app.open_export_to(ui));
+    });
+    let c = ctx.clone();
+    ui.on_export_to_browse(move || c.export_to_browse());
+    let c = ctx.clone();
+    ui.on_export_to_run(move |folder, name, json, csv, overlay, overwrite| {
+        let (folder, name) = (folder.to_string(), name.to_string());
+        let formats = ExportFormats { json, csv, overlay };
+        c.update(move |ui, app| app.export_to(ui, &folder, &name, formats, overwrite));
+    });
     let c = ctx.clone();
     ui.on_open_figure_folder(move || c.update(|_, app| app.open_figure_folder()));
     let c = ctx.clone();

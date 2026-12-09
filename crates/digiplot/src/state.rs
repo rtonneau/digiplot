@@ -1445,6 +1445,55 @@ pub fn export_all_message(
     message
 }
 
+/// The folder the Export to... dialog starts with: the tab's Export folder (where an Export all
+/// or an Export to last wrote), else the Figure's folder.
+pub fn export_to_default_folder(
+    export_folder: Option<&std::path::Path>,
+    figure_folder: &std::path::Path,
+) -> std::path::PathBuf {
+    export_folder.unwrap_or(figure_folder).to_path_buf()
+}
+
+/// The base name the Export to... dialog starts with: the Figure's export name.
+pub fn export_to_default_name(figure: &Figure) -> String {
+    digiplot_core::export_name(figure)
+}
+
+/// The clash list of an Export to... as the dialog shows it: one file name per line.
+pub fn export_to_clash_text(clashes: &[std::path::PathBuf]) -> String {
+    clashes
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The status line after an Export to...: the files written (names) and the folder.
+pub fn export_to_message(plan: &digiplot_core::ExportToPlan, dest: &std::path::Path) -> String {
+    let names: Vec<String> = plan
+        .paths()
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    let replaced = if plan.clashes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} replaced)", plan.clashes.len())
+    };
+    format!(
+        "Exported {} {} to {}: {}{replaced}.",
+        names.len(),
+        if names.len() == 1 { "file" } else { "files" },
+        dest.display(),
+        names.join(", ")
+    )
+}
+
 /// The label of a Shared metadata field in the Project panel (the Metadata panel's names).
 pub fn shared_field_label(field: MetaField) -> &'static str {
     match field {
@@ -3244,6 +3293,62 @@ mod tests {
         assert!(m.contains("b (no points)"), "{m}");
         let clean = export_all_message(&ExportAllReport::default(), out);
         assert!(!clean.contains("Skipped"), "{clean}");
+    }
+
+    #[test]
+    fn export_to_starts_in_the_export_folder_else_the_figure_folder() {
+        use std::path::Path;
+        let figure_folder = Path::new("proj/fig-a");
+        assert_eq!(
+            export_to_default_folder(None, figure_folder),
+            Path::new("proj/fig-a")
+        );
+        assert_eq!(
+            export_to_default_folder(Some(Path::new("out")), figure_folder),
+            Path::new("out")
+        );
+    }
+
+    #[test]
+    fn export_to_starts_with_the_figures_export_name() {
+        let mut figure = Figure::new("fig-a");
+        assert_eq!(export_to_default_name(&figure), "fig-a");
+        figure.metadata.figure = Some("Fig. 35".to_string());
+        assert_eq!(
+            export_to_default_name(&figure),
+            digiplot_core::export_name(&figure)
+        );
+        assert_eq!(export_to_default_name(&figure), "fig-35");
+        // `figure` would overwrite figure.json: the default name never is one.
+        figure.metadata.figure = Some("Figure".to_string());
+        assert_ne!(export_to_default_name(&figure), "figure");
+        assert!(digiplot_core::validate_base_name(&export_to_default_name(&figure)).is_ok());
+    }
+
+    #[test]
+    fn export_to_texts_name_the_files() {
+        use digiplot_core::{ExportFormat, ExportToPlan};
+        use std::path::{Path, PathBuf};
+        let plan = ExportToPlan {
+            targets: vec![
+                (ExportFormat::Json, PathBuf::from("out/a.json")),
+                (ExportFormat::Csv, PathBuf::from("out/a.csv")),
+            ],
+            clashes: vec![PathBuf::from("out/a.csv")],
+        };
+        assert_eq!(export_to_clash_text(&plan.clashes), "a.csv");
+        assert_eq!(export_to_clash_text(&[]), "");
+        let m = export_to_message(&plan, Path::new("out"));
+        assert!(m.contains("2 files"), "{m}");
+        assert!(m.contains("a.json, a.csv"), "{m}");
+        assert!(m.contains("1 replaced"), "{m}");
+        let one = ExportToPlan {
+            targets: vec![(ExportFormat::Json, PathBuf::from("out/a.json"))],
+            clashes: vec![],
+        };
+        let m = export_to_message(&one, Path::new("out"));
+        assert!(m.contains("1 file "), "{m}");
+        assert!(!m.contains("replaced"), "{m}");
     }
 
     /// A Project "paper" of two Figures: "fig-a" (one Dataset of 2 Points, one of none) and

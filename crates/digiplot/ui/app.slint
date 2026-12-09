@@ -909,6 +909,18 @@ export component AppWindow inherits Window {
     in property <[string]> csv-layouts: ["Long", "WPD"];
     in property <string> export-names;
     in property <bool> has-export-folder;
+    // The Export to... dialog (the Rust side fills it before `show-export-to-dialog`): the
+    // formats checked, the destination folder and base name typed, the message of a refusal, and
+    // (after Export, when files of those names exist) the files that would be replaced, one name
+    // per line, with `export-to-confirm` set: the dialog then asks Overwrite or Cancel.
+    in-out property <bool> export-to-json: true;
+    in-out property <bool> export-to-csv: true;
+    in-out property <bool> export-to-overlay: true;
+    in-out property <string> export-to-folder;
+    in-out property <string> export-to-name;
+    in-out property <string> export-to-error;
+    in-out property <string> export-to-clashes;
+    in-out property <bool> export-to-confirm;
 
     // Status line; errors are shown in red.
     in property <string> status;
@@ -994,6 +1006,9 @@ export component AppWindow inherits Window {
     callback export-overlay();
     callback export-csv();
     callback export-all();
+    callback export-to-open();
+    callback export-to-browse();
+    callback export-to-run(folder: string, name: string, json: bool, csv: bool, overlay: bool, overwrite: bool);
     callback open-figure-folder();
     callback open-export-folder();
     callback add-figure-image();
@@ -1038,6 +1053,16 @@ export component AppWindow inherits Window {
     // (A button that closed the popup itself lost the rest of its handler, the answer included.)
     public function hide-draft-dialog() {
         draft-dialog.close();
+    }
+
+    // Show the Export to... dialog (the Rust side calls this once it has filled it).
+    public function show-export-to-dialog() {
+        export-to-dialog.show();
+    }
+
+    // The Rust side hides the dialog once the files are written.
+    public function hide-export-to-dialog() {
+        export-to-dialog.close();
     }
 
     // The canvas, or the Start page while the active tab is empty (the canvas is hidden then).
@@ -2055,6 +2080,11 @@ export component AppWindow inherits Window {
                                                 }
                                                 Hint { text: "CSV layout: Long is one row per Point; WPD puts the Datasets side by side."; }
                                                 Button {
+                                                    text: "Export to…";
+                                                    clicked => { root.export-to-open(); }
+                                                }
+                                                Hint { text: "This Figure under a name, in a folder you choose, with the formats you check."; }
+                                                Button {
                                                     text: "Export all…";
                                                     clicked => { root.export-all(); canvas.take-focus(); }
                                                 }
@@ -2408,6 +2438,139 @@ export component AppWindow inherits Window {
                         text: "Save…";
                         primary: true;
                         clicked => { root.draft-answer(0); root.focus-canvas(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Export the shown Figure under a chosen name, into a chosen folder, in the formats checked.
+    // Export asks the Rust side to check the input and write; a refusal comes back in
+    // `export-to-error`, files that would be replaced in `export-to-clashes` (Overwrite or Cancel).
+    export-to-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 480px) / 2;
+        y: 80px;
+        width: 480px;
+        Rectangle {
+            background: Brand.surface;
+            border-width: 1px;
+            border-color: Brand.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Export to…";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                if !root.export-to-confirm : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Formats";
+                        font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        CheckBox {
+                            text: "JSON";
+                            checked <=> root.export-to-json;
+                        }
+                        CheckBox {
+                            text: "CSV";
+                            checked <=> root.export-to-csv;
+                        }
+                        CheckBox {
+                            text: "Overlay";
+                            checked <=> root.export-to-overlay;
+                        }
+                    }
+                    Text {
+                        text: "CSV layout";
+                        font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        for label[index] in root.csv-layouts: Button {
+                            text: label;
+                            primary: root.csv-layout == index;
+                            clicked => { root.csv-layout-set(index); }
+                        }
+                    }
+                    Text {
+                        text: "Folder";
+                        font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.export-to-folder;
+                            placeholder-text: "Destination folder";
+                        }
+                        Button {
+                            text: "Browse…";
+                            clicked => { root.export-to-browse(); }
+                        }
+                    }
+                    Text {
+                        text: "Name (without extension)";
+                        font-weight: 600;
+                    }
+                    LineEdit {
+                        text <=> root.export-to-name;
+                        placeholder-text: "e.g. fig-35";
+                        accepted => {
+                            root.export-to-run(root.export-to-folder, root.export-to-name, root.export-to-json, root.export-to-csv, root.export-to-overlay, false);
+                        }
+                    }
+                    Hint { text: "Writes <name>.json, <name>.csv and <name>.overlay.png for the formats checked."; }
+                }
+                if root.export-to-confirm : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "These files already exist and would be replaced:";
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.export-to-clashes;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.export-to-error != "" : Text {
+                    text: root.export-to-error;
+                    color: #e0443e;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    if !root.export-to-confirm : Button {
+                        text: "Cancel";
+                        clicked => { export-to-dialog.close(); root.focus-canvas(); }
+                    }
+                    if !root.export-to-confirm : Button {
+                        text: "Export";
+                        primary: true;
+                        clicked => {
+                            root.export-to-run(root.export-to-folder, root.export-to-name, root.export-to-json, root.export-to-csv, root.export-to-overlay, false);
+                        }
+                    }
+                    // Back to the form: nothing was written, the name or folder can be changed.
+                    if root.export-to-confirm : Button {
+                        text: "Cancel";
+                        clicked => {
+                            root.export-to-confirm = false;
+                            root.export-to-clashes = "";
+                        }
+                    }
+                    if root.export-to-confirm : Button {
+                        text: "Overwrite";
+                        primary: true;
+                        clicked => {
+                            root.export-to-run(root.export-to-folder, root.export-to-name, root.export-to-json, root.export-to-csv, root.export-to-overlay, true);
+                        }
                     }
                 }
             }
