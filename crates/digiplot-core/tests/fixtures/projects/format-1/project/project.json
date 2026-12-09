@@ -1,0 +1,77 @@
+{
+  "calibration": {
+    "rotation_correction": false,
+    "x1": {
+      "px": 20.0,
+      "py": 160.0,
+      "value": 0.0
+    },
+    "x2": {
+      "px": 200.0,
+      "py": 160.0,
+      "value": 100.0
+    },
+    "x_scale": "linear",
+    "y1": {
+      "px": 20.0,
+      "py": 160.0,
+      "value": 0.0
+    },
+    "y2": {
+      "px": 20.0,
+      "py": 20.0,
+      "value": 50.0
+    },
+    "y_scale": "linear"
+  },
+  "crop": null,
+  "datasets": [
+    {
+      "colour": [
+        230,
+        25,
+        75
+      ],
+      "name": "Curve A",
+      "points": [
+        {
+          "px": 40.0,
+          "py": 150.5
+        },
+        {
+          "px": 80.0,
+          "py": 140.25
+        },
+        {
+          "px": 120.0,
+          "py": 115.0
+        },
+        {
+          "px": 160.0,
+          "py": 80.75
+        },
+        {
+          "px": 200.0,
+          "py": 40.0
+        }
+      ]
+    }
+  ],
+  "format_version": 1,
+  "image_file": "image.png",
+  "image_height": 180,
+  "image_width": 240,
+  "metadata": {
+    "figure": "Fig. 1",
+    "note": null,
+    "page": null,
+    "paper": null,
+    "record_type": null,
+    "snap_x": [],
+    "source": null,
+    "x_condition": null,
+    "x_unit": "Gy",
+    "y_unit": null
+  },
+  "name": "legacy-plot"
+}

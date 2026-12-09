@@ -8,7 +8,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-digiplot-core = { path = "crates/digiplot-core" }
+# Features are chosen by each user: the desktop and MCP crates need all of them, the core's
+# default features, so a web build can ask for none.
+digiplot-core = { path = "crates/digiplot-core", default-features = false }
 # The UI only (ADR 0001): Slint under its Royalty-free licence; digiplot-core never depends on it.
 # Pinned to the 1.19 line (`~`): the `unstable-winit-030` feature, which carries the OS file drops
 # (crates/digiplot/src/main.rs, `accept_drops`), may change in any minor release. On each Slint

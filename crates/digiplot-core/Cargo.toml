@@ -5,6 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["fs", "control", "agent"]
+# The Project folder on disk: open, save, create, move; the folder Exports (`export_all`,
+# `export_to`, `save_export`, `save_overlay`). Without it the same formats are read and written
+# in memory (`Project::from_bytes`, `Project::to_bytes`, `export_all_bytes`), so the library
+# builds for `wasm32-unknown-unknown`.
+fs = []
+# The Agent view (a PNG a model reads) and the base64 it travels as.
+agent = ["dep:base64"]
+# The Control port (TCP, JSON lines) by which `digiplot-mcp --connect` drives a window.
+control = ["fs", "agent"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: pixels read back from project.json are bit-identical, so a re-export is too.
@@ -12,7 +24,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 font8x8 = "0.3.1"
 # The Agent view's PNG travels as base64 text in the Control port's JSON lines.
-base64 = "0.22"
+base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

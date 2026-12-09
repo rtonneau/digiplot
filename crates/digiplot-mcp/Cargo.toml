@@ -10,7 +10,7 @@ name = "digiplot-mcp"
 path = "src/main.rs"
 
 [dependencies]
-digiplot-core.workspace = true
+digiplot-core = { workspace = true, features = ["fs", "control", "agent"] }
 # ADR 0005: only this crate uses rmcp and tokio; digiplot-core stays free of them.
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
 tokio = { version = "1", features = ["rt", "macros", "io-std"] }

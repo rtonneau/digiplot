@@ -1,0 +1,107 @@
+{
+  "image_file": "image.png",
+  "image_width": 260,
+  "image_height": 200,
+  "crop": null,
+  "calibration": {
+    "x_scale": "linear",
+    "y_scale": "log10",
+    "x1": {
+      "px": 22.0,
+      "py": 178.0,
+      "value": 0.0
+    },
+    "x2": {
+      "px": 210.0,
+      "py": 172.0,
+      "value": 10.0
+    },
+    "y1": {
+      "px": 21.0,
+      "py": 177.0,
+      "value": 1.0
+    },
+    "y2": {
+      "px": 26.0,
+      "py": 24.0,
+      "value": 1000.0
+    },
+    "rotation_correction": true
+  },
+  "datasets": [
+    {
+      "name": "G(OH)",
+      "points": [
+        {
+          "px": 50.0,
+          "py": 150.0
+        },
+        {
+          "px": 100.0,
+          "py": 120.0
+        },
+        {
+          "px": 160.0,
+          "py": 80.0
+        }
+      ],
+      "colour": [
+        230,
+        25,
+        75
+      ]
+    },
+    {
+      "name": "G(H2)",
+      "points": [
+        {
+          "px": 60.0,
+          "py": 100.0
+        },
+        {
+          "px": 120.0,
+          "py": 90.5
+        }
+      ],
+      "colour": [
+        0,
+        114,
+        255
+      ]
+    },
+    {
+      "name": "G(e-aq)",
+      "points": [
+        {
+          "px": 70.0,
+          "py": 60.0
+        },
+        {
+          "px": 130.0,
+          "py": 130.0
+        },
+        {
+          "px": 200.0,
+          "py": 45.25
+        }
+      ],
+      "colour": [
+        60,
+        180,
+        75
+      ]
+    }
+  ],
+  "metadata": {
+    "paper": null,
+    "page": null,
+    "source": null,
+    "figure": "Fig. 3",
+    "record_type": null,
+    "x_condition": null,
+    "x_unit": null,
+    "y_unit": null,
+    "note": null,
+    "snap_x": []
+  }
+}

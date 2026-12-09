@@ -20,10 +20,12 @@
 //!
 //! Pixel coordinates are `f64` in the full source image, with y pointing down.
 
+#[cfg(feature = "agent")]
 pub mod agent_view;
 pub mod axes;
 pub mod calibration;
 pub mod colours;
+#[cfg(feature = "control")]
 pub mod control;
 pub mod export;
 pub mod history;
@@ -35,6 +37,7 @@ pub mod project;
 pub mod snap;
 pub mod trace;
 
+#[cfg(feature = "agent")]
 pub use agent_view::{
     AgentViewError, AgentViewInfo, DEFAULT_MAX_SIZE, render_agent_view,
     render_agent_view_with_zones,
@@ -45,16 +48,23 @@ pub use calibration::{
 };
 pub use colours::{format_hex, image_colours, parse_hex, starting_colour};
 pub use export::{
-    BaseNameError, CsvLayout, ExportAllReport, ExportError, ExportFormat, ExportFormats,
-    ExportToError, ExportToPlan, MAX_BASE_NAME_CHARS, SkipReason, digitise_args, digitise_command,
-    export_all, export_csv, export_file_name, export_name, export_order, export_to, export_wpd,
-    format_value, plan_export_to, round_significant, save_export, validate_base_name,
+    BaseNameError, CsvLayout, ExportAllBytes, ExportError, ExportFormat, ExportFormats,
+    MAX_BASE_NAME_CHARS, SkipReason, digitise_args, digitise_command, export_all_bytes, export_csv,
+    export_figure_bytes, export_file_name, export_name, export_order, export_wpd, format_value,
+    round_significant, validate_base_name,
+};
+#[cfg(feature = "fs")]
+pub use export::{
+    ExportAllReport, ExportToError, ExportToPlan, export_all, export_to, plan_export_to,
+    save_export,
 };
 pub use history::{History, StepReport};
 pub use image::RgbaImage;
+#[cfg(feature = "fs")]
+pub use io::{Dropped, Moved, ProjectFile, classify_dropped, move_project_folder};
 pub use io::{
-    Dropped, FORMAT_VERSION, IoError, Moved, ProjectFile, ProjectStamp, classify_dropped,
-    move_project_folder, pasted_name,
+    FORMAT_VERSION, IoError, ProjectBytes, ProjectStamp, checked_image_bytes, decode_image_bytes,
+    pasted_name,
 };
 pub use metadata::{
     MetaField, Metadata, RecordType, SHARED_FIELDS, Source, UNSET, XCondition, field_text,
@@ -65,8 +75,11 @@ pub use ops::{
     OpError, OpOutcome, Operation, PointState, ProjectState, add_figure, apply, apply_shared_field,
     apply_with_image, remove_figure, rename_figure, resolve_figure, set_shared_field,
 };
+#[cfg(feature = "fs")]
+pub use overlay::save_overlay;
 pub use overlay::{
-    PALETTE, dataset_colour, overlay_file_name, overlay_file_name_for, render_overlay, save_overlay,
+    PALETTE, dataset_colour, overlay_file_name, overlay_file_name_for, overlay_png_bytes,
+    render_overlay,
 };
 pub use project::{
     CropRegion, Dataset, Figure, Point, Project, ProjectError, SharedMetadata, ZoneMode, ZoneShape,

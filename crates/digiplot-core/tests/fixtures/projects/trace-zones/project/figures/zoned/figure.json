@@ -1,0 +1,135 @@
+{
+  "image_file": "image.png",
+  "image_width": 240,
+  "image_height": 180,
+  "crop": {
+    "x": 10.0,
+    "y": 5.0,
+    "width": 220.0,
+    "height": 165.0
+  },
+  "calibration": {
+    "x_scale": "linear",
+    "y_scale": "linear",
+    "x1": {
+      "px": 20.0,
+      "py": 160.0,
+      "value": 0.0
+    },
+    "x2": {
+      "px": 200.0,
+      "py": 160.0,
+      "value": 100.0
+    },
+    "y1": {
+      "px": 20.0,
+      "py": 160.0,
+      "value": 0.0
+    },
+    "y2": {
+      "px": 20.0,
+      "py": 20.0,
+      "value": 50.0
+    },
+    "rotation_correction": false
+  },
+  "datasets": [
+    {
+      "name": "Traced",
+      "points": [
+        {
+          "px": 40.0,
+          "py": 150.0
+        },
+        {
+          "px": 100.0,
+          "py": 128.0
+        },
+        {
+          "px": 170.0,
+          "py": 68.0
+        }
+      ],
+      "colour": [
+        230,
+        25,
+        75
+      ],
+      "metric": "rgb",
+      "tolerance": 40.0,
+      "zones": [
+        {
+          "mode": "include",
+          "shape": {
+            "kind": "rect",
+            "x": 20.0,
+            "y": 10.0,
+            "width": 200.0,
+            "height": 150.0
+          }
+        },
+        {
+          "mode": "exclude",
+          "shape": {
+            "kind": "circle",
+            "cx": 120.0,
+            "cy": 100.0,
+            "radius": 15.0
+          }
+        },
+        {
+          "mode": "exclude",
+          "shape": {
+            "kind": "stroke",
+            "points": [
+              {
+                "px": 30.0,
+                "py": 40.0
+              },
+              {
+                "px": 60.0,
+                "py": 60.0
+              }
+            ],
+            "radius": 6.0
+          }
+        },
+        {
+          "mode": "erase",
+          "shape": {
+            "kind": "circle",
+            "cx": 120.0,
+            "cy": 100.0,
+            "radius": 5.0
+          }
+        }
+      ]
+    },
+    {
+      "name": "Other",
+      "points": [
+        {
+          "px": 50.0,
+          "py": 90.0
+        }
+      ],
+      "colour": [
+        0,
+        114,
+        255
+      ]
+    }
+  ],
+  "metadata": {
+    "paper": null,
+    "page": null,
+    "source": null,
+    "figure": null,
+    "record_type": null,
+    "x_condition": null,
+    "x_unit": null,
+    "y_unit": null,
+    "note": null,
+    "snap_x": []
+  }
+}

@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-digiplot-core.workspace = true
+digiplot-core = { workspace = true, features = ["fs", "control", "agent"] }
 # raw-window-handle-06: parents the rfd dialogs to the window, so they are modal.
 # unstable-winit-030: Slint 1.19 does not hand the OS's file drops to the window (its DropArea is
 # for drags inside the app), so the dropped files are read from winit's window events.
