@@ -113,6 +113,30 @@
         "ticket": "02-export-open-folder-buttons",
         "commit": "4aa7498"
       }
+    },
+    {
+      "at": "2026-12-09T09:27:05.502Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-core-export-to.md",
+        "03-implement/03-core-export-to/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-export-to"
+      }
+    },
+    {
+      "at": "2026-12-09T09:32:59.422Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-core-export-to/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-core-export-to",
+        "commit": "b4ed037"
+      }
     }
   ],
   "current_phase": "ship",
