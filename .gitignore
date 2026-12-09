@@ -4,6 +4,9 @@
 # Windows Package output (scripts/package-windows.ps1)
 /dist/
 
+# Web build output: the wasm binding's package (scripts/build-wasm.sh)
+/web/pkg/
+
 # Scratch and local agent state
 .scratch/
 .claude/settings.local.json

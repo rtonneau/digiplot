@@ -10,6 +10,10 @@ Standalone first; later the digitisation tool of LiterArthur
   dependency) and `crates/digiplot` (the application binary).
 - `crates/digiplot-mcp`: the MCP server binary, headless or `--connect` to a window started with
   `--control`. `docs/mcp.md` describes its modes, tools and workflow.
+- `crates/digiplot-wasm`: the web page's model, `digiplot-core`'s editor behind wasm-bindgen (no
+  behaviour of its own; `default-features = false`). `scripts/build-wasm.sh` builds it into
+  `web/pkg` (build output, gitignored); `crates/digiplot-wasm/tests-node/` tests that package
+  with `node --test` (build first).
 - `docs/literarthur-interface.md`: what LiterArthur needs from digiplot. Read it before any
   change to the export format, calibration or point model.
 - `scripts/package-windows.ps1`, `packaging/` (START-HERE.txt, release notes per version),

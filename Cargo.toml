@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/digiplot", "crates/digiplot-core", "crates/digiplot-mcp"]
+members = [
+    "crates/digiplot",
+    "crates/digiplot-core",
+    "crates/digiplot-mcp",
+    "crates/digiplot-wasm",
+]
 
 [workspace.package]
 version = "0.2.0"

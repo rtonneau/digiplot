@@ -1,0 +1,21 @@
+[package]
+name = "digiplot-wasm"
+description = "WebAssembly binding of digiplot-core's editor: the web page's whole model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# cdylib: the `.wasm` the page loads; rlib: so the workspace's clippy and tests also build it
+# natively.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No features: no file system, no Control port, no Agent view (a web build has none of them).
+digiplot-core = { workspace = true }
+# Pinned to the wasm-bindgen CLI that writes the glue (`scripts/build-wasm.sh`): the two must
+# agree to the patch version.
+wasm-bindgen = "=0.2.130"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"

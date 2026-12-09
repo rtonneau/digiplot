@@ -1,0 +1,10 @@
+{
+  "name": "digiplot-wasm-tests",
+  "private": true,
+  "type": "module",
+  "main": "binding.test.mjs",
+  "description": "Node tests of the web binding: build it first with scripts/build-wasm.sh (web/pkg).",
+  "scripts": {
+    "test": "node --test"
+  }
+}
