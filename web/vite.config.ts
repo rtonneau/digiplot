@@ -5,5 +5,6 @@ export default defineConfig({
   build: { outDir: "dist", target: "es2022" },
   // The Auto-trace worker is an ES module that imports the binding.
   worker: { format: "es" },
-  server: { port: 5173, strictPort: true },
+  // The Toolbar imports the shared icons of ../assets/icons (outside the web root).
+  server: { port: 5173, strictPort: true, fs: { allow: [".."] } },
 });

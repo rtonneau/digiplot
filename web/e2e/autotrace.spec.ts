@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { openPanel } from "./side";
+import { openPanel, setSnap } from "./side";
 
 // The golden fixture `format-1` of digiplot-core: a red curve rising from (20, 160) to the right
 // edge of a 240x180 image, with the Calibration its Points were picked under.
@@ -60,7 +60,7 @@ async function drag(page: Page, from: [number, number], to: [number, number]): P
 
 async function calibrate(page: Page): Promise<void> {
   const c = project.calibration;
-  await page.getByTestId("snap").uncheck();
+  await setSnap(page, false);
   await page.getByTestId("mode-calibrate").click();
   await page.getByTestId("cal-shared").check();
   await click(page, c.x1.px, c.x1.py);

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { openPanel } from "./side";
+import { openPanel, openSnapMenu, setSnap } from "./side";
 
 // The golden fixture `format-1` of digiplot-core: its image, its Calibration pixels and values and
 // its Points (project.json), and the WebPlotDigitizer JSON the Export must give for them.
@@ -88,7 +88,7 @@ async function click(page: Page, ix: number, iy: number, button: "left" | "right
 
 async function calibrate(page: Page): Promise<void> {
   const c = project.calibration;
-  await page.getByTestId("snap").uncheck();
+  await setSnap(page, false);
   await page.getByTestId("mode-calibrate").click();
   await page.getByTestId("cal-shared").check();
   // Shared origin: X1/Y1, X2, Y2 are three clicks.
@@ -211,7 +211,7 @@ test("select, nudge, drag and delete a Point; datasets are added, recoloured and
 
 test("calibration: Esc steps back, Recalibrate, a cross drags, log axes, hints from core", async ({ page }) => {
   await open(page);
-  await page.getByTestId("snap").uncheck();
+  await setSnap(page, false);
   await page.getByTestId("mode-calibrate").click();
   const hint = await page.evaluate(() => (window as any).__digiplot.editor.calibrateHint());
   await expect(page.getByTestId("hint")).toHaveText(hint);
@@ -278,26 +278,44 @@ test("the Loupe at 2x, 4x and 8x, and the help panel", async ({ page }) => {
   await expect(page.getByTestId("help-table")).toContainText("Ctrl+Z");
 });
 
-test("the Snap options: toolbar and Settings stay in sync, greyed out while Snap is off", async ({ page }) => {
+test("the Snap options: popover, Datasets group and Settings stay in sync, greyed out while Snap is off", async ({ page }) => {
   await open(page);
   await openPanel(page, "datasets");
-  const snap = page.getByTestId("snap");
-  await snap.check();
+  const magnet = page.getByTestId("snap");
+  await setSnap(page, true);
+  await expect(magnet).toHaveAttribute("aria-pressed", "true");
+  await openSnapMenu(page);
   await expect(page.getByTestId("snap-grid")).toBeChecked();
   await expect(page.getByTestId("snap-lines")).not.toBeChecked();
   await expect(page.getByTestId("snap-markers")).toBeChecked();
+  // The popover and the Datasets group show the same Lines and Markers, both ways.
+  await expect(page.getByTestId("datasets-snap-lines")).not.toBeChecked();
+  await expect(page.getByTestId("datasets-snap-markers")).toBeChecked();
   await page.getByTestId("snap-lines").check();
-  await page.getByTestId("snap-markers").uncheck();
+  await expect(page.getByTestId("datasets-snap-lines")).toBeChecked();
+  await page.getByTestId("datasets-snap-markers").uncheck();
+  await expect(page.getByTestId("snap-markers")).not.toBeChecked();
   await page.getByTestId("settings").click();
   await expect(page.getByTestId("setting-snap-lines")).toBeChecked();
   await expect(page.getByTestId("setting-snap-markers")).not.toBeChecked();
   await page.getByTestId("setting-snap-grid").uncheck();
   await page.getByTestId("settings-close").click();
   await expect(page.getByTestId("snap-grid")).not.toBeChecked();
-  await snap.uncheck();
+  // Off: the boxes are greyed out in the popover and in the Datasets group.
+  await setSnap(page, false);
+  await expect(magnet).toHaveAttribute("aria-pressed", "false");
   await expect(page.getByTestId("snap-lines")).toBeDisabled();
-  await snap.check();
+  await expect(page.getByTestId("datasets-snap-lines")).toBeDisabled();
+  await setSnap(page, true);
   await expect(page.getByTestId("snap-lines")).toBeEnabled();
+  await expect(page.getByTestId("datasets-snap-lines")).toBeEnabled();
+  // Escape closes the popover, and so does a click outside it.
+  await openSnapMenu(page);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("snap-popover")).toBeHidden();
+  await openSnapMenu(page);
+  await page.getByTestId("canvas").click({ position: { x: 5, y: 5 } });
+  await expect(page.getByTestId("snap-popover")).toBeHidden();
 });
 
 test("with Snap on a Pick click needs a match of the Dataset colour; Alt places freely", async ({ page }) => {
@@ -305,7 +323,7 @@ test("with Snap on a Pick click needs a match of the Dataset colour; Alt places 
   await calibrate(page);
   await pick(page, 1); // the Dataset it creates has no colour yet
   expect((await scene(page)).points).toHaveLength(1);
-  await page.getByTestId("snap").check();
+  await setSnap(page, true);
   await click(page, 100, 100);
   expect((await scene(page)).points).toHaveLength(1);
   await expect(page.getByTestId("status")).toContainText("or hold Alt to place freely.");

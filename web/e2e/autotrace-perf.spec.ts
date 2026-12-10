@@ -1,7 +1,7 @@
 import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { openPanel } from "./side";
+import { openPanel, setSnap } from "./side";
 
 // Auto-trace on the generated 4000x3000 plot, timed through the page: the worker round trip, from
 // the click to the Points applied, with the image copy into the worker. The native time of the same
@@ -34,7 +34,7 @@ test("Auto-trace of a 4000x3000 plot in the worker stays within 3x of native", a
 
   // Calibrate (shared origin: X1/Y1, X2, Y2), as the baseline's Figure has it.
   const c = baseline.calibration;
-  await page.getByTestId("snap").uncheck();
+  await setSnap(page, false);
   await page.getByTestId("mode-calibrate").click();
   await page.getByTestId("cal-shared").check();
   await click(page, c.x1[0], c.x1[1]);

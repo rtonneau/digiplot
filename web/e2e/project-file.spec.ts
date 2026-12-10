@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { inflateRawSync } from "node:zlib";
-import { openPanel } from "./side";
+import { openPanel, setSnap } from "./side";
 import { expect, test, type Page } from "@playwright/test";
 
 const IMAGE = "e2e/fixtures/curve.png";
@@ -58,7 +58,7 @@ async function click(page: Page, ix: number, iy: number): Promise<void> {
 
 /** Calibrate the shown Figure (Snap off, shared origin) and pick three Points. */
 async function calibrateAndPick(page: Page, shift: number): Promise<void> {
-  await page.getByTestId("snap").uncheck();
+  await setSnap(page, false);
   await page.getByTestId("mode-calibrate").click();
   await openPanel(page, "calibration");
   await page.getByTestId("cal-shared").check();
@@ -240,7 +240,7 @@ test("Settings persist across a reload, and About shows the version and the lice
   await page.waitForFunction(() => !!window.__digiplot);
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.getByTestId("image-input").setInputFiles(IMAGE);
-  await expect(page.getByTestId("snap")).not.toBeChecked();
+  await expect(page.getByTestId("snap")).toHaveAttribute("aria-pressed", "false");
 
   await page.getByTestId("about").click();
   await expect(page.getByTestId("about-version")).toContainText(/digiplot \d+\.\d+\.\d+/);

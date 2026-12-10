@@ -1,6 +1,6 @@
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { openPanel } from "./side";
+import { openPanel, setSnap } from "./side";
 
 const IMAGE = path.resolve("../crates/digiplot-core/tests/fixtures/projects/format-1/project/image.png");
 
@@ -32,7 +32,7 @@ test("Clear points asks first; cancel keeps the Points, confirm removes them, Un
   page,
 }) => {
   await open(page);
-  await page.getByTestId("snap").uncheck();
+  await setSnap(page, false);
   await openPanel(page, "datasets");
   await page.getByTestId("dataset-new-name").fill("MC");
   await page.getByTestId("dataset-add").click();
