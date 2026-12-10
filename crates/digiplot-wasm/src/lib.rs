@@ -1436,6 +1436,23 @@ impl Editor {
         }
     }
 
+    /// Disarm the eyedropper (a no-op when it is not armed).
+    #[wasm_bindgen(js_name = cancelEyedropper)]
+    pub fn cancel_eyedropper(&mut self) {
+        if let Some(tab) = self.tab_mut()
+            && tab.eyedropper
+        {
+            tab.eyedropper = false;
+            self.say("Eyedropper cancelled.");
+        }
+    }
+
+    /// Whether the active tab's eyedropper is armed.
+    #[wasm_bindgen(js_name = eyedropperArmed)]
+    pub fn eyedropper_armed(&self) -> bool {
+        self.tab().is_some_and(|t| t.eyedropper)
+    }
+
     fn sample_colour(&mut self, at: (f64, f64)) {
         let Some(tab) = self.tab() else {
             return;

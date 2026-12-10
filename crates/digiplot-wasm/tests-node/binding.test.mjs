@@ -686,3 +686,43 @@ test("setSnapOptions: Markers only, Lines only on an empty circle, Grid never fo
   assert.match(editor.status().text, /Markers and Lines are both off/);
   editor.free();
 });
+
+test("Eyedropper: arm, a click reads a pixel colour (one undo step), off-image keeps it armed, Esc cancels", () => {
+  const editor = new Editor();
+  editor.setViewport(800, 800);
+  const image = pixelPng(80, 80, (x, y) => (x < 40 ? [0, 128, 255] : [255, 255, 255]));
+  editor.openImage("eye.png", image, 0);
+  assert.equal(editor.eyedropperArmed(), false);
+  assert.equal(editor.armEyedropper(), false, "no active Dataset: not armed");
+  assert.ok(editor.addDataset("a"));
+  assert.ok(editor.setColourHex("#ff0000"));
+  assert.ok(editor.setMode("pick"));
+  assert.equal(editor.armEyedropper(), true);
+  assert.equal(editor.eyedropperArmed(), true);
+
+  // A click off the image keeps it armed and sets the error status.
+  editor.pointerDown(0, -50, -50, false);
+  editor.pointerUp(0, -50, -50, false);
+  assert.equal(editor.eyedropperArmed(), true);
+  assert.equal(editor.status().error, true);
+  assert.equal(editor.status().text, "Click on the image to read a colour. Esc cancels the eyedropper.");
+
+  // A click on a pixel sets the colour, adds no Point, disarms.
+  const [x, y] = screen(editor, 10, 10);
+  editor.pointerDown(0, x, y, false);
+  editor.pointerUp(0, x, y, false);
+  assert.equal(editor.eyedropperArmed(), false);
+  assert.equal(editor.scene().points.length, 0);
+  assert.equal(editor.datasets()[0].colour, "#0080ff");
+  assert.ok(editor.undo());
+  assert.equal(editor.datasets()[0].colour, "#ff0000");
+
+  // Esc, and cancelEyedropper, disarm; a click then places nothing of the eyedropper.
+  assert.equal(editor.armEyedropper(), true);
+  editor.keyDown("Escape", false, false);
+  assert.equal(editor.eyedropperArmed(), false);
+  assert.equal(editor.armEyedropper(), true);
+  editor.cancelEyedropper();
+  assert.equal(editor.eyedropperArmed(), false);
+  editor.free();
+});

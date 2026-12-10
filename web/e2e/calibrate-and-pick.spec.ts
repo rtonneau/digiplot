@@ -316,3 +316,33 @@ test("with Snap on a Pick click needs a match of the Dataset colour; Alt places 
   await page.keyboard.up("Alt");
   expect((await scene(page)).points).toHaveLength(2);
 });
+
+test("the Eyedropper reads the Dataset colour from a pixel; undo restores it", async ({ page }) => {
+  await open(page);
+  await calibrate(page);
+  await pick(page, 1); // creates the Dataset, with no colour yet
+  const button = page.getByTestId("dataset-eyedropper");
+  await expect(button).toHaveText("Eyedropper");
+  await page.getByTestId("dataset-colour").fill("#00ff00");
+  await page.getByTestId("dataset-colour").press("Enter");
+  const before = "#00ff00";
+  // The fixture's curve is drawn in (200, 30, 30); pixel (124, 123) lies on it.
+  const hex = "#c81e1e";
+  expect(before).not.toBe(hex);
+
+  await button.click();
+  await expect(button).toHaveText("Cancel pick");
+  await expect(button).toHaveClass(/active/);
+  // Esc disarms it.
+  await page.keyboard.press("Escape");
+  await expect(button).toHaveText("Eyedropper");
+  await button.click();
+  // A click adds no Point; it reads the pixel and disarms.
+  const count = (await scene(page)).points.length;
+  await click(page, 124.5, 123.5);
+  expect((await scene(page)).points).toHaveLength(count);
+  await expect(button).toHaveText("Eyedropper");
+  await expect(page.getByTestId("dataset-colour")).toHaveValue(hex);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(page.getByTestId("dataset-colour")).toHaveValue(before);
+});
