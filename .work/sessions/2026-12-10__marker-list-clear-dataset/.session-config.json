@@ -89,6 +89,30 @@
         "ticket": "01-shared-marker-detector",
         "commit": "25685b5"
       }
+    },
+    {
+      "at": "2026-12-10T09:06:36.757Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-clear-points.md",
+        "03-implement/02-clear-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-clear-points"
+      }
+    },
+    {
+      "at": "2026-12-10T09:21:41.495Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-clear-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-clear-points",
+        "commit": "21f91fa"
+      }
     }
   ],
   "current_phase": "ship",
