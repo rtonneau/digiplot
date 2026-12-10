@@ -25,7 +25,7 @@ use digiplot_core::{
 };
 
 use crate::settings::is_under;
-use crate::state::{Calibrate, Drag, Mode, Selection};
+use crate::state::{Calibrate, Drag, MarkerSelection, Mode, Selection};
 
 /// An open Project: its folder (with the stamp of `project.json` as last read or written, for
 /// the two-writer guard) and the editor session that keeps its History, the state last saved, the
@@ -320,6 +320,10 @@ pub struct Tab {
     pub drag: Drag,
     /// The active Dataset and the selected Point.
     pub selection: Selection,
+    /// The listed markers selected in the Markers table (of the active Dataset).
+    pub marker_selection: MarkerSelection,
+    /// The Datasets panel shows the Markers table instead of the Points table.
+    pub markers_view: bool,
     /// The Calibration run in progress and the selected Calibration cross.
     pub calibrate: Calibrate,
     /// The eyedropper is armed: the next click on the canvas reads a colour from the image. The
@@ -342,6 +346,8 @@ impl Tab {
             mode: Mode::Navigate,
             drag: Drag::None,
             selection,
+            marker_selection: MarkerSelection::default(),
+            markers_view: false,
             calibrate: Calibrate::default(),
             eyedropper: false,
             export_folder: None,
@@ -400,6 +406,7 @@ impl Tab {
             Calibrate::default()
         };
         self.selection = Selection::default();
+        self.marker_selection.clear();
         self.selection.normalise(s.figure());
     }
 
@@ -437,6 +444,7 @@ impl Tab {
             out.crop_changed = step.crop_changed;
             // Indexes may now name other Points: drop the selected one.
             self.selection.point = None;
+            self.marker_selection.clear();
             self.selection.normalise(s.figure());
             // A run's pending crosses are dropped (the value fields follow the Calibration again).
             self.calibrate.typed = None;
