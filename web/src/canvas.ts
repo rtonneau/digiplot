@@ -275,6 +275,35 @@ export class CanvasView {
       ctx.stroke();
     }
 
+    // The Marker lists: a small square in the Dataset colour, a selected one framed (as on the
+    // desktop); the Marker box being dragged is dashed like the Crop one.
+    for (const m of scene.markers) {
+      const x = toX(m.x);
+      const y = toY(m.y);
+      const side = m.active ? 12 : 10;
+      if (m.selected) {
+        ctx.strokeStyle = "#000000";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x - 11, y - 11, 22, 22);
+        ctx.strokeStyle = CROP_OUTLINE;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(x - 10, y - 10, 20, 20);
+      }
+      ctx.fillStyle = m.colour;
+      ctx.fillRect(x - side / 2, y - side / 2, side, side);
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x - side / 2, y - side / 2, side, side);
+    }
+    if (scene.markerDrag) {
+      const d = scene.markerDrag;
+      ctx.strokeStyle = CROP_OUTLINE;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(toX(d.x), toY(d.y), d.width * zoom, d.height * zoom);
+      ctx.setLineDash([]);
+    }
+
     for (const p of scene.points) {
       ctx.beginPath();
       ctx.arc(toX(p.x), toY(p.y), 4, 0, Math.PI * 2);

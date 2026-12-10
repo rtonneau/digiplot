@@ -38,6 +38,10 @@ export interface Scene {
     selected: boolean;
     active: boolean;
   }[];
+  /** The listed markers of every Dataset, the active Dataset's last. */
+  markers: { x: number; y: number; dataset: number; colour: string; selected: boolean; active: boolean }[];
+  /** The Marker box being dragged (image pixels). */
+  markerDrag: Rect | null;
   crop: Rect | null;
   cropDrag: Rect | null;
   /** Calibration: "vertical", "horizontal" or "crossing". Pick: those too (Grid), "marker" (a Marker symbol centre) or "curve". */

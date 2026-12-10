@@ -24,6 +24,7 @@ const MODES: [string, string][] = [
   ["calibrate", "Calibrate"],
   ["pick", "Pick"],
   ["zone", "Zone"],
+  ["marker", "Marker"],
 ];
 
 function button(label: string, title: string, run: () => void, testid?: string): HTMLButtonElement {
