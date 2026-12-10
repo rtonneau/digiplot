@@ -24,6 +24,7 @@
 //! {"op": "add_zone", "dataset": "OH", "mode": "include",
 //!  "shape": {"kind": "rect", "x": 100, "y": 120, "width": 300, "height": 200}}
 //! {"op": "clear_zones", "dataset": "OH"}
+//! {"op": "clear_points", "dataset": "OH"}
 //! ```
 
 use std::collections::BTreeMap;
@@ -321,6 +322,10 @@ pub enum Operation {
         dataset: DatasetRef,
         point: usize,
     },
+    /// Remove every Point of a Dataset (one undo step). Refused when it has none.
+    ClearPoints {
+        dataset: DatasetRef,
+    },
     /// Set metadata fields (`paper`, `page`, `source`, `figure`, `record_type`, `x_condition`,
     /// `x_unit`, `y_unit`, `note`, `snap_x`), all or none; blank text or `null` unsets a field.
     SetMetadata {
@@ -420,6 +425,10 @@ pub enum OpError {
     },
     /// `add_points` with an empty list.
     NoPoints,
+    /// `clear_points` on a Dataset without Points.
+    NothingToClear {
+        dataset: String,
+    },
     /// `set_metadata` with no fields.
     NoFields,
     /// `set_trace_settings` with neither metric nor tolerance.
@@ -481,6 +490,7 @@ impl fmt::Display for OpError {
                 ),
             },
             Self::NoPoints => f.write_str("add_points needs at least one point"),
+            Self::NothingToClear { dataset } => write!(f, "Dataset {dataset} has no Points"),
             Self::NoFields => f.write_str("set_metadata needs at least one field"),
             Self::NoTraceSettings => f.write_str(
                 "set_trace_settings needs a metric (`delta_e` or `rgb`), a tolerance, or both",
@@ -874,6 +884,18 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
                     "removed point {point} of dataset {index} `{}`; later points moved down one index",
                     p.datasets[index].name
                 ),
+            ))
+        }
+        Operation::ClearPoints { dataset } => {
+            let index = resolve(p, &dataset)?;
+            let name = p.datasets[index].name.clone();
+            if p.datasets[index].points.is_empty() {
+                return Err(OpError::NothingToClear { dataset: name });
+            }
+            let removed = std::mem::take(&mut p.datasets[index].points).len();
+            Ok(on_dataset(
+                index,
+                format!("dataset {index} `{name}`: removed its {removed} points"),
             ))
         }
         Operation::SetMetadata { fields } => {
@@ -2551,6 +2573,24 @@ mod tests {
         // The state of a dataset without zones does not mention them.
         let state = serde_json::to_value(ProjectState::of(&h, 0).unwrap()).unwrap();
         assert!(state["datasets"][0].get("zone_stamps").is_none(), "{state}");
+    }
+
+    #[test]
+    fn clear_points_is_one_undo_step_and_refused_when_empty() {
+        let mut h = with_points();
+        let before = h.project().figures[0].datasets[0].points.clone();
+        assert_eq!(before.len(), 3);
+        let o = one_step(&mut h, op(json!({"op": "clear_points", "dataset": "OH"})));
+        assert!(o.message.contains("3 points"), "{o:?}");
+        assert!(h.project().figures[0].datasets[0].points.is_empty());
+        assert!(h.undo());
+        assert_eq!(h.project().figures[0].datasets[0].points, before);
+        // Nothing to clear: refused with a message, no undo step.
+        let mut h = with_dataset();
+        let e = refused(&mut h, op(json!({"op": "clear_points", "dataset": "OH"})));
+        assert_eq!(e.to_string(), "Dataset OH has no Points");
+        let e = refused(&mut h, op(json!({"op": "clear_points", "dataset": "nope"})));
+        assert!(matches!(e, OpError::NoSuchDataset { .. }), "{e}");
     }
 
     #[test]

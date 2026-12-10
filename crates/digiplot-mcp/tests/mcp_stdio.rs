@@ -262,6 +262,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "add_points",
             "add_zone",
             "auto_trace",
+            "clear_points",
             "clear_zones",
             "detect_axes",
             "export",
@@ -626,6 +627,23 @@ fn digitises_a_synthetic_plot_over_stdio() {
         json!({"dataset": "OH", "kind": "line", "n": 12, "replace": true}),
     )
     .json();
+
+    // clear_points removes every point at once (no confirmation) in one undo step; an empty
+    // dataset is refused.
+    let count = |c: &mut Client| {
+        c.call("project_state", json!({})).json()["datasets"][0]["points"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let traced = count(&mut c);
+    assert!(traced > 1);
+    c.call("clear_points", json!({"dataset": "OH"})).json();
+    assert_eq!(count(&mut c), 0);
+    let err = c.call("clear_points", json!({"dataset": "OH"}));
+    assert!(err.error().contains("has no Points"), "{}", err.text());
+    c.call("undo", json!({})).json();
+    assert_eq!(count(&mut c), traced);
 
     // Metadata, then the export.
     c.call(

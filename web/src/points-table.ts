@@ -11,10 +11,12 @@ export interface PointRow {
 export class PointsTable {
   readonly element = document.createElement("section");
   private readonly body = document.createElement("tbody");
+  private readonly clear = document.createElement("button");
 
   constructor(
     private readonly editor: Editor,
     private readonly onChange: () => void,
+    private readonly confirm: (message: string) => boolean = (m) => window.confirm(m),
   ) {
     const el = this.element;
     el.className = "panel points-panel";
@@ -41,10 +43,21 @@ export class PointsTable {
       this.editor.deleteSelected();
       this.onChange();
     });
-    el.append(title, table, del);
+    this.clear.type = "button";
+    this.clear.textContent = "Clear points";
+    this.clear.dataset.testid = "points-clear";
+    this.clear.addEventListener("click", () => {
+      const message = this.editor.clearPointsMessage();
+      if (message && this.confirm(message)) {
+        this.editor.clearPoints();
+        this.onChange();
+      }
+    });
+    el.append(title, table, del, this.clear);
   }
 
   update(): void {
+    this.clear.disabled = this.editor.clearPointsMessage() === "";
     const rows = this.editor.pointRows() as PointRow[];
     this.body.replaceChildren();
     for (const r of rows) {

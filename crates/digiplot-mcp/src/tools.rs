@@ -1294,6 +1294,20 @@ impl DigiplotMcp {
     }
 
     #[tool(
+        description = "Remove every point of a dataset (by index or exact name), with no \
+                       confirmation. One undo step. Refused when the dataset has no points.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    fn clear_points(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
+        self.apply(
+            &a.target,
+            Operation::ClearPoints {
+                dataset: dataset_ref(a.dataset)?,
+            },
+        )
+    }
+
+    #[tool(
         description = "Fill a dataset with points found from its colour: kind `line` follows the \
                        curve and samples it at the snap_x metadata values when set, else at n \
                        points spread by `sampling` (Line sampling): `along_curve`, the default, \
@@ -1597,6 +1611,7 @@ mod tests {
                 "add_points",
                 "add_zone",
                 "auto_trace",
+                "clear_points",
                 "clear_zones",
                 "detect_axes",
                 "export",

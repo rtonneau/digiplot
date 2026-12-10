@@ -117,6 +117,7 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `add_points` | Append pixel points to a dataset. |
 | `move_point` | Move one point. |
 | `remove_point` | Remove one point. |
+| `clear_points` | Remove every point of a dataset (one undo step, no confirmation); refused with "Dataset NAME has no Points" when it has none. |
 | `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`; optional `n`, `sampling` (see Line sampling), `follow_hidden` (see Hidden stretches), `metric` and `tolerance` (see Colour metric). |
 | `set_trace_settings` | Store a dataset's colour `metric` and `tolerance` with the Project (one undo step). |
 | `add_zone` | Add a trace zone stamp (`rect`, `circle` or `stroke`; `include`, `exclude` or `erase`) to a dataset (one undo step; see Trace zones). |
@@ -142,7 +143,7 @@ Calibration, datasets, metadata, Export and Overlay. `list_figures` names them (
 its index (a number) or its exact slug (text): all the Operation tools (`set_crop`,
 `set_calibration`, `set_rotation_correction`, `set_shared_origin`, `add_dataset`,
 `rename_dataset`, `recolour_dataset`, `remove_dataset`, `add_points`, `move_point`,
-`remove_point`, `auto_trace`, `set_trace_settings`, `add_zone`, `clear_zones`, `set_metadata`), the
+`remove_point`, `clear_points`, `auto_trace`, `set_trace_settings`, `add_zone`, `clear_zones`, `set_metadata`), the
 views and queries (`project_state`, `view`, `detect_axes`, `image_colours`) and the exports
 (`export`, `export_csv`). `undo`, `redo`, `save`, `list_figures`, `add_figure` and `export_all`
 act on the whole Project and take no `figure`. (`set_metadata`'s field `figure`, "Fig. 3", is the

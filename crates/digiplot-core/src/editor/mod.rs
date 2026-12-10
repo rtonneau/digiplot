@@ -148,6 +148,33 @@ pub fn clear_zone_stamps(
     )
 }
 
+/// Remove every Point of a Dataset of the Figure at index `figure` through the shared Operation:
+/// one undo step. Refused when the Dataset has no Points.
+pub fn clear_points(
+    history: &mut History,
+    figure: usize,
+    dataset: usize,
+) -> Result<OpOutcome, OpError> {
+    apply(
+        history,
+        figure,
+        Operation::ClearPoints {
+            dataset: DatasetRef::Index(dataset),
+        },
+    )
+}
+
+/// The "Clear points" button under the Points table: the confirmation text and whether the
+/// button is enabled (a Dataset with no Points has nothing to clear).
+pub fn clear_points_prompt(dataset_name: &str, points: usize) -> (String, bool) {
+    let question = if points == 1 {
+        format!("Delete the 1 Point of {dataset_name}?")
+    } else {
+        format!("Delete all {points} Points of {dataset_name}?")
+    };
+    (question, points > 0)
+}
+
 /// The Calibration points in the order they are set.
 pub const SLOTS: [CalibrationSlot; 4] = [
     CalibrationSlot::X1,
@@ -2482,6 +2509,39 @@ mod tests {
         assert!(h.project().figures[0].datasets[0].zones.is_empty());
         assert!(h.undo());
         assert_eq!(h.project().figures[0].datasets[0].zones.len(), 4);
+    }
+
+    #[test]
+    fn clear_points_helper_clears_in_one_undo_step() {
+        let mut h = History::new(Project::new("fig"));
+        h.edit_figure(0, |p| {
+            let d = p.add_dataset("OH")?;
+            p.add_point(d, 1.0, 2.0)?;
+            p.add_point(d, 3.0, 4.0)
+        })
+        .unwrap();
+        let o = clear_points(&mut h, 0, 0).unwrap();
+        assert!(o.message.contains("2 points"), "{o:?}");
+        assert!(h.project().figures[0].datasets[0].points.is_empty());
+        // Nothing left: refused, and no undo step is added.
+        let before = h.clone();
+        assert!(clear_points(&mut h, 0, 0).is_err());
+        assert_eq!(h, before);
+        assert!(h.undo());
+        assert_eq!(h.project().figures[0].datasets[0].points.len(), 2);
+    }
+
+    #[test]
+    fn clear_points_prompt_text_and_enabled_state() {
+        assert_eq!(
+            clear_points_prompt("MC", 12),
+            ("Delete all 12 Points of MC?".to_string(), true)
+        );
+        assert_eq!(
+            clear_points_prompt("MC", 1),
+            ("Delete the 1 Point of MC?".to_string(), true)
+        );
+        assert!(!clear_points_prompt("MC", 0).1);
     }
 
     #[test]

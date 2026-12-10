@@ -1906,6 +1906,49 @@ impl Editor {
         }
     }
 
+    /// The question before the active Dataset's Points are all removed, or "" when the button is
+    /// disabled (no active Dataset, or none of its Points to clear).
+    #[wasm_bindgen(js_name = clearPointsMessage)]
+    pub fn clear_points_message(&self) -> String {
+        let Some(tab) = self.tab() else {
+            return String::new();
+        };
+        let Some(d) = tab.selection.active else {
+            return String::new();
+        };
+        let Ok(dataset) = tab.session.figure().dataset(d) else {
+            return String::new();
+        };
+        match editor::clear_points_prompt(&dataset.name, dataset.points.len()) {
+            (text, true) => text,
+            (_, false) => String::new(),
+        }
+    }
+
+    /// Remove every Point of the active Dataset (one undo step).
+    #[wasm_bindgen(js_name = clearPoints)]
+    pub fn clear_points(&mut self) -> bool {
+        let Some(tab) = self.tab_mut() else {
+            return false;
+        };
+        let Some(d) = tab.selection.active else {
+            self.fail("No active Dataset: add or select one first.");
+            return false;
+        };
+        let active = tab.session.active_figure;
+        match editor::clear_points(&mut tab.session.history, active, d) {
+            Ok(outcome) => {
+                tab.selection.point = None;
+                self.say(outcome.message);
+                true
+            }
+            Err(e) => {
+                self.fail(format!("Refused: {e}"));
+                false
+            }
+        }
+    }
+
     /// The Auto-trace of the active Dataset as a job for a worker (JSON; see
     /// `digiplot_core::TraceJob`), or "" when refused (the reason is in [`Editor::status`]).
     /// Arguments as [`Editor::auto_trace`]. The metric and tolerance are the Dataset's own.

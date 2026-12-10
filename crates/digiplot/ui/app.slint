@@ -1022,6 +1022,10 @@ export component AppWindow inherits Window {
     in-out property <int> settings-trace-sampling;
     in-out property <bool> settings-trace-follow-hidden: true;
     in property <string> points-title;
+    // The "Clear points" button under the Points table: whether the active Dataset has Points to
+    // clear, and the question its confirmation asks.
+    in property <bool> can-clear-points;
+    in property <string> clear-points-question;
     in property <[PointItem]> points;
     in property <bool> has-selection;
 
@@ -1103,6 +1107,7 @@ export component AppWindow inherits Window {
     callback brush-choose(index: int);
     callback brush-radius-set(value: float);
     callback clear-zones();
+    callback clear-points();
     callback fit-view();
     callback canvas-resized();
     callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
@@ -2156,6 +2161,11 @@ export component AppWindow inherits Window {
                                                     enabled: root.has-selection;
                                                     clicked => { root.point-delete(); canvas.take-focus(); }
                                                 }
+                                                Button {
+                                                    text: "Clear points";
+                                                    enabled: root.can-clear-points;
+                                                    clicked => { clear-points-dialog.show(); }
+                                                }
                                             }
                                         }
                                     }
@@ -2640,6 +2650,49 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.figure-rename(root.rename-text);
                             rename-dialog.close();
+                            root.focus-canvas();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirm "Clear points": every Point of the active Dataset goes, one undo step.
+    clear-points-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 380px) / 2;
+        y: 120px;
+        width: 380px;
+        Rectangle {
+            background: Brand.surface;
+            border-width: 1px;
+            border-color: Brand.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Clear points";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.clear-points-question;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { clear-points-dialog.close(); root.focus-canvas(); }
+                    }
+                    Button {
+                        text: "Delete";
+                        primary: true;
+                        clicked => {
+                            root.clear-points();
+                            clear-points-dialog.close();
                             root.focus-canvas();
                         }
                     }

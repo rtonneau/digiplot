@@ -1025,6 +1025,25 @@ impl App {
         }
     }
 
+    /// Remove every Point of the active Dataset (one undo step); the dialog has confirmed.
+    fn clear_points(&mut self) {
+        let Some(d) = self.tab().selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let Some(s) = self.session_mut() else {
+            return;
+        };
+        let active = s.active_figure;
+        match state::clear_points(&mut s.history, active, d) {
+            Ok(outcome) => {
+                self.tab_mut().selection.point = None;
+                self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+    }
+
     /// `point 3 of OH (x 1.5, y 20.0)`, values while the Calibration is complete.
     fn point_text(&self, dataset: usize, point: usize) -> String {
         let Some(p) = self.figure() else {
@@ -3199,6 +3218,12 @@ fn push(ui: &AppWindow, app: &mut App) {
         None => ("Points (no Dataset yet)".to_string(), Vec::new()),
     };
     ui.set_points_title(title.into());
+    let (question, can_clear) = match tab.selection.active {
+        Some(d) => state::clear_points_prompt(&p.datasets[d].name, p.datasets[d].points.len()),
+        None => (String::new(), false),
+    };
+    ui.set_clear_points_question(question.into());
+    ui.set_can_clear_points(can_clear);
     sync(&app.models.points, rows);
 
     // Export.
@@ -4575,6 +4600,8 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_clear_zones(move || c.update(|_, app| app.clear_zones()));
+    let c = ctx.clone();
+    ui.on_clear_points(move || c.update(|_, app| app.clear_points()));
     let c = ctx.clone();
     ui.on_fit_view(move || {
         c.update(|ui, app| {
