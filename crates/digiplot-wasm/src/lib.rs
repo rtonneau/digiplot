@@ -551,7 +551,7 @@ impl Editor {
     }
 
     /// A Pick click or Point drag released at its position, resolved through the Point snap (see
-    /// [`editor::snap_point_action`]): onto the Marker symbol or curve of the Dataset colour,
+    /// [`editor::snap_point_action`]): onto the Marker symbol or curve of the Dataset colour, else refused,
     /// unless Snap is off or Alt was held. Any other action is returned as it is.
     fn snapped_point_action(&self, action: Action) -> Action {
         let Some(tab) = self.tab() else {
@@ -649,6 +649,7 @@ impl Editor {
             Action::MoveCross { slot, to } => self.move_cross(slot, to),
             Action::Crop { start, end } => self.finish_crop(start, end),
             Action::Outside => self.fail("Click on the image."),
+            Action::PickRefused { reason } => self.fail(reason.message()),
             Action::NoDataset => self.fail("No active Dataset: add or select one first."),
             Action::Paint { dataset, stamp } => {
                 let Some(tab) = self.tab_mut() else {
@@ -2327,15 +2328,7 @@ impl Editor {
         // snap), and what it snapped to is the Snap preview.
         let pick = tab.mode == Mode::Pick && !tab.eyedropper;
         let moving_snap = if pick {
-            editor::moving_point_snapped(
-                &tab.drag,
-                &s.image,
-                figure,
-                view.zoom(),
-                self.snap_options,
-                self.snap,
-                self.hover_alt,
-            )
+            editor::moving_point_snapped(&tab.drag)
         } else {
             None
         };

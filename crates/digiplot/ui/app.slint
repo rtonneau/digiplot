@@ -2509,7 +2509,7 @@ export component AppWindow inherits Window {
         border-color: Brand.border;
         border-radius: 3px;
         snap-tip := Text {
-            text: "Snap on or off; options: Grid (lines and crossings of the plot), Lines (curves of the Dataset colour), Markers (Marker symbols of the Dataset colour); Alt places freely";
+            text: "Snap on or off. Grid: Calibration only (lines and crossings of the plot). A Pick click snaps to a Marker symbol (Markers) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; Alt places freely";
             font-size: 11px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -2866,6 +2866,12 @@ export component AppWindow inherits Window {
                 Text {
                     text: "Snap options";
                     font-weight: 600;
+                }
+                Text {
+                    text: "Grid is for Calibration only. A Pick click snaps to a Marker symbol (Markers) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; Alt places freely.";
+                    wrap: word-wrap;
+                    font-size: 11px;
+                    color: Palette.foreground.transparentize(30%);
                 }
                 HorizontalLayout {
                     spacing: 8px;

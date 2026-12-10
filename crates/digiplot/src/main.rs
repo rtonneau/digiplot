@@ -593,7 +593,7 @@ impl App {
     }
 
     /// A Pick click or Point drag released at its position, resolved through the Point snap (see
-    /// [`state::snap_point_action`]): onto the Marker symbol or curve of the Dataset colour, unless
+    /// [`state::snap_point_action`]): onto the Marker symbol or curve of the Dataset colour, else refused, unless
     /// Snap is off or Alt was held at the release. Any other action is returned as it is.
     fn snapped_point_action(&self, action: Action) -> Action {
         let Some(s) = self.session() else {
@@ -629,15 +629,7 @@ impl App {
         let zoom = s.view.zoom();
         let on = self.settings.snap;
         let options = self.snap_options();
-        if let Some((hit, snap)) = state::moving_point_snapped(
-            &tab.drag,
-            &s.image,
-            s.figure(),
-            zoom,
-            options,
-            on,
-            self.hover_alt,
-        ) {
+        if let Some((hit, snap)) = state::moving_point_snapped(&tab.drag) {
             return PointSnapNow {
                 moving: Some((hit, (snap.x, snap.y))),
                 preview: Some(snap).filter(|s| s.snapped()),
@@ -968,6 +960,7 @@ impl App {
             Action::MoveCross { slot, to } => self.move_cross(slot, to),
             Action::Crop { start, end } => self.finish_crop(ui, start, end),
             Action::Outside => self.error("Click on the image."),
+            Action::PickRefused { reason } => self.error(reason.message()),
             Action::NoDataset => self.error("No active Dataset: add or select one first."),
             Action::Paint { dataset, stamp } => self.paint_zone(dataset, stamp),
         }
@@ -5122,6 +5115,21 @@ mod tests {
             app.snapped_point_action(Action::AddPoint { at: near }),
             Action::AddPoint { at } if at == near
         ));
+        // Snap on, no Alt, nothing of the colour near: refused, with the reason.
+        app.settings.snap = true;
+        assert_eq!(
+            app.snapped_point_action(Action::AddPoint { at: (2.0, 2.0) }),
+            Action::PickRefused {
+                reason: state::PickRefusal::NoMatch
+            }
+        );
+        // A moved Point is never snapped.
+        let mv = Action::MovePoint {
+            dataset: 0,
+            point: 0,
+            to: near,
+        };
+        assert_eq!(app.snapped_point_action(mv.clone()), mv);
     }
 
     #[test]
@@ -5133,15 +5141,19 @@ mod tests {
         let preview = now.preview.expect("a preview near the symbol");
         assert_eq!(preview.kind, PointSnapKind::MarkerSymbol);
         assert_eq!(point_snap_kind(preview.kind), 1);
-        // On the line: Lines is off by default, so it is the Grid (a horizontal line) that snaps.
+        // On the line: Lines is off by default and Grid is never a Point snap, so nothing shows.
         app.cursor = Some((5.0, 37.0));
+        assert!(app.point_snap_now().preview.is_none());
+        // With Lines on, the centre line of the curve shows.
+        app.settings.snap_lines = true;
         let line = app
             .point_snap_now()
             .preview
             .expect("a preview near the line");
-        assert_eq!(line.kind, PointSnapKind::Horizontal);
-        assert_eq!(point_snap_kind(line.kind), 4);
+        assert_eq!(line.kind, PointSnapKind::Curve);
+        assert_eq!(point_snap_kind(line.kind), 2);
         assert!((line.y - 35.0).abs() < 1.0, "centre line, got {}", line.y);
+        app.settings.snap_lines = false;
         app.cursor = Some((22.0, 19.0));
         // Alt, or Snap off: no preview.
         app.hover_alt = true;

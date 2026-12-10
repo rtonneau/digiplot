@@ -102,6 +102,7 @@ async function calibrate(page: Page): Promise<void> {
   await expect(page.getByTestId("cal-status")).toHaveText("Complete.");
 }
 
+// Snap is off here (calibrate() turns it off): the Dataset has no colour, so a snapped click would be refused.
 async function pick(page: Page, count = project.datasets[0].points.length): Promise<void> {
   await page.getByTestId("mode-pick").click();
   for (const p of project.datasets[0].points.slice(0, count)) await click(page, p.px, p.py);
@@ -293,4 +294,21 @@ test("the Snap options: toolbar and Settings stay in sync, greyed out while Snap
   await expect(page.getByTestId("snap-lines")).toBeDisabled();
   await snap.check();
   await expect(page.getByTestId("snap-lines")).toBeEnabled();
+});
+
+test("with Snap on a Pick click needs a match of the Dataset colour; Alt places freely", async ({ page }) => {
+  await open(page);
+  await calibrate(page);
+  await pick(page, 1); // the Dataset it creates has no colour yet
+  expect((await scene(page)).points).toHaveLength(1);
+  await page.getByTestId("snap").check();
+  await click(page, 100, 100);
+  expect((await scene(page)).points).toHaveLength(1);
+  await expect(page.getByTestId("status")).toContainText("or hold Alt to place freely.");
+  await expect(page.getByTestId("status")).toHaveClass(/error/);
+  // Alt places the Point as clicked.
+  await page.keyboard.down("Alt");
+  await click(page, 100, 100);
+  await page.keyboard.up("Alt");
+  expect((await scene(page)).points).toHaveLength(2);
 });

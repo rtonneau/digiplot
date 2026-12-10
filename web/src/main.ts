@@ -257,10 +257,10 @@ async function start(): Promise<void> {
       view.invalidate();
     });
     snap.append(snapBox, " Snap");
-    snap.title = "Calibration clicks and cross drags snap to lines and crossings; Pick clicks and Point drags snap to what the options allow: Markers (centre of a Marker symbol of the Dataset colour), Lines (centre line of its curve), Grid (lines and crossings); hold Alt to place freely";
+    snap.title = "Calibration clicks and cross drags snap to lines and crossings (Grid); a Pick click snaps to a Marker symbol (Markers) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; hold Alt to place freely";
 
     const optionLabels: Record<keyof typeof snapOptionBoxes, [string, string, string]> = {
-      snapGrid: ["Grid", "snap-grid", "Snap to the lines and crossings of the plot (Calibration and Pick)"],
+      snapGrid: ["Grid", "snap-grid", "Grid: Calibration only (snap to the lines and crossings of the plot)"],
       snapLines: ["Lines", "snap-lines", "Pick: snap to the centre line of a curve of the Dataset colour"],
       snapMarkers: ["Markers", "snap-markers", "Pick: snap to the centre of a Marker symbol of the Dataset colour"],
     };

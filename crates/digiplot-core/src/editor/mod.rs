@@ -502,16 +502,43 @@ pub fn snap_preview(
     Some(snap(slot)).filter(|s| s.kind != SnapKind::None)
 }
 
+/// Why a Pick click was refused instead of placing a Point (see [`resolve_point_click`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickRefusal {
+    /// No Marker symbol or curve of the Dataset colour near the click.
+    NoMatch,
+    /// Snap is on but Markers and Lines are both off: nothing could match.
+    OptionsOff,
+    /// The active Dataset has no colour to match.
+    NoColour,
+}
+
+impl PickRefusal {
+    /// The status text for the refusal; every one ends by naming Alt.
+    pub fn message(self) -> &'static str {
+        match self {
+            PickRefusal::NoMatch => {
+                "No Marker or curve of the Dataset colour near the click: click on one, or hold Alt to place freely."
+            }
+            PickRefusal::OptionsOff => {
+                "Snap has nothing to match, as Markers and Lines are both off: turn one on, turn Snap off, or hold Alt to place freely."
+            }
+            PickRefusal::NoColour => {
+                "The active Dataset has no colour to match: set one, turn Snap off, or hold Alt to place freely."
+            }
+        }
+    }
+}
+
 /// Where a Pick click or Point drag at image pixel `at` goes, within [`SNAP_RADIUS`] screen
 /// pixels (`zoom` screen pixels per image pixel), by the enabled `options`, tried in this order:
-/// Markers (the centre of the Marker symbol of `colour`), Lines (the centre line of the curve of
-/// that colour; both through [`point_snap::snap_point`]), then Grid (a line or crossing of the
-/// image, through [`snap_to_line`]: a vertical line moves x, a horizontal one y, a crossing
-/// both). `metric` and `tolerance` are the Dataset's own, `None` meaning the defaults Auto-trace
-/// uses ([`ColourMetric::default`], its `default_tolerance`). Nothing moves (the result is
+/// Markers (the centre of the Marker symbol of `colour`), then Lines (the centre line of the
+/// curve of that colour); both through [`point_snap::snap_point`]. Grid is for the Calibration
+/// only ([`snap_calibration`]) and is never tried for a Point, whatever `options.grid` says.
+/// `metric` and `tolerance` are the Dataset's own, `None` meaning the defaults Auto-trace uses
+/// ([`ColourMetric::default`], its `default_tolerance`). Nothing moves (the result is
 /// [`PointSnapKind::None`]) when `on` (the Snap setting) is off, `alt` is held (place freely),
-/// `zoom` is not positive or nothing is near; without a `colour` Markers and Lines find nothing,
-/// Grid needs none.
+/// `zoom` is not positive, there is no `colour` or nothing is near.
 #[allow(clippy::too_many_arguments)]
 pub fn snap_point(
     image: &RgbaImage,
@@ -532,32 +559,20 @@ pub fn snap_point(
     if !on || alt || zoom.is_nan() || zoom <= 0.0 {
         return unchanged;
     }
+    let Some(colour) = colour else {
+        return unchanged;
+    };
     let radius = SNAP_RADIUS / zoom;
-    if let Some(colour) = colour {
-        let metric = metric.unwrap_or_default();
-        let tolerance = tolerance.unwrap_or_else(|| metric.default_tolerance());
-        let snap = point_snap::snap_point(
-            image, at.0, at.1, radius, colour, metric, tolerance, options,
-        );
-        if snap.snapped() {
-            return snap;
-        }
-    }
-    if options.grid {
-        let snap = snap_to_line(image, at.0, at.1, radius);
-        let kind = match snap.kind {
-            SnapKind::None => return unchanged,
-            SnapKind::Vertical => PointSnapKind::Vertical,
-            SnapKind::Horizontal => PointSnapKind::Horizontal,
-            SnapKind::Crossing => PointSnapKind::Crossing,
-        };
-        return PointSnap {
-            x: snap.x,
-            y: snap.y,
-            kind,
-        };
-    }
-    unchanged
+    let metric = metric.unwrap_or_default();
+    let tolerance = tolerance.unwrap_or_else(|| metric.default_tolerance());
+    let options = SnapOptions {
+        grid: false,
+        ..options
+    };
+    let snap = point_snap::snap_point(
+        image, at.0, at.1, radius, colour, metric, tolerance, options,
+    );
+    if snap.snapped() { snap } else { unchanged }
 }
 
 /// [`snap_point`] with the colour, metric and tolerance of `dataset`; no Dataset means no snap.
@@ -590,8 +605,41 @@ pub fn snap_dataset_point(
     )
 }
 
+/// Where a Pick click at image pixel `at` adds its Point to `dataset`: with Snap `on` and no `alt`,
+/// onto a Marker symbol (Markers on), else a curve (Lines on), of the Dataset colour (see
+/// [`snap_point`]); when none matches the click is refused with the reason. Snap off, Alt held,
+/// an unusable `zoom` or no `dataset` place it as clicked.
+pub fn resolve_point_click(
+    image: &RgbaImage,
+    at: (f64, f64),
+    dataset: Option<&Dataset>,
+    zoom: f64,
+    options: SnapOptions,
+    on: bool,
+    alt: bool,
+) -> Result<(f64, f64), PickRefusal> {
+    let Some(d) = dataset else {
+        return Ok(at);
+    };
+    if !on || alt || zoom.is_nan() || zoom <= 0.0 {
+        return Ok(at);
+    }
+    if !options.markers && !options.lines {
+        return Err(PickRefusal::OptionsOff);
+    }
+    if d.colour.is_none() {
+        return Err(PickRefusal::NoColour);
+    }
+    let s = snap_dataset_point(image, at, Some(d), zoom, options, on, alt);
+    if s.snapped() {
+        Ok((s.x, s.y))
+    } else {
+        Err(PickRefusal::NoMatch)
+    }
+}
+
 /// The Snap preview of Pick mode: where the click about to add a Point to the active `dataset`
-/// would land, on a Marker symbol, a curve or a Grid line (see [`snap_point`]). `inside` is
+/// would land, on a Marker symbol or a curve (see [`snap_point`]; never a Grid line). `inside` is
 /// whether the pointer is over the image. Nothing shows outside Pick mode, off the image, without
 /// an active Dataset, with Snap off or Alt held (place freely), or when nothing is near: the
 /// result is the marker position and what it snapped to, never [`PointSnapKind::None`].
@@ -620,9 +668,10 @@ pub fn point_snap_preview(
     .filter(|s| s.snapped())
 }
 
-/// An [`Action::AddPoint`] or [`Action::MovePoint`] with its position resolved through the Snap
-/// (see [`snap_point`]): the click adds to the `active` Dataset, a move to the dragged Point's
-/// own. Any other action, and one whose Dataset is missing, is returned as it is.
+/// An [`Action::AddPoint`] with its position resolved through the Snap (see
+/// [`resolve_point_click`]) into the `active` Dataset, or an [`Action::PickRefused`] when nothing
+/// matches. An [`Action::MovePoint`] is never snapped: the Point lands where it is dropped. Any
+/// other action, and an add without an active Dataset, is returned as it is.
 #[allow(clippy::too_many_arguments)]
 pub fn snap_point_action(
     action: Action,
@@ -634,46 +683,35 @@ pub fn snap_point_action(
     on: bool,
     alt: bool,
 ) -> Action {
-    let snap = |dataset: Option<usize>, at: (f64, f64)| {
-        let d = dataset.and_then(|i| figure.datasets.get(i));
-        let s = snap_dataset_point(image, at, d, zoom, options, on, alt);
-        (s.x, s.y)
-    };
     match action {
-        Action::AddPoint { at } => Action::AddPoint {
-            at: snap(active, at),
-        },
-        Action::MovePoint { dataset, point, to } => Action::MovePoint {
-            dataset,
-            point,
-            to: snap(Some(dataset), to),
-        },
+        Action::AddPoint { at } => {
+            let d = active.and_then(|i| figure.datasets.get(i));
+            match resolve_point_click(image, at, d, zoom, options, on, alt) {
+                Ok(at) => Action::AddPoint { at },
+                Err(reason) => Action::PickRefused { reason },
+            }
+        }
         other => other,
     }
 }
 
-/// Where the Point being dragged in `drag` is shown: its position as the pointer holds it, moved
-/// onto the Marker symbol, curve or Grid line it would snap to on release (see
-/// [`snap_point_action`]), and what it snapped to. `None` unless a Point is being moved.
-pub fn moving_point_snapped(
-    drag: &Drag,
-    image: &RgbaImage,
-    figure: &Figure,
-    zoom: f64,
-    options: SnapOptions,
-    on: bool,
-    alt: bool,
-) -> Option<((usize, usize), PointSnap)> {
+/// Where the Point being dragged in `drag` is shown: its position as the pointer holds it, never
+/// snapped (a moved Point lands exactly where it is dropped, see [`snap_point_action`]), so the
+/// [`PointSnapKind`] is always [`PointSnapKind::None`]. `None` unless a Point is being moved.
+pub fn moving_point_snapped(drag: &Drag) -> Option<((usize, usize), PointSnap)> {
     let ((dataset, point), at) = drag.moving_point()?;
-    let d = figure.datasets.get(dataset);
     Some((
         (dataset, point),
-        snap_dataset_point(image, at, d, zoom, options, on, alt),
+        PointSnap {
+            x: at.0,
+            y: at.1,
+            kind: PointSnapKind::None,
+        },
     ))
 }
 
 /// The hint under the canvas in Pick mode.
-pub const PICK_HINT: &str = "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Clicks and drags snap (Snap on the View toolbar) to what the Snap options allow: Markers (the centre of a Marker symbol of the Dataset colour), Lines (the centre line of its curve) and Grid (lines and crossings), tried in that order; hold Alt to place freely. Ctrl+Z / Ctrl+Y undo, redo.";
+pub const PICK_HINT: &str = "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. With Snap on (View toolbar) a click must land near a Marker symbol (Markers on) or else a curve (Lines on) of the Dataset colour and goes to its centre, otherwise it is refused; hold Alt to place freely. A drag drops the Point exactly where you release it. Grid is for the Calibration only. Ctrl+Z / Ctrl+Y undo, redo.";
 
 /// The Trace control's kind choices, in the order of the window's list.
 pub fn trace_kind(index: i32) -> TraceKind {
@@ -918,7 +956,7 @@ pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
     ),
     help(
         "Click (Pick)",
-        "Add a Point to the active Dataset (the other Datasets' Points are locked); clicks and Point drags snap (Snap options: Markers, then Lines, then Grid) to Marker symbols and curves of the Dataset colour and to lines and crossings (Alt places freely)",
+        "Add a Point to the active Dataset (the other Datasets' Points are locked); clicks and Point drags snap (Snap options: Markers, then Lines) to a Marker symbol or curve of the Dataset colour, else the click is refused (Alt places freely); a dragged Point lands where it is dropped; Grid is for the Calibration only",
     ),
     help(
         "Right click on a Point (Pick)",
@@ -1163,6 +1201,10 @@ pub enum Action {
     Outside,
     /// A press in Zone mode with no active Dataset to paint on.
     NoDataset,
+    /// A Pick click refused by the Snap: no Point is added (see [`resolve_point_click`]).
+    PickRefused {
+        reason: PickRefusal,
+    },
     /// A finished stroke: add it to the Dataset as one Trace zone stamp.
     Paint {
         dataset: usize,
@@ -4121,59 +4163,34 @@ mod tests {
     }
 
     #[test]
-    fn a_move_point_target_resolves_through_the_dragged_points_dataset() {
+    fn a_moved_point_is_never_snapped() {
         let mut fig = figure_with(RED);
         fig.add_dataset("e").unwrap();
         fig.datasets[1].colour = Some([0, 0, 255]);
-        let go = |active: Option<usize>| {
-            snap_point_action(
-                Action::MovePoint {
-                    dataset: 1,
-                    point: 0,
-                    to: (153.0, 48.0),
-                },
-                &symbols_image(),
-                &fig,
-                active,
-                1.0,
-                SnapOptions::default(),
-                true,
-                false,
-            )
+        let mv = Action::MovePoint {
+            dataset: 1,
+            point: 0,
+            to: (153.0, 48.0),
         };
-        // Dataset 1 is blue: it snaps to the blue symbol whichever Dataset is active.
-        let expected = go(Some(0));
-        assert_eq!(expected, go(None));
-        let Action::MovePoint { to, .. } = expected else {
-            panic!()
-        };
-        assert!(
-            (to.0 - 150.5).abs() < 0.01 && (to.1 - 50.5).abs() < 0.01,
-            "{to:?}"
-        );
-        // Alt: unchanged.
-        let free = snap_point_action(
-            Action::MovePoint {
-                dataset: 1,
-                point: 0,
-                to: (153.0, 48.0),
-            },
-            &symbols_image(),
-            &fig,
-            None,
-            1.0,
-            SnapOptions::default(),
-            true,
-            true,
-        );
-        assert_eq!(
-            free,
-            Action::MovePoint {
-                dataset: 1,
-                point: 0,
-                to: (153.0, 48.0)
+        // Right beside a blue symbol of its own colour, with every option on, Snap on, no Alt:
+        // the Point still lands exactly where it is dropped.
+        for active in [Some(0), Some(1), None] {
+            for alt in [false, true] {
+                assert_eq!(
+                    snap_point_action(
+                        mv.clone(),
+                        &symbols_image(),
+                        &fig,
+                        active,
+                        1.0,
+                        ALL_OPTIONS,
+                        true,
+                        alt,
+                    ),
+                    mv
+                );
             }
-        );
+        }
         // Other actions pass through.
         assert_eq!(
             snap_point_action(
@@ -4191,8 +4208,7 @@ mod tests {
     }
 
     #[test]
-    fn an_in_drag_preview_position_is_the_snapped_one() {
-        let fig = figure_with(RED);
+    fn an_in_drag_position_is_never_snapped() {
         let drag = Drag::MovePoint {
             dataset: 0,
             point: 0,
@@ -4201,67 +4217,16 @@ mod tests {
             current: (53.0, 48.0),
             moved: true,
         };
-        let ((d, p), s) = moving_point_snapped(
-            &drag,
-            &symbols_image(),
-            &fig,
-            1.0,
-            SnapOptions::default(),
-            true,
-            false,
-        )
-        .unwrap();
+        // Beside the red symbol: the shown position is the pointer's, with no snap kind.
+        let ((d, p), s) = moving_point_snapped(&drag).unwrap();
         assert_eq!((d, p), (0, 0));
-        assert_eq!(s.kind, point_snap::PointSnapKind::MarkerSymbol);
-        assert!((s.x - 50.5).abs() < 0.01);
-        let alt = moving_point_snapped(
-            &drag,
-            &symbols_image(),
-            &fig,
-            1.0,
-            SnapOptions::default(),
-            true,
-            true,
-        )
-        .unwrap()
-        .1;
         assert_eq!(
-            (alt.x, alt.y, alt.kind),
+            (s.x, s.y, s.kind),
             (53.0, 48.0, point_snap::PointSnapKind::None)
         );
-        // Not moved yet, or no Point drag: nothing to preview.
-        let still = Drag::MovePoint {
-            dataset: 0,
-            point: 0,
-            start: (0.0, 0.0),
-            grab: (0.0, 0.0),
-            current: (53.0, 48.0),
-            moved: false,
-        };
-        assert!(
-            moving_point_snapped(
-                &still,
-                &symbols_image(),
-                &fig,
-                1.0,
-                SnapOptions::default(),
-                true,
-                false
-            )
-            .is_none()
-        );
-        assert!(
-            moving_point_snapped(
-                &Drag::None,
-                &symbols_image(),
-                &fig,
-                1.0,
-                SnapOptions::default(),
-                true,
-                false
-            )
-            .is_none()
-        );
+        assert!(!s.snapped());
+        // No Point drag: nothing to show.
+        assert!(moving_point_snapped(&Drag::None).is_none());
     }
 
     const MARKERS_ONLY: SnapOptions = SnapOptions {
@@ -4315,29 +4280,17 @@ mod tests {
         let symbol = (53.0, 48.0);
         let curve = (100.0, 124.0);
         let gridline = (153.0, 100.0);
-        for (options, symbol_kind, curve_kind, grid_kind) in [
+        for (options, symbol_kind, curve_kind) in [
             (
                 MARKERS_ONLY,
                 PointSnapKind::MarkerSymbol,
                 PointSnapKind::None,
-                PointSnapKind::None,
             ),
-            (
-                LINES_ONLY,
-                PointSnapKind::None,
-                PointSnapKind::Curve,
-                PointSnapKind::None,
-            ),
-            (
-                GRID_ONLY,
-                PointSnapKind::None,
-                PointSnapKind::Horizontal,
-                PointSnapKind::Vertical,
-            ),
+            (LINES_ONLY, PointSnapKind::None, PointSnapKind::Curve),
         ] {
             assert_eq!(snap_with(&img, symbol, options).kind, symbol_kind);
             assert_eq!(snap_with(&img, curve, options).kind, curve_kind);
-            assert_eq!(snap_with(&img, gridline, options).kind, grid_kind);
+            assert_eq!(snap_with(&img, gridline, options).kind, PointSnapKind::None);
         }
         let none = SnapOptions {
             grid: false,
@@ -4351,7 +4304,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_options_are_grid_and_markers() {
+    fn the_default_options_are_grid_and_markers_but_a_point_ignores_the_grid() {
         let d = SnapOptions::default();
         assert_eq!((d.grid, d.lines, d.markers), (true, false, true));
         let img = options_image();
@@ -4359,147 +4312,221 @@ mod tests {
             snap_with(&img, (53.0, 48.0), d).kind,
             PointSnapKind::MarkerSymbol
         );
-        // Lines is off: the curve is only a Grid line, snapped on y alone.
+        // Lines is off and the Grid is not for Points: the curve does not snap.
         let s = snap_with(&img, (100.0, 124.0), d);
-        assert_eq!(s.kind, PointSnapKind::Horizontal);
-        assert_eq!((s.x, s.y), (100.0, 121.0));
+        assert_eq!((s.x, s.y, s.kind), (100.0, 124.0, PointSnapKind::None));
     }
 
     #[test]
-    fn the_grid_moves_a_point_onto_a_line_or_a_crossing() {
+    fn the_grid_is_never_tried_for_a_point() {
         let img = lines_image();
-        let go = |at| snap_point(&img, at, None, None, None, 1.0, GRID_ONLY, true, false);
-        let v = go((103.0, 150.0));
-        assert_eq!((v.x, v.y, v.kind), (100.5, 150.0, PointSnapKind::Vertical));
-        let h = go((250.0, 253.0));
-        assert_eq!(
-            (h.x, h.y, h.kind),
-            (250.0, 250.5, PointSnapKind::Horizontal)
-        );
-        let c = go((103.0, 247.0));
-        assert_eq!((c.x, c.y, c.kind), (100.5, 250.5, PointSnapKind::Crossing));
-        let nothing = go((200.0, 150.0));
-        assert_eq!(
-            (nothing.x, nothing.y, nothing.kind),
-            (200.0, 150.0, PointSnapKind::None)
-        );
-        // The radius is in screen pixels, like the Calibration's.
-        let far = (109.5, 150.0);
-        assert!(!snap_point(&img, far, None, None, None, 1.0, GRID_ONLY, true, false).snapped());
-        assert!(snap_point(&img, far, None, None, None, 0.5, GRID_ONLY, true, false).snapped());
-        // Snap off or Alt: free.
+        for at in [(103.0, 150.0), (250.0, 253.0), (103.0, 247.0)] {
+            // Grid alone, or with every option, on a bare Dataset or a coloured one: no snap.
+            let s = snap_point(&img, at, None, None, None, 1.0, GRID_ONLY, true, false);
+            assert_eq!((s.x, s.y, s.kind), (at.0, at.1, PointSnapKind::None));
+            let s = snap_point(&img, at, RED, None, None, 1.0, ALL_OPTIONS, true, false);
+            assert_eq!((s.x, s.y, s.kind), (at.0, at.1, PointSnapKind::None));
+            let bare = figure_with(None);
+            assert_eq!(
+                point_snap_preview(
+                    Mode::Pick,
+                    true,
+                    &img,
+                    at,
+                    bare.datasets.first(),
+                    1.0,
+                    GRID_ONLY,
+                    true,
+                    false
+                ),
+                None
+            );
+            // The Calibration still has it.
+            assert!(
+                snap_calibration(&img, Reads::Both, at, 1.0, GRID_ONLY, true, false).kind
+                    != SnapKind::None
+            );
+        }
+    }
+
+    /// A click at `at` on `image` for the dataset coloured `colour`.
+    fn click(
+        image: &crate::RgbaImage,
+        at: (f64, f64),
+        colour: Option<[u8; 3]>,
+        options: SnapOptions,
+        on: bool,
+        alt: bool,
+    ) -> Action {
+        let fig = figure_with(colour);
+        snap_point_action(
+            Action::AddPoint { at },
+            image,
+            &fig,
+            Some(0),
+            1.0,
+            options,
+            on,
+            alt,
+        )
+    }
+
+    #[test]
+    fn a_click_snaps_to_a_marker_else_a_curve_of_the_dataset_colour() {
+        let img = options_image();
+        let to = |a: Action| match a {
+            Action::AddPoint { at } => at,
+            other => panic!("{other:?}"),
+        };
+        let m = to(click(&img, (53.0, 48.0), RED, ALL_OPTIONS, true, false));
         assert!(
-            !snap_point(
-                &img,
-                (103.0, 150.0),
-                None,
-                None,
-                None,
-                1.0,
-                GRID_ONLY,
-                false,
-                false
-            )
-            .snapped()
+            (m.0 - 50.5).abs() < 0.01 && (m.1 - 50.5).abs() < 0.01,
+            "{m:?}"
         );
-        assert!(
-            !snap_point(
-                &img,
-                (103.0, 150.0),
+        let c = to(click(&img, (100.0, 124.0), RED, ALL_OPTIONS, true, false));
+        assert!((c.1 - 121.0).abs() < 0.5, "{c:?}");
+        // Markers off: the symbol is not matched, the curve (Lines) is not near.
+        assert_eq!(
+            click(&img, (53.0, 48.0), RED, LINES_ONLY, true, false),
+            Action::PickRefused {
+                reason: PickRefusal::NoMatch
+            }
+        );
+    }
+
+    #[test]
+    fn a_click_with_no_match_is_refused_and_adds_nothing() {
+        let img = options_image();
+        // A blank area, and the black Grid line (a far colour): both refused.
+        for at in [(220.0, 170.0), (153.0, 100.0)] {
+            assert_eq!(
+                click(&img, at, RED, ALL_OPTIONS, true, false),
+                Action::PickRefused {
+                    reason: PickRefusal::NoMatch
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_with_markers_and_lines_off_is_refused() {
+        let none = SnapOptions {
+            grid: true,
+            lines: false,
+            markers: false,
+        };
+        assert_eq!(
+            click(&options_image(), (53.0, 48.0), RED, none, true, false),
+            Action::PickRefused {
+                reason: PickRefusal::OptionsOff
+            }
+        );
+    }
+
+    #[test]
+    fn a_click_for_a_dataset_without_colour_is_refused() {
+        assert_eq!(
+            click(
+                &options_image(),
+                (53.0, 48.0),
                 None,
-                None,
-                None,
-                1.0,
-                GRID_ONLY,
+                ALL_OPTIONS,
                 true,
-                true
-            )
-            .snapped()
+                false
+            ),
+            Action::PickRefused {
+                reason: PickRefusal::NoColour
+            }
         );
     }
 
     #[test]
-    fn the_grid_needs_an_active_dataset_but_no_colour() {
-        let img = lines_image();
-        let at = (103.0, 150.0);
-        let bare = figure_with(None);
-        let s = snap_dataset_point(&img, at, bare.datasets.first(), 1.0, GRID_ONLY, true, false);
-        assert_eq!(s.kind, PointSnapKind::Vertical);
+    fn alt_or_snap_off_places_the_click_freely() {
+        let img = options_image();
+        for at in [(53.0, 48.0), (220.0, 170.0)] {
+            for colour in [RED, None] {
+                assert_eq!(
+                    click(&img, at, colour, ALL_OPTIONS, true, true),
+                    Action::AddPoint { at }
+                );
+                assert_eq!(
+                    click(&img, at, colour, ALL_OPTIONS, false, false),
+                    Action::AddPoint { at }
+                );
+            }
+        }
+        // Even with both options off.
+        let none = SnapOptions {
+            grid: false,
+            lines: false,
+            markers: false,
+        };
+        assert_eq!(
+            click(&img, (53.0, 48.0), RED, none, true, true),
+            Action::AddPoint { at: (53.0, 48.0) }
+        );
+    }
+
+    #[test]
+    fn every_refusal_has_a_status_ending_with_alt() {
+        let all = [
+            PickRefusal::NoMatch,
+            PickRefusal::OptionsOff,
+            PickRefusal::NoColour,
+        ];
+        for r in all {
+            assert!(
+                r.message().ends_with("or hold Alt to place freely."),
+                "{r:?}"
+            );
+        }
+        let texts: std::collections::HashSet<_> = all.iter().map(|r| r.message()).collect();
+        assert_eq!(texts.len(), 3);
+    }
+
+    #[test]
+    fn the_pick_preview_never_shows_a_grid_snap() {
+        let img = options_image();
+        let fig = figure_with(RED);
+        let d = fig.datasets.first();
+        // On the black line (Grid) and nothing else near: no preview, with every option on.
         let p = point_snap_preview(
             Mode::Pick,
             true,
             &img,
-            at,
-            bare.datasets.first(),
+            (153.0, 100.0),
+            d,
             1.0,
-            GRID_ONLY,
+            ALL_OPTIONS,
             true,
             false,
         );
-        assert_eq!(p.map(|p| p.kind), Some(PointSnapKind::Vertical));
-        let act = snap_point_action(
-            Action::AddPoint { at },
+        assert_eq!(p, None);
+        // Lines off: the red curve is a horizontal Grid line too, but never shown as one.
+        let p = point_snap_preview(
+            Mode::Pick,
+            true,
             &img,
-            &bare,
-            Some(0),
+            (100.0, 124.0),
+            d,
             1.0,
-            GRID_ONLY,
+            MARKERS_ONLY,
             true,
             false,
         );
-        assert_eq!(act, Action::AddPoint { at: (100.5, 150.0) });
-        // No Dataset: nothing, Grid or not.
-        let none = snap_dataset_point(&img, at, None, 1.0, GRID_ONLY, true, false);
-        assert_eq!(
-            (none.x, none.y, none.kind),
-            (at.0, at.1, PointSnapKind::None)
+        assert_eq!(p, None);
+        let p = point_snap_preview(
+            Mode::Pick,
+            true,
+            &img,
+            (100.0, 124.0),
+            d,
+            1.0,
+            ALL_OPTIONS,
+            true,
+            false,
         );
-        assert_eq!(
-            snap_point_action(
-                Action::AddPoint { at },
-                &img,
-                &bare,
-                None,
-                1.0,
-                GRID_ONLY,
-                true,
-                false
-            ),
-            Action::AddPoint { at }
-        );
-        // The dragged Point's preview goes through the Grid too.
-        let drag = Drag::MovePoint {
-            dataset: 0,
-            point: 0,
-            start: (0.0, 0.0),
-            grab: (0.0, 0.0),
-            current: at,
-            moved: true,
-        };
-        let (_, s) = moving_point_snapped(&drag, &img, &bare, 1.0, GRID_ONLY, true, false).unwrap();
-        assert_eq!((s.x, s.y, s.kind), (100.5, 150.0, PointSnapKind::Vertical));
-    }
-
-    #[test]
-    fn a_symbol_on_a_gridline_goes_to_the_symbol_centre() {
-        let img = options_image();
-        // Beside the symbol on the black line at x = 150: Markers wins over the Grid.
-        let s = snap_with(&img, (153.0, 48.0), ALL_OPTIONS);
-        assert_eq!(s.kind, PointSnapKind::MarkerSymbol);
-        assert_eq!((s.x, s.y), (150.5, 50.5));
-        // Away from the symbol, the same line is the Grid's.
-        let s = snap_with(&img, (153.0, 100.0), ALL_OPTIONS);
-        assert_eq!(s.kind, PointSnapKind::Vertical);
-        assert_eq!((s.x, s.y), (150.5, 100.0));
-    }
-
-    #[test]
-    fn lines_come_before_the_grid() {
-        let img = options_image();
-        // The red curve is also a horizontal line: with Lines on it is the Curve, not the Grid.
-        let s = snap_with(&img, (100.0, 124.0), ALL_OPTIONS);
-        assert_eq!(s.kind, PointSnapKind::Curve);
-        assert!((s.y - 121.0).abs() < 0.5, "{s:?}");
+        assert_eq!(p.map(|p| p.kind), Some(PointSnapKind::Curve));
     }
 
     #[test]
