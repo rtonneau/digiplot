@@ -1,5 +1,6 @@
 // The web shell: toolbar, tabs, Start page and the canvas, around the one Editor of the binding.
 import "./style.css";
+import { inject } from "@vercel/analytics";
 import { createAboutDialog } from "./about";
 import { AutoTracePanel } from "./autotrace";
 import { CalibrationPanel } from "./calibration";
@@ -440,6 +441,10 @@ async function start(): Promise<void> {
     };
   }
 }
+
+// Vercel Web Analytics: page views of the deployed site. Production builds only, so the dev
+// server and its Playwright tests load no analytics script.
+if (import.meta.env.PROD) inject({ framework: "vite" });
 
 start().catch((err) => {
   document.body.textContent = `digiplot could not start: ${err}`;
