@@ -62,11 +62,12 @@ notices, in Teams), use `scripts/package-windows.ps1`: [docs/release.md](docs/re
   **Open Project...** opens such a folder, **Open Recent** lists the last ten; **Save** writes it
   back. You can also drop an image or a Project folder on the window. The window title marks
   unsaved changes with `*`.
-- Mouse wheel: zoom at the cursor. Middle or right drag, or Space + drag: pan. **Fit** frames the
+- Mouse wheel: zoom at the cursor. Middle or right drag, or Space + drag: pan. **Fit** (Figure panel) frames the
   image again.
 - **Navigate**: left drag pans. A click on a Point or a Calibration cross selects it (Delete
   removes a selected Point, the arrow keys nudge it); a click on empty canvas deselects.
-- **Crop**: drag a rectangle over the part of the figure to keep. **Clear crop** removes it.
+- **Crop** (Figure panel): drag a rectangle over the part of the figure to keep. **Clear crop**
+  removes it.
 - **Calibrate**: click the image four times to place X1, X2, Y1 and Y2 (Esc takes the last one
   back), type the four values in the Calibration panel and **Apply**. Tick **x log10** /
   **y log10** for log axes.

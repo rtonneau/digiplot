@@ -7,6 +7,7 @@ import { CalibrationPanel } from "./calibration";
 import { CanvasView } from "./canvas";
 import { DatasetsPanel } from "./datasets";
 import { ExportPanel, message } from "./export";
+import { FigurePanel } from "./figure-panel";
 import { FiguresPanel } from "./figures";
 import { LOUPE_FACTORS } from "./loupe";
 import { MetadataPanel } from "./metadata";
@@ -17,17 +18,9 @@ import { applyTheme, createSettingsDialog, loadSettings, saveSettings, type Sett
 import { createHelpPanel, handleKey, isTypingTarget } from "./shortcuts";
 import { createStartPage, setDropHover } from "./start-page";
 import { BeforeUnloadGuard, closeTabConfirmed, hasUnsaved, renderTabs } from "./tabs";
+import { SNAP_OPTIONS, snapOptionBox, Toolbar, type SnapOptionKey } from "./toolbar";
 import { createEditor, type Editor, type ProjectInfo, type TabInfo } from "./wasm";
 import { ZonesPanel } from "./zones";
-
-const MODES: [string, string][] = [
-  ["navigate", "Navigate"],
-  ["crop", "Crop"],
-  ["calibrate", "Calibrate"],
-  ["pick", "Pick"],
-  ["zone", "Zone"],
-  ["marker", "Marker"],
-];
 
 function button(label: string, title: string, run: () => void, testid?: string): HTMLButtonElement {
   const b = document.createElement("button");
@@ -59,8 +52,15 @@ async function start(): Promise<void> {
   const tabStrip = document.createElement("div");
   tabStrip.className = "tab-strip";
   tabStrip.setAttribute("role", "tablist");
-  const toolbar = document.createElement("div");
-  toolbar.className = "toolbar";
+  // Crop is a button of the Figure panel. The Toolbar's actions are function declarations below.
+  const toolbar = new Toolbar({
+    undo: () => act(() => editor.undo()),
+    redo: () => act(() => editor.redo()),
+    setMode: (id) => act(() => editor.setMode(id)),
+    save,
+    setSnap: (on) => changeSnap({ snap: on }),
+    setSnapOption: (key, on) => changeSnap({ [key]: on }),
+  });
   const options = document.createElement("div");
   options.className = "toolbar options";
   const workspace = document.createElement("div");
@@ -76,7 +76,7 @@ async function start(): Promise<void> {
   const status = document.createElement("div");
   status.className = "status";
   status.dataset.testid = "status";
-  app.append(tabStrip, toolbar, options, workspace, hintLine, status);
+  app.append(tabStrip, toolbar.element, options, workspace, hintLine, status);
 
   const imageInput = document.createElement("input");
   imageInput.type = "file";
@@ -95,6 +95,7 @@ async function start(): Promise<void> {
   const datasetsPanel = new DatasetsPanel(editor, refresh);
   const pointsTable = new PointsTable(editor, refresh);
   const figuresPanel = new FiguresPanel(editor, refresh, (files) => void addFiles(files));
+  const figurePanel = new FigurePanel(editor, refresh);
   const metadataPanel = new MetadataPanel(editor, refresh);
   const exportPanel = new ExportPanel(editor, refresh);
   // While a trace runs in the worker the page is frozen (no input reaches the Project), so the
@@ -102,7 +103,7 @@ async function start(): Promise<void> {
   let tracing = false;
   const autotracePanel = new AutoTracePanel(editor, refresh, (on) => {
     tracing = on;
-    for (const el of [tabStrip, toolbar, options, workspace]) el.inert = on;
+    for (const el of [tabStrip, toolbar.element, options, workspace]) el.inert = on;
     document.body.classList.toggle("busy", on);
     if (on) say("Tracing…");
     else autotracePanel.update();
@@ -115,8 +116,15 @@ async function start(): Promise<void> {
   const snapSection = document.createElement("section");
   snapSection.className = "panel snap-options";
   snapSection.dataset.testid = "snap-options";
+  // The Project file picker's button sits in the Project group (the Start page has its own).
+  const projectFileSection = document.createElement("section");
+  projectFileSection.className = "panel";
+  projectFileSection.append(
+    button("Open Project file…", "Open a Project file (.digiplot.zip) in a new tab", () => projectInput.click(), "open-project"),
+  );
   const sideBar = new SideBar({
-    project: [figuresPanel.element, metadataPanel.sharedElement],
+    project: [figuresPanel.element, metadataPanel.sharedElement, projectFileSection],
+    figure: [figurePanel.element],
     calibration: [calibrationPanel.element],
     datasets: [datasetsPanel.element, snapSection, autotracePanel.element, zonesPanel.element, pointsTable.element],
     metadata: [metadataPanel.element],
@@ -134,19 +142,24 @@ async function start(): Promise<void> {
     view.invalidate();
   });
   app.append(help.element, about.element, settingsDialog.element);
-  const snapBox = document.createElement("input");
-  const snapOptionBoxes = {
-    snapGrid: document.createElement("input"),
-    snapLines: document.createElement("input"),
-    snapMarkers: document.createElement("input"),
-  };
-  /** The toolbar checkboxes show the stored settings; the options are greyed out while Snap is off. */
+  // Lines and Markers have a second pair of boxes in the Datasets group (Grid is Calibration's).
+  const datasetsSnapBoxes = new Map<SnapOptionKey, HTMLInputElement>();
+  /** The magnet, the popover and the Datasets boxes all show the stored settings. */
   function syncSnapBoxes(): void {
-    snapBox.checked = settings.snap;
-    for (const [key, box] of Object.entries(snapOptionBoxes) as [keyof typeof snapOptionBoxes, HTMLInputElement][]) {
+    toolbar.syncSnap(settings);
+    for (const [key, box] of datasetsSnapBoxes) {
       box.checked = settings[key];
       box.disabled = !settings.snap;
     }
+  }
+  /** A change of Snap or of a Snap option, from the Toolbar or the Datasets group. */
+  function changeSnap(change: Partial<Settings>): void {
+    settings = { ...settings, ...change };
+    saveSettings(settings);
+    editor.setSnap(settings.snap);
+    editor.setSnapOptions(settings.snapGrid, settings.snapLines, settings.snapMarkers);
+    syncSnapBoxes();
+    view.invalidate();
   }
   const readout = document.createElement("span");
   readout.className = "readout";
@@ -197,7 +210,8 @@ async function start(): Promise<void> {
     startPage.hidden = !startShown;
     canvasEl.style.visibility = startShown ? "hidden" : "visible";
     const open = tabs.length > 0 && !startShown;
-    renderToolbar(open);
+    const project = (open ? editor.project() : null) as ProjectInfo | null;
+    toolbar.update({ open, canUndo: !!project?.canUndo, canRedo: !!project?.canRedo, mode: open ? editor.mode() : "" });
     sideBar.setVisible(open);
     options.hidden = !open;
     hintLine.hidden = !open;
@@ -210,6 +224,7 @@ async function start(): Promise<void> {
       autotracePanel.update();
       zonesPanel.update();
       figuresPanel.update();
+      figurePanel.update();
       metadataPanel.update();
       pointsTable.update();
       hintLine.textContent = editor.modeHint(mode);
@@ -224,63 +239,15 @@ async function start(): Promise<void> {
     return tabs.find((t) => t.active)?.title ?? "";
   }
 
-  function renderToolbar(enabled: boolean): void {
-    toolbar.replaceChildren();
-    const project = (enabled ? editor.project() : null) as ProjectInfo | null;
-    const mode = enabled ? editor.mode() : "";
-    const add = (b: HTMLButtonElement, on = enabled, active = false) => {
-      b.disabled = !on;
-      if (active) b.classList.add("active");
-      toolbar.append(b);
-    };
-    add(button("Undo", "Undo", () => act(() => editor.undo())), !!project?.canUndo);
-    add(button("Redo", "Redo", () => act(() => editor.redo())), !!project?.canRedo);
-    for (const [id, label] of MODES) {
-      add(button(label, `${label} mode`, () => act(() => editor.setMode(id)), `mode-${id}`), enabled, mode === id);
-    }
-    add(button("Clear crop", "Clear the Crop region", () => act(() => editor.clearCrop())));
-    add(button("Fit", "Fit the shown region to the canvas", () => act(() => editor.fit())));
-    add(button("Save", "Download the Project as a Project file (.digiplot.zip)", save, "save"));
-    // The Start page has its own Open Project file button.
-    if (enabled) add(button("Open Project file…", "Open a Project file (.digiplot.zip) in a new tab", () => projectInput.click(), "open-project"));
-  }
-
-  /** The View options that are not part of a Project: Snap, Loupe, Help, and the pointer readout. */
+  /** The View options that are not part of a Project: Loupe, Help, Settings, About, and the pointer readout. */
   function buildOptions(): void {
-    const snap = document.createElement("label");
-    snapBox.type = "checkbox";
-    snapBox.checked = settings.snap;
-    snapBox.dataset.testid = "snap";
-    snapBox.addEventListener("change", () => {
-      settings = { ...settings, snap: snapBox.checked };
-      saveSettings(settings);
-      editor.setSnap(settings.snap);
-      syncSnapBoxes();
-      view.invalidate();
-    });
-    snap.append(snapBox, " Snap");
-    snap.title = "Calibration clicks and cross drags snap to lines and crossings (Grid); a Pick click snaps to a Marker symbol (Markers; a marker of the Dataset's Marker list when it has one) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; hold Alt to place freely";
-
-    const optionLabels: Record<keyof typeof snapOptionBoxes, [string, string, string]> = {
-      snapGrid: ["Grid", "snap-grid", "Grid: Calibration only (snap to the lines and crossings of the plot)"],
-      snapLines: ["Lines", "snap-lines", "Pick: snap to the centre line of a curve of the Dataset colour"],
-      snapMarkers: ["Markers", "snap-markers", "Pick: snap to the centre of a Marker symbol of the Dataset colour, or to a marker of its Marker list when the Dataset has one"],
-    };
-    const optionNodes: Record<string, HTMLElement> = {};
-    for (const [key, box] of Object.entries(snapOptionBoxes) as [keyof typeof snapOptionBoxes, HTMLInputElement][]) {
-      const [text, testid, title] = optionLabels[key];
-      box.type = "checkbox";
-      box.dataset.testid = testid;
-      box.addEventListener("change", () => {
-        settings = { ...settings, [key]: box.checked };
-        saveSettings(settings);
-        editor.setSnapOptions(settings.snapGrid, settings.snapLines, settings.snapMarkers);
-        view.invalidate();
-      });
-      const label = document.createElement("label");
-      label.title = title;
-      label.append(box, " " + text);
-      optionNodes[key] = label;
+    const snapTitle = document.createElement("h3");
+    snapTitle.textContent = "Snap";
+    snapSection.append(snapTitle);
+    for (const option of SNAP_OPTIONS.filter((o) => o.key !== "snapGrid")) {
+      const { label, box } = snapOptionBox(option, `datasets-${option.testid}`, (on) => changeSnap({ [option.key]: on }));
+      datasetsSnapBoxes.set(option.key, box);
+      snapSection.append(label);
     }
     syncSnapBoxes();
 
@@ -309,11 +276,7 @@ async function start(): Promise<void> {
     const helpButton = button("Help", "List the keyboard and mouse shortcuts", () => help.toggle(), "help");
     const settingsButton = button("Settings…", "Theme, marker size, CSV layout and the Snap options", () => settingsDialog.open(settings), "settings");
     const aboutButton = button("About", "The version and the licences", () => about.open(), "about");
-    // Grid stays on the toolbar; Markers and Lines move to the Datasets group, same nodes.
-    const snapTitle = document.createElement("h3");
-    snapTitle.textContent = "Snap";
-    snapSection.append(snapTitle, optionNodes.snapMarkers, optionNodes.snapLines);
-    options.append(snap, optionNodes.snapGrid, loupeSelect, always, helpButton, settingsButton, aboutButton, readout);
+    options.append(loupeSelect, always, helpButton, settingsButton, aboutButton, readout);
   }
 
   function showReadout(): void {

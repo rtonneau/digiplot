@@ -1484,9 +1484,18 @@ impl Editor {
     }
 
     /// A button press at screen position (`x`, `y`). `pan`: Space is held (the press pans, whatever
-    /// the mode). `button`: 0 left, 1 middle, 2 right.
+    /// the mode). `button`: 0 left, 1 middle, 2 right. `ctrl`, `shift`: Ctrl (or Cmd) and Shift
+    /// are held, which change the brush of a Zone drag (exclude, erase; Shift wins).
     #[wasm_bindgen(js_name = pointerDown)]
-    pub fn pointer_down(&mut self, button: i32, x: f64, y: f64, pan: bool) {
+    pub fn pointer_down(
+        &mut self,
+        button: i32,
+        x: f64,
+        y: f64,
+        pan: bool,
+        ctrl: bool,
+        shift: bool,
+    ) {
         let at = (x, y);
         let Some(tab) = self.tab() else {
             return;
@@ -1499,7 +1508,8 @@ impl Editor {
             self.sample_colour(at);
             return;
         }
-        let (placing, marker_scale, brush) = (self.placing(), self.marker_scale, self.brush);
+        let (placing, marker_scale) = (self.placing(), self.marker_scale);
+        let brush = self.brush.for_drag(ctrl, shift);
         let Some(tab) = self.tab_mut() else {
             return;
         };
@@ -2472,10 +2482,21 @@ impl Editor {
 
     /// Add a rectangle or circle Trace zone to the active Dataset, in the brush's mode (include,
     /// exclude or erase). `shape`: "rect" (the two corners) or "circle" (the centre and a point of
-    /// its rim). Screen positions, as the pointer events: one undo step.
+    /// its rim). Screen positions, as the pointer events: one undo step. `ctrl`, `shift`: the
+    /// modifiers held when the drag started, which override the mode as in `pointerDown`.
     #[wasm_bindgen(js_name = addZoneShape)]
-    pub fn add_zone_shape(&mut self, shape: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
-        let mode = self.brush.mode;
+    #[allow(clippy::too_many_arguments)] // the JS call is flat: a shape, two corners, two keys
+    pub fn add_zone_shape(
+        &mut self,
+        shape: &str,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        let mode = self.brush.for_drag(ctrl, shift).mode;
         let Some(tab) = self.tab_mut() else {
             return false;
         };

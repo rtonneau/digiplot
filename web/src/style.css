@@ -26,6 +26,7 @@ html, body { margin: 0; height: 100%; }
 canvas { position: absolute; inset: 0; touch-action: none; }
 .start-page { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--canvas-text); }
 .start-page[hidden] { display: none; }
+.start-page .build-date { position: absolute; bottom: 8px; margin: 0; font-size: 0.75rem; opacity: 0.6; }
 .drop-zone { border: 2px dashed var(--canvas-text); border-radius: 8px; padding: 32px 48px; text-align: center; max-width: 480px; }
 .start-page.drop-hover .drop-zone { border-color: #ffb000; background: rgba(255, 176, 0, 0.1); }
 .hint { opacity: 0.7; }
@@ -79,3 +80,16 @@ canvas { position: absolute; inset: 0; touch-action: none; }
 .side-item.active { border-left-color: var(--accent); background: rgba(31, 111, 139, 0.15); }
 .side-glyph { font-size: 1.6em; line-height: 1; }
 .snap-options label { display: block; }
+.toolbar { align-items: center; position: relative; }
+.toolbar button { display: inline-flex; align-items: center; gap: 5px; }
+.toolbar .icon { display: inline-flex; }
+.toolbar .icon svg { width: 18px; height: 18px; }
+.toolbar button.active, .toolbar button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.toolbar-sep { width: 1px; align-self: stretch; margin: 2px 4px; background: var(--line); }
+.snap-split { display: flex; position: relative; }
+.snap-split > button:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.snap-split > button:nth-child(2) { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left-width: 0; padding: 3px 4px; }
+.snap-popover { position: absolute; top: 100%; left: 0; z-index: 20; margin-top: 2px; padding: 6px 10px; background: var(--bar); border: 1px solid var(--line); border-radius: 4px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); }
+.snap-popover[hidden] { display: none; }
+.snap-popover label { display: block; white-space: nowrap; }
+.snap-popover.snap-off label { opacity: 0.5; }

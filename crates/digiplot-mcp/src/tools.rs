@@ -1456,9 +1456,9 @@ impl DigiplotMcp {
     #[tool(
         description = "Add a marker to a dataset's Marker list by drawing a box (x, y = top-left \
                        corner, width, height, full-image pixels) round one symbol. The marker \
-                       goes at the centroid of the dataset-colour pixels in the box, else at the \
-                       box centre. If a listed marker already lies in the box, nothing is added \
-                       and `selected_marker` names it. One undo step.",
+                       goes at the centroid of the dataset-colour pixels in the box; a box with \
+                       none is refused. If a listed marker already lies in the box, nothing is \
+                       added and `selected_marker` names it. One undo step.",
         annotations(read_only_hint = false)
     )]
     fn add_marker(&self, Parameters(a): Parameters<AddMarkerArgs>) -> Result<String, String> {

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openPanel } from "./side";
 
 const FIXTURE = "e2e/fixtures/curve.png";
 
@@ -42,6 +43,7 @@ test("shows the Start page with its actions and no Recent Projects", async ({ pa
   await expect(page.getByRole("button", { name: "Open Project file…" })).toBeVisible();
   await expect(page.getByTestId("drop-zone")).toBeVisible();
   await expect(page.getByText(/recent/i)).toHaveCount(0);
+  await expect(page.getByTestId("build-date")).toHaveText(/^built 20\d\d-\d\d-\d\d \d\d:\d\d UTC$/);
 });
 
 test("upload opens the image on the canvas; wheel zooms; crop sets the Crop region", async ({ page }) => {
@@ -70,12 +72,14 @@ test("upload opens the image on the canvas; wheel zooms; crop sets the Crop regi
     .poll(() => page.evaluate(() => window.__digiplot.scene().view.zoom))
     .toBeGreaterThan(before);
 
-  await page.getByRole("button", { name: "Fit", exact: true }).click();
+  await openPanel(page, "figure");
+  await page.getByTestId("fit").click();
   await expect
     .poll(() => page.evaluate(() => window.__digiplot.scene().view.zoom))
     .toBeCloseTo(before, 3);
 
   expect(await page.evaluate(() => window.__digiplot.scene().crop)).toBeNull();
+  await openPanel(page, "figure");
   await page.getByTestId("mode-crop").click();
   await page.mouse.move(cx - 60, cy - 40);
   await page.mouse.down();
@@ -86,12 +90,19 @@ test("upload opens the image on the canvas; wheel zooms; crop sets the Crop regi
   expect(crop).not.toBeNull();
   expect(crop.width).toBeGreaterThan(10);
   expect(crop.height).toBeGreaterThan(10);
+
+  // Clear crop (in the Figure panel) is enabled with a crop, and removes it.
+  await expect(page.getByTestId("clear-crop")).toBeEnabled();
+  await page.getByTestId("clear-crop").click();
+  await expect(page.getByTestId("clear-crop")).toBeDisabled();
+  expect(await page.evaluate(() => window.__digiplot.scene().crop)).toBeNull();
 });
 
 test("a dirty tab arms beforeunload and asks before closing", async ({ page }) => {
   await ready(page);
   await page.getByTestId("image-input").setInputFiles(FIXTURE);
   await expectImageShown(page);
+  await openPanel(page, "figure");
   await page.getByTestId("mode-crop").click();
   const box = (await page.getByTestId("canvas").boundingBox())!;
   await page.mouse.move(box.x + box.width / 2 - 40, box.y + box.height / 2 - 30);
