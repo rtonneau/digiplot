@@ -85,6 +85,30 @@
         "ticket": "01-core-pick-colour-match",
         "commit": "6dc2401"
       }
+    },
+    {
+      "at": "2026-12-10T11:53:29.686Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-web-side-bar.md",
+        "03-implement/02-web-side-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-web-side-bar"
+      }
+    },
+    {
+      "at": "2026-12-10T11:58:10.116Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-web-side-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-web-side-bar",
+        "commit": "144b3dc"
+      }
     }
   ],
   "current_phase": "ship",
