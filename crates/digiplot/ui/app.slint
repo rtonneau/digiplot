@@ -10,7 +10,7 @@ import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, Line
 export { Palette }
 
 // What a primary (left-button) press on the canvas does.
-export enum Mode { navigate, crop, calibrate, pick, zone }
+export enum Mode { navigate, crop, calibrate, pick, zone, marker }
 
 // A rectangle in image pixels.
 export struct ImageRect {
@@ -27,6 +27,26 @@ export struct PointMarker {
     color: color,
     selected: bool,
     active: bool,
+}
+
+// A listed marker of a Dataset's Marker list drawn on the canvas, at image pixel (x, y): a small
+// square in the Dataset colour; `selected` is a row selected in the Markers table.
+export struct ListedMark {
+    x: float,
+    y: float,
+    color: color,
+    selected: bool,
+    active: bool,
+}
+
+// One row of the Markers table: index in the list (0-based), calibrated values as text, and
+// whether the detector found it (else it was boxed).
+export struct MarkerItem {
+    index: int,
+    x: string,
+    y: string,
+    detected: bool,
+    selected: bool,
 }
 
 // A Calibration cross at image pixel (x, y); `pending`: placed in the current run, waiting for Apply.
@@ -139,6 +159,35 @@ component PointMark inherits Rectangle {
         width: (root.m.active ? 9px : 7px) * root.k;
         height: self.width;
         border-radius: self.width / 2;
+        background: root.m.color;
+        border-width: 1px;
+        border-color: white;
+    }
+}
+
+// One listed marker as drawn on the canvas and in the Loupe: a small square in its Dataset's
+// colour, a selected one framed. Place it with x and y; its children are centred.
+component ListedSquare inherits Rectangle {
+    in property <ListedMark> m;
+    // Marker size factor (Settings); 1 is the base size.
+    in property <float> k: 1;
+    width: 24px * root.k;
+    height: 24px * root.k;
+    if root.m.selected: Rectangle {
+        width: 22px * root.k;
+        height: 22px * root.k;
+        border-width: 1px;
+        border-color: black;
+    }
+    if root.m.selected: Rectangle {
+        width: 20px * root.k;
+        height: 20px * root.k;
+        border-width: 3px * root.k;
+        border-color: Brand.highlight;
+    }
+    Rectangle {
+        width: (root.m.active ? 12px : 10px) * root.k;
+        height: self.width;
         background: root.m.color;
         border-width: 1px;
         border-color: white;
@@ -278,6 +327,7 @@ component ImageCanvas inherits Rectangle {
     in property <bool> rubber-visible;
     in property <ImageRect> rubber;
     in property <bool> panning;
+    in property <[ListedMark]> listed-markers;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
     // The Snap preview (Calibrate mode): where the next click, or the cross being dragged, would
@@ -435,6 +485,14 @@ component ImageCanvas inherits Rectangle {
         height: root.len(root.crop.height) + 2px;
         border-width: 2px;
         border-color: Brand.crop-outline;
+    }
+
+    // Listed markers (the Marker lists), under the Points.
+    for m in root.listed-markers: ListedSquare {
+        m: m;
+        k: root.marker-scale;
+        x: root.sx(m.x) - self.width / 2;
+        y: root.sy(m.y) - self.height / 2;
     }
 
     // Points, each in its Dataset's colour; the selected one ringed.
@@ -604,6 +662,12 @@ component ImageCanvas inherits Rectangle {
                 image-fit: fill;
                 image-rendering: root.loupe-zoom >= 3 ? pixelated : smooth;
             }
+        }
+        for m in root.listed-markers: ListedSquare {
+            m: m;
+            k: root.marker-scale;
+            x: root.lx(m.x) - self.width / 2;
+            y: root.ly(m.y) - self.height / 2;
         }
         for m in root.markers: PointMark {
             m: m;
@@ -930,6 +994,7 @@ export component AppWindow inherits Window {
     in property <string> zone-info;
     in property <bool> panning;
     in property <string> cursor-info;
+    in property <[ListedMark]> listed-markers;
     in property <[PointMarker]> markers;
     in property <[CalCross]> crosses;
     // The Snap preview (see ImageCanvas).
@@ -1022,7 +1087,19 @@ export component AppWindow inherits Window {
     in-out property <int> settings-trace-sampling;
     in-out property <bool> settings-trace-follow-hidden: true;
     in property <string> points-title;
+    // The "Clear points" button under the Points table: whether the active Dataset has Points to
+    // clear, and the question its confirmation asks.
+    in property <bool> can-clear-points;
+    in property <string> clear-points-question;
     in property <[PointItem]> points;
+    // The Markers table (Points | Markers toggle): shown instead of the Points table, its rows,
+    // title, the label of Add as Points (what it adds) and whether Add and Remove can act.
+    in property <bool> markers-view;
+    in property <string> markers-title;
+    in property <string> markers-add-text;
+    in property <bool> can-markers-add;
+    in property <bool> can-marker-remove;
+    in property <[MarkerItem]> marker-rows;
     in property <bool> has-selection;
 
     // Metadata panel: text fields, and combo box choices and indexes.
@@ -1103,6 +1180,13 @@ export component AppWindow inherits Window {
     callback brush-choose(index: int);
     callback brush-radius-set(value: float);
     callback clear-zones();
+    callback clear-points();
+    callback markers-view-set(on: bool);
+    callback marker-detect();
+    callback markers-add-points();
+    callback marker-remove();
+    // A click on a Markers table row (`ctrl`: toggle it in the selection).
+    callback marker-select(index: int, ctrl: bool);
     callback fit-view();
     callback canvas-resized();
     callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
@@ -1541,6 +1625,12 @@ export component AppWindow inherits Window {
                         enabled: root.has-project;
                         clicked => { root.set-mode(Mode.zone); canvas.take-focus(); }
                     }
+                    Button {
+                        text: "Marker";
+                        primary: root.mode == Mode.marker;
+                        enabled: root.has-project;
+                        clicked => { root.set-mode(Mode.marker); canvas.take-focus(); }
+                    }
                     Rectangle { width: 8px; }
                     Button {
                         text: "Clear crop";
@@ -1587,6 +1677,7 @@ export component AppWindow inherits Window {
                         brush-ring-size: root.brush-ring-size;
                         panning: root.panning;
                         markers: root.markers;
+                        listed-markers: root.listed-markers;
                         crosses: root.crosses;
                         snap-visible: root.snap-visible;
                         snap-x: root.snap-x;
@@ -2097,64 +2188,177 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         GroupBox {
-                                            title: root.points-title;
+                                            title: root.markers-view ? root.markers-title : root.points-title;
                                             vertical-stretch: 1;
                                             VerticalLayout {
                                                 spacing: 2px;
+                                                // Points | Markers: which table the panel shows.
                                                 HorizontalLayout {
-                                                    padding-left: 4px;
-                                                    spacing: 6px;
-                                                    Text {
-                                                        text: "#";
-                                                        width: 32px;
-                                                        color: Palette.foreground.transparentize(35%);
-                                                    }
-                                                    Text {
-                                                        text: "x";
+                                                    spacing: 4px;
+                                                    Button {
+                                                        text: "Points";
+                                                        primary: !root.markers-view;
                                                         horizontal-stretch: 1;
-                                                        color: Palette.foreground.transparentize(35%);
+                                                        clicked => { root.markers-view-set(false); canvas.take-focus(); }
                                                     }
-                                                    Text {
-                                                        text: "y";
+                                                    Button {
+                                                        text: "Markers";
+                                                        primary: root.markers-view;
                                                         horizontal-stretch: 1;
-                                                        color: Palette.foreground.transparentize(35%);
+                                                        enabled: root.has-dataset;
+                                                        clicked => { root.markers-view-set(true); canvas.take-focus(); }
                                                     }
                                                 }
-                                                ListView {
-                                                    min-height: 80px;
+                                                if !root.markers-view: VerticalLayout {
                                                     vertical-stretch: 1;
-                                                    for p in root.points: Rectangle {
-                                                        height: 22px;
-                                                        background: p.selected ? Brand.selection : transparent;
-                                                        HorizontalLayout {
-                                                            padding-left: 4px;
-                                                            spacing: 6px;
-                                                            Text {
-                                                                text: p.pick + 1;
-                                                                width: 32px;
-                                                                vertical-alignment: center;
-                                                                color: Palette.foreground.transparentize(35%);
-                                                            }
-                                                            Text {
-                                                                text: p.x;
-                                                                horizontal-stretch: 1;
-                                                                vertical-alignment: center;
-                                                            }
-                                                            Text {
-                                                                text: p.y;
-                                                                horizontal-stretch: 1;
-                                                                vertical-alignment: center;
-                                                            }
+                                                    spacing: 2px;
+                                                    HorizontalLayout {
+                                                        padding-left: 4px;
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: "#";
+                                                            width: 32px;
+                                                            color: Palette.foreground.transparentize(35%);
                                                         }
-                                                        TouchArea {
-                                                            clicked => { root.point-select(p.pick); canvas.take-focus(); }
+                                                        Text {
+                                                            text: "x";
+                                                            horizontal-stretch: 1;
+                                                            color: Palette.foreground.transparentize(35%);
+                                                        }
+                                                        Text {
+                                                            text: "y";
+                                                            horizontal-stretch: 1;
+                                                            color: Palette.foreground.transparentize(35%);
                                                         }
                                                     }
+                                                    ListView {
+                                                        min-height: 80px;
+                                                        vertical-stretch: 1;
+                                                        for p in root.points: Rectangle {
+                                                            height: 22px;
+                                                            background: p.selected ? Brand.selection : transparent;
+                                                            HorizontalLayout {
+                                                                padding-left: 4px;
+                                                                spacing: 6px;
+                                                                Text {
+                                                                    text: p.pick + 1;
+                                                                    width: 32px;
+                                                                    vertical-alignment: center;
+                                                                    color: Palette.foreground.transparentize(35%);
+                                                                }
+                                                                Text {
+                                                                    text: p.x;
+                                                                    horizontal-stretch: 1;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                                Text {
+                                                                    text: p.y;
+                                                                    horizontal-stretch: 1;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                            TouchArea {
+                                                                clicked => { root.point-select(p.pick); canvas.take-focus(); }
+                                                            }
+                                                        }
+                                                    }
+                                                    Button {
+                                                        text: "Delete selected Point";
+                                                        enabled: root.has-selection;
+                                                        clicked => { root.point-delete(); canvas.take-focus(); }
+                                                    }
+                                                    Button {
+                                                        text: "Clear points";
+                                                        enabled: root.can-clear-points;
+                                                        clicked => { clear-points-dialog.show(); }
                                                 }
-                                                Button {
-                                                    text: "Delete selected Point";
-                                                    enabled: root.has-selection;
-                                                    clicked => { root.point-delete(); canvas.take-focus(); }
+                                                if root.markers-view: VerticalLayout {
+                                                    vertical-stretch: 1;
+                                                    spacing: 2px;
+                                                    HorizontalLayout {
+                                                        padding-left: 4px;
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: "#";
+                                                            width: 32px;
+                                                            color: Palette.foreground.transparentize(35%);
+                                                        }
+                                                        Text {
+                                                            text: "x";
+                                                            horizontal-stretch: 1;
+                                                            color: Palette.foreground.transparentize(35%);
+                                                        }
+                                                        Text {
+                                                            text: "y";
+                                                            horizontal-stretch: 1;
+                                                            color: Palette.foreground.transparentize(35%);
+                                                        }
+                                                        Text {
+                                                            text: "from";
+                                                            width: 52px;
+                                                            color: Palette.foreground.transparentize(35%);
+                                                        }
+                                                    }
+                                                    ListView {
+                                                        min-height: 80px;
+                                                        vertical-stretch: 1;
+                                                        for m in root.marker-rows: Rectangle {
+                                                            height: 22px;
+                                                            background: m.selected ? Brand.selection : transparent;
+                                                            HorizontalLayout {
+                                                                padding-left: 4px;
+                                                                spacing: 6px;
+                                                                Text {
+                                                                    text: m.index + 1;
+                                                                    width: 32px;
+                                                                    vertical-alignment: center;
+                                                                    color: Palette.foreground.transparentize(35%);
+                                                                }
+                                                                Text {
+                                                                    text: m.x;
+                                                                    horizontal-stretch: 1;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                                Text {
+                                                                    text: m.y;
+                                                                    horizontal-stretch: 1;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                                Text {
+                                                                    text: m.detected ? "detected" : "boxed";
+                                                                    width: 52px;
+                                                                    vertical-alignment: center;
+                                                                    font-size: 11px;
+                                                                    color: Palette.foreground.transparentize(35%);
+                                                                }
+                                                            }
+                                                            // A click selects the row and pans to the marker; Ctrl+click toggles it.
+                                                            TouchArea {
+                                                                pointer-event(e) => {
+                                                                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                                                                        root.marker-select(m.index, e.modifiers.control);
+                                                                        canvas.take-focus();
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Button {
+                                                        text: "Detect";
+                                                        enabled: root.has-dataset;
+                                                        clicked => { root.marker-detect(); canvas.take-focus(); }
+                                                    }
+                                                    Button {
+                                                        text: root.markers-add-text;
+                                                        enabled: root.can-markers-add;
+                                                        clicked => { root.markers-add-points(); canvas.take-focus(); }
+                                                    }
+                                                    Button {
+                                                        text: "Remove";
+                                                        enabled: root.can-marker-remove;
+                                                        clicked => { root.marker-remove(); canvas.take-focus(); }
+                                                    }
+                                                }
                                                 }
                                             }
                                         }
@@ -2509,7 +2713,7 @@ export component AppWindow inherits Window {
         border-color: Brand.border;
         border-radius: 3px;
         snap-tip := Text {
-            text: "Snap on or off. Grid: Calibration only (lines and crossings of the plot). A Pick click snaps to a Marker symbol (Markers) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; Alt places freely";
+            text: "Snap on or off. Grid: Calibration only (lines and crossings of the plot). A Pick click snaps to a Marker symbol (Markers; the Marker list of a Dataset that has one) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; Alt places freely";
             font-size: 11px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -2640,6 +2844,49 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.figure-rename(root.rename-text);
                             rename-dialog.close();
+                            root.focus-canvas();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirm "Clear points": every Point of the active Dataset goes, one undo step.
+    clear-points-dialog := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - 380px) / 2;
+        y: 120px;
+        width: 380px;
+        Rectangle {
+            background: Brand.surface;
+            border-width: 1px;
+            border-color: Brand.border;
+            border-radius: 6px;
+            VerticalBox {
+                spacing: 8px;
+                Text {
+                    text: "Clear points";
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.clear-points-question;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    Button {
+                        text: "Cancel";
+                        clicked => { clear-points-dialog.close(); root.focus-canvas(); }
+                    }
+                    Button {
+                        text: "Delete";
+                        primary: true;
+                        clicked => {
+                            root.clear-points();
+                            clear-points-dialog.close();
                             root.focus-canvas();
                         }
                     }
@@ -2890,6 +3137,9 @@ export component AppWindow inherits Window {
                         checked <=> root.snap-markers;
                         toggled => { root.snap-option-set(2, self.checked); }
                     }
+                }
+                Hint {
+                    text: "Markers snaps onto a Dataset's Marker list when it has one, and detects Marker symbols live otherwise.";
                 }
                 CheckBox {
                     text: "Reopen last tabs at start";

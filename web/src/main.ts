@@ -26,6 +26,7 @@ const MODES: [string, string][] = [
   ["calibrate", "Calibrate"],
   ["pick", "Pick"],
   ["zone", "Zone"],
+  ["marker", "Marker"],
 ];
 
 function button(label: string, title: string, run: () => void, testid?: string): HTMLButtonElement {
@@ -258,12 +259,12 @@ async function start(): Promise<void> {
       view.invalidate();
     });
     snap.append(snapBox, " Snap");
-    snap.title = "Calibration clicks and cross drags snap to lines and crossings (Grid); a Pick click snaps to a Marker symbol (Markers) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; hold Alt to place freely";
+    snap.title = "Calibration clicks and cross drags snap to lines and crossings (Grid); a Pick click snaps to a Marker symbol (Markers; a marker of the Dataset's Marker list when it has one) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; hold Alt to place freely";
 
     const optionLabels: Record<keyof typeof snapOptionBoxes, [string, string, string]> = {
       snapGrid: ["Grid", "snap-grid", "Grid: Calibration only (snap to the lines and crossings of the plot)"],
       snapLines: ["Lines", "snap-lines", "Pick: snap to the centre line of a curve of the Dataset colour"],
-      snapMarkers: ["Markers", "snap-markers", "Pick: snap to the centre of a Marker symbol of the Dataset colour"],
+      snapMarkers: ["Markers", "snap-markers", "Pick: snap to the centre of a Marker symbol of the Dataset colour, or to a marker of its Marker list when the Dataset has one"],
     };
     const optionNodes: Record<string, HTMLElement> = {};
     for (const [key, box] of Object.entries(snapOptionBoxes) as [keyof typeof snapOptionBoxes, HTMLInputElement][]) {

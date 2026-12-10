@@ -11,18 +11,17 @@
 //! 2. **Colour.** A pixel matches when it passes the colour test Auto-trace uses (the metric and
 //!    tolerance of [`crate::trace::ColourMetric`], pixels composited over white). Other colours are
 //!    ignored, so the symbols and curve of other Datasets never take part.
-//! 3. **Holes.** Enclosed gaps of at most [`MAX_SYMBOL_SIZE`] pixels are filled, so an open
-//!    symbol (a ring, an outlined square or triangle) becomes a solid body like a filled one.
-//! 4. **Strokes.** A morphological opening with a [`STROKE_SIZE`] pixel square removes everything
-//!    thinner: the connecting line and the error bars. The body is then grown back by
-//!    [`REGROW`] pixels inside the filled mask, which restores the corners and apex the opening
-//!    rounded off.
-//! 5. **Symbols.** Each 8-connected blob of the result no larger than [`MAX_SYMBOL_SIZE`] in
-//!    width and height is a symbol; its centre is the centroid of its pixels. A symbol is a
-//!    candidate when the position is inside it or within the radius of its edge; the nearest
-//!    wins (ties to the lower position, so the result is deterministic). A blob cut by the edge
-//!    of the window (not of the image) is not a symbol.
-//! 6. **Curve.** With no symbol candidate, the matching pixel nearest to the position within the
+//! 3. **Symbols.** The shared Marker detector ([`crate::markers`], the one Auto-trace's `Markers`
+//!    uses too) runs on the window's mask: it closes outline gaps of up to 2 pixels (the light
+//!    stretches of an anti-aliased thin ring that the tolerance drops), fills the enclosed holes
+//!    so an open symbol becomes a solid body like a filled one, removes everything thinner than
+//!    [`crate::markers::STROKE_SIZE`] pixels (the connecting line, the error bars) and grows the body back by
+//!    two pixels. Each 8-connected blob no larger than [`MAX_SYMBOL_SIZE`] in width and height is
+//!    a symbol; its centre is the centroid of its pixels. A symbol is a candidate when the
+//!    position is inside it or within the radius of its edge; the nearest wins (ties to the lower
+//!    position, so the result is deterministic). A blob cut by the edge of the window (not of the
+//!    image) is not a symbol.
+//! 4. **Curve.** With no symbol candidate, the matching pixel nearest to the position within the
 //!    radius is the stroke. The stroke's centre across its thickness is found by moving a disc
 //!    of [`CURVE_DISC`] pixels onto the centroid of the matching pixels it holds; the principal
 //!    axis of those pixels is the stroke's direction, and the result is the point of that centre
@@ -38,11 +37,12 @@
 //! curve, so a click on its rim with only Lines on does not snap, while the connecting line
 //! beyond the body does.
 //!
-//! Known limits: a stroke of [`STROKE_SIZE`] pixels or more is taken for a symbol body (a thick
+//! Known limits: a stroke of [`crate::markers::STROKE_SIZE`] pixels or more is taken for a symbol body (a thick
 //! curve is then rejected only when longer than [`MAX_SYMBOL_SIZE`]); a symbol smaller than that
 //! is treated as a curve stroke and snaps to its centre as a speck; an open symbol whose outline
-//! has a gap (low tolerance, a cut-off edge) is not filled; two symbols of the same colour
-//! touching each other form one blob (the centre of the pair); a symbol cut by the image edge
+//! has a gap wider than 2 pixels (a low tolerance, a cut-off edge) is not filled; two symbols of
+//! the same colour touching each other, or less than 3 pixels apart, form one blob (the centre of
+//! the pair); a symbol cut by the image edge
 //! snaps to the centre of the visible part; the width of strokes beyond about twice
 //! [`CURVE_DISC`] is not centred exactly.
 //!
@@ -51,16 +51,10 @@
 
 use image::RgbaImage;
 
+use crate::markers::{Cuts, MAX_SYMBOL_SIZE, Symbol, find_symbols};
 use crate::snap::{MAX_RADIUS, SnapOptions};
 use crate::trace::{ColourMetric, Matcher};
 
-/// Largest Marker symbol, in pixels (width and height): a bigger blob is not a symbol, and the
-/// window reaches this far beyond the radius. Also the largest hole filled.
-pub const MAX_SYMBOL_SIZE: usize = 40;
-/// Side of the square that opens the mask: strokes thinner than this many pixels are removed.
-pub const STROKE_SIZE: usize = 5;
-/// Pixels a symbol body is grown back after the opening, inside the filled mask.
-const REGROW: usize = 2;
 /// Radius of the disc that follows a curve stroke, in pixels.
 const CURVE_DISC: f64 = 6.0;
 /// Steps the disc takes onto the centroid of the stroke.
@@ -175,7 +169,13 @@ pub fn snap_point(
     // Window coordinates of the position.
     let (px, py) = (x - win.x0 as f64, y - win.y0 as f64);
 
-    let symbols = find_symbols(&win, &mask);
+    let cuts = Cuts {
+        left: win.cut_left,
+        top: win.cut_top,
+        right: win.cut_right,
+        bottom: win.cut_bottom,
+    };
+    let symbols = find_symbols(&mask, win.w, win.h, cuts);
     if options.markers
         && let Some((sx, sy)) = nearest_symbol(&win, &symbols, px, py, r)
     {
@@ -223,83 +223,6 @@ fn distance_to_pixel(px: f64, py: f64, col: usize, row: usize) -> f64 {
     dx.hypot(dy)
 }
 
-/// A Marker symbol found in the window: the pixels of its body (window indices) and its centre
-/// (window coordinates).
-struct Symbol {
-    pixels: Vec<usize>,
-    centre: (f64, f64),
-}
-
-/// The Marker symbols of the window: the 8-connected blobs of the body (see the module doc) no
-/// larger than [`MAX_SYMBOL_SIZE`] and not cut by the edge of the window.
-fn find_symbols(win: &Window, mask: &[bool]) -> Vec<Symbol> {
-    let (w, h) = (win.w, win.h);
-    let filled = fill_holes(mask, w, h);
-    let eroded = erode(&filled, w, h, STROKE_SIZE / 2);
-    let mut body = dilate(&eroded, w, h, STROKE_SIZE / 2);
-    for _ in 0..REGROW {
-        body = dilate(&body, w, h, 1);
-        for (b, f) in body.iter_mut().zip(&filled) {
-            *b &= *f;
-        }
-    }
-
-    let mut seen = vec![false; w * h];
-    let mut symbols = Vec::new();
-    let mut stack = Vec::new();
-    for start in 0..w * h {
-        if !body[start] || seen[start] {
-            continue;
-        }
-        // One 8-connected blob.
-        let mut pixels = Vec::new();
-        seen[start] = true;
-        stack.push(start);
-        while let Some(i) = stack.pop() {
-            pixels.push(i);
-            let (c, rw) = ((i % w) as i64, (i / w) as i64);
-            for (dc, dr) in NEIGHBOURS_8 {
-                let (nc, nr) = (c + dc, rw + dr);
-                if nc < 0 || nr < 0 || nc >= w as i64 || nr >= h as i64 {
-                    continue;
-                }
-                let j = nr as usize * w + nc as usize;
-                if body[j] && !seen[j] {
-                    seen[j] = true;
-                    stack.push(j);
-                }
-            }
-        }
-        let (mut cmin, mut cmax, mut rmin, mut rmax) = (usize::MAX, 0, usize::MAX, 0);
-        let (mut sum_c, mut sum_r) = (0.0, 0.0);
-        for &i in &pixels {
-            let (c, rw) = (i % w, i / w);
-            cmin = cmin.min(c);
-            cmax = cmax.max(c);
-            rmin = rmin.min(rw);
-            rmax = rmax.max(rw);
-            sum_c += c as f64 + 0.5;
-            sum_r += rw as f64 + 0.5;
-        }
-        if cmax - cmin + 1 > MAX_SYMBOL_SIZE || rmax - rmin + 1 > MAX_SYMBOL_SIZE {
-            continue;
-        }
-        let cut = (win.cut_left && cmin == 0)
-            || (win.cut_top && rmin == 0)
-            || (win.cut_right && cmax == w - 1)
-            || (win.cut_bottom && rmax == h - 1);
-        if cut {
-            continue;
-        }
-        let n = pixels.len() as f64;
-        symbols.push(Symbol {
-            centre: (sum_c / n, sum_r / n),
-            pixels,
-        });
-    }
-    symbols
-}
-
 /// The centre (window coordinates) of the symbol nearest to the position within `r`.
 fn nearest_symbol(
     win: &Window,
@@ -330,118 +253,6 @@ fn nearest_symbol(
         }
     }
     best.map(|(_, centre)| centre)
-}
-
-const NEIGHBOURS_8: [(i64, i64); 8] = [
-    (-1, -1),
-    (0, -1),
-    (1, -1),
-    (-1, 0),
-    (1, 0),
-    (-1, 1),
-    (0, 1),
-    (1, 1),
-];
-
-/// Fill the enclosed gaps (4-connected background not touching the window's border) whose
-/// width and height are at most [`MAX_SYMBOL_SIZE`].
-fn fill_holes(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let mut out = mask.to_vec();
-    let mut seen = vec![false; w * h];
-    let mut stack = Vec::new();
-    for start in 0..w * h {
-        if mask[start] || seen[start] {
-            continue;
-        }
-        let mut pixels = Vec::new();
-        let mut border = false;
-        let (mut cmin, mut cmax, mut rmin, mut rmax) = (usize::MAX, 0, usize::MAX, 0);
-        seen[start] = true;
-        stack.push(start);
-        while let Some(i) = stack.pop() {
-            pixels.push(i);
-            let (c, r) = (i % w, i / w);
-            border |= c == 0 || r == 0 || c == w - 1 || r == h - 1;
-            cmin = cmin.min(c);
-            cmax = cmax.max(c);
-            rmin = rmin.min(r);
-            rmax = rmax.max(r);
-            let mut visit = |j: usize| {
-                if !mask[j] && !seen[j] {
-                    seen[j] = true;
-                    stack.push(j);
-                }
-            };
-            if c > 0 {
-                visit(i - 1);
-            }
-            if c + 1 < w {
-                visit(i + 1);
-            }
-            if r > 0 {
-                visit(i - w);
-            }
-            if r + 1 < h {
-                visit(i + w);
-            }
-        }
-        if !border && cmax - cmin < MAX_SYMBOL_SIZE && rmax - rmin < MAX_SYMBOL_SIZE {
-            for i in pixels {
-                out[i] = true;
-            }
-        }
-    }
-    out
-}
-
-/// Square erosion of half-width `half`; outside the window counts as empty.
-fn erode(mask: &[bool], w: usize, h: usize, half: usize) -> Vec<bool> {
-    let rows = window_filter(mask, w, h, half, true, true);
-    window_filter(&rows, w, h, half, true, false)
-}
-
-/// Square dilation of half-width `half`.
-fn dilate(mask: &[bool], w: usize, h: usize, half: usize) -> Vec<bool> {
-    let rows = window_filter(mask, w, h, half, false, true);
-    window_filter(&rows, w, h, half, false, false)
-}
-
-/// One separable pass over rows (`horizontal`) or columns: `all` of the `2 * half + 1` pixels
-/// (erosion, outside is empty) or `any` of them (dilation).
-fn window_filter(
-    mask: &[bool],
-    w: usize,
-    h: usize,
-    half: usize,
-    all: bool,
-    horizontal: bool,
-) -> Vec<bool> {
-    let (lines, len) = if horizontal { (h, w) } else { (w, h) };
-    let at = |line: usize, k: usize| {
-        if horizontal {
-            line * w + k
-        } else {
-            k * w + line
-        }
-    };
-    let mut out = vec![false; w * h];
-    let mut prefix = vec![0usize; len + 1];
-    for line in 0..lines {
-        for k in 0..len {
-            prefix[k + 1] = prefix[k] + usize::from(mask[at(line, k)]);
-        }
-        for k in 0..len {
-            let lo = k.saturating_sub(half);
-            let hi = (k + half + 1).min(len);
-            let count = prefix[hi] - prefix[lo];
-            out[at(line, k)] = if all {
-                k >= half && k + half < len && count == 2 * half + 1
-            } else {
-                count > 0
-            };
-        }
-    }
-    out
 }
 
 /// The point (window coordinates) of the centre line of the stroke nearest to the position.
@@ -973,5 +784,85 @@ mod tests {
         assert_near(s, 150.0, 50.0, 0.3);
         let s = snap_with(&img, 100.0, 55.0, 3.0, BOTH);
         assert_eq!(s.kind, PointSnapKind::MarkerSymbol);
+    }
+
+    /// Markers on, at the tolerance the thin-ring tests use.
+    fn snap_ring(img: &RgbaImage, x: f64, y: f64, r: f64, options: SnapOptions) -> PointSnap {
+        snap_point(
+            img,
+            x,
+            y,
+            r,
+            crate::markers::test_ring::BLUE,
+            ColourMetric::DeltaE,
+            15.0,
+            options,
+        )
+    }
+
+    #[test]
+    fn a_thin_anti_aliased_open_ring_snaps_at_delta_e_15() {
+        use crate::markers::test_ring::thin_ring;
+        let mut img = blank(60, 40);
+        thin_ring(&mut img, 30.5, 20.5);
+        // Inside, on the rim and just outside the ring, with Markers alone and with both.
+        for options in [MARKERS, BOTH] {
+            for (x, y) in [
+                (30.5, 20.5),
+                (28.0, 22.5),
+                (34.5, 20.5),
+                (30.5, 16.0),
+                (36.0, 20.5),
+            ] {
+                let s = snap_ring(&img, x, y, 4.0, options);
+                assert_eq!(s.kind, PointSnapKind::MarkerSymbol, "at ({x}, {y})");
+                assert_near(s, 30.5, 20.5, 0.5);
+            }
+        }
+        // A larger tolerance still gives the same centre.
+        let s = snap_point(
+            &img,
+            30.5,
+            20.5,
+            4.0,
+            crate::markers::test_ring::BLUE,
+            ColourMetric::DeltaE,
+            30.0,
+            MARKERS,
+        );
+        assert_eq!(s.kind, PointSnapKind::MarkerSymbol);
+        assert_near(s, 30.5, 20.5, 0.5);
+    }
+
+    #[test]
+    fn two_thin_rings_with_outlines_3_pixels_apart_are_two_symbols() {
+        use crate::markers::test_ring::{BLUE, thin_ring};
+        let mut img = blank(80, 40);
+        thin_ring(&mut img, 20.5, 20.5);
+        thin_ring(&mut img, 32.5, 20.5);
+        // The premise: on the middle row three pixels that do not match lie between the rings.
+        let matcher = Matcher::new(BLUE, ColourMetric::DeltaE, 15.0);
+        let row: Vec<bool> = (0..80)
+            .map(|x| matcher.matches_pixel(img.get_pixel(x, 20).0))
+            .collect();
+        let last_of_first = (0..26).rev().find(|&x| row[x]).unwrap();
+        let first_of_second = (26..40).find(|&x| row[x]).unwrap();
+        assert_eq!(first_of_second - last_of_first - 1, 3, "{row:?}");
+
+        for (x, y, centre) in [
+            (20.5, 20.5, 20.5),
+            (24.5, 20.5, 20.5),
+            (17.0, 23.0, 20.5),
+            (32.5, 20.5, 32.5),
+            (28.5, 20.5, 32.5),
+            (35.0, 17.0, 32.5),
+        ] {
+            let s = snap_ring(&img, x, y, 3.0, MARKERS);
+            assert_eq!(s.kind, PointSnapKind::MarkerSymbol, "at ({x}, {y})");
+            assert_near(s, centre, 20.5, 0.5);
+        }
+        let region = (0, 0, 80, 40);
+        let found = crate::markers::find_markers(&img, region, BLUE, ColourMetric::DeltaE, 15.0);
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 }

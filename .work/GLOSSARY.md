@@ -60,12 +60,16 @@ Moving a Calibration click (or a dragged Calibration cross), or in Pick mode a c
 _Avoid_: magnet, auto-place, tick snap (the narrower axis-only snap it replaces)
 
 **Snap option**:
-One of the three targets the Snap may use, each turned on separately under it: Grid (horizontal and vertical lines of any colour and their crossings: Calibration only, default on), Lines (centre line of a curve stroke of the active Dataset colour, skipping Marker symbol outlines: Points only, default off), Markers (centre of a Marker symbol of the Dataset colour: Points only, default on); for a Point, Markers is tried first, then Lines.
+One of the three targets the Snap may use, each turned on separately under it: Grid (horizontal and vertical lines of any colour and their crossings: Calibration only, default on), Lines (centre line of a curve stroke of the active Dataset colour, skipping Marker symbol outlines: Points only, default off), Markers (centre of a Marker symbol of the Dataset colour, taken from the Dataset's Marker list when it has one: Points only, default on); for a Point, Markers is tried first, then Lines.
 _Avoid_: snap mode, snap target, snap filter
 
 **Marker symbol**:
 One small shape drawn in the figure to mark a data value (a dot, circle, square, triangle, filled or open), possibly crossed by a connecting line or error bars; what a Point is placed on, never the Point itself.
 _Avoid_: marker (alone), symbol, glyph
+
+**Marker list**:
+A Dataset's reviewed list of the Marker symbols of its colour, saved in the Project: the detected ones (rebuilt by Detect), the boxed ones (added by drawing a box in Marker mode), and the removed positions that Detect must not bring back; when present, it is what Snap's Markers option snaps onto (ADR 0013).
+_Avoid_: detections, marker table, symbol list
 
 **Export folder**:
 The folder last chosen in a tab by Export all… or Export to…, which Open export folder opens; Export JSON, CSV and Overlay always write into the Figure's own folder instead.

@@ -1,0 +1,279 @@
+{
+  "session_id": "2026-12-10__marker-list-clear-dataset",
+  "feature_name": "marker-list-clear-dataset",
+  "scratch_dir": ".scratch/tests/2026-12-10__marker-list-clear-dataset",
+  "created_at": "2026-12-10T08:34:59.263Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T08:34:59.263Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T08:45:02.067Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T08:45:02.187Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T08:49:05.224Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-10T08:49:05.523Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/marker-list-clear-points",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-10T08:49:05.566Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-shared-marker-detector.md",
+        "02-plan/tickets/02-clear-points.md",
+        "02-plan/tickets/03-marker-list-model-ops.md",
+        "02-plan/tickets/04-marker-snap-and-mode.md",
+        "02-plan/tickets/05-marker-list-mcp.md",
+        "02-plan/tickets/06-desktop-marker-list.md",
+        "02-plan/tickets/07-web-marker-list.md"
+      ],
+      "detail": {
+        "tickets": 7
+      }
+    },
+    {
+      "at": "2026-12-10T08:49:12.228Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-shared-marker-detector.md",
+        "03-implement/01-shared-marker-detector/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-shared-marker-detector"
+      }
+    },
+    {
+      "at": "2026-12-10T09:06:27.492Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-shared-marker-detector/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-shared-marker-detector",
+        "commit": "25685b5"
+      }
+    },
+    {
+      "at": "2026-12-10T09:06:36.757Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-clear-points.md",
+        "03-implement/02-clear-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-clear-points"
+      }
+    },
+    {
+      "at": "2026-12-10T09:21:41.495Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-clear-points/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-clear-points",
+        "commit": "21f91fa"
+      }
+    },
+    {
+      "at": "2026-12-10T09:21:51.569Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-marker-list-model-ops.md",
+        "03-implement/03-marker-list-model-ops/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-marker-list-model-ops"
+      }
+    },
+    {
+      "at": "2026-12-10T09:37:03.910Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-marker-list-model-ops/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-marker-list-model-ops",
+        "commit": "5745ec3"
+      }
+    },
+    {
+      "at": "2026-12-10T09:37:28.590Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-marker-snap-and-mode.md",
+        "03-implement/04-marker-snap-and-mode/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-marker-snap-and-mode"
+      }
+    },
+    {
+      "at": "2026-12-10T09:47:19.393Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-marker-snap-and-mode/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-marker-snap-and-mode",
+        "commit": "27caa92"
+      }
+    },
+    {
+      "at": "2026-12-10T09:47:27.656Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-marker-list-mcp.md",
+        "03-implement/05-marker-list-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-marker-list-mcp"
+      }
+    },
+    {
+      "at": "2026-12-10T09:58:06.276Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-marker-list-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-marker-list-mcp",
+        "commit": "acd25e6"
+      }
+    },
+    {
+      "at": "2026-12-10T09:58:15.660Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-desktop-marker-list.md",
+        "03-implement/06-desktop-marker-list/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-desktop-marker-list"
+      }
+    },
+    {
+      "at": "2026-12-10T10:16:18.372Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-desktop-marker-list/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-desktop-marker-list",
+        "commit": "03d21c7"
+      }
+    },
+    {
+      "at": "2026-12-10T10:22:12.383Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/07-web-marker-list.md",
+        "03-implement/07-web-marker-list/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-web-marker-list"
+      }
+    },
+    {
+      "at": "2026-12-10T10:42:44.790Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/07-web-marker-list/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "07-web-marker-list",
+        "commit": "ef02856"
+      }
+    },
+    {
+      "at": "2026-12-10T10:43:07.429Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-10T10:43:21.614Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/17"
+      }
+    },
+    {
+      "at": "2026-12-10T10:43:14.559Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "current_phase": "finished",
+  "git": {
+    "branch": "feat/marker-list-clear-points",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-10T08:49:05.523Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/17"
+  },
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-10__marker-list-clear-dataset.md",
+    "written_at": "2026-12-10T10:43:07.394Z"
+  },
+  "finished_at": "2026-12-10T10:43:14.559Z"
+}
