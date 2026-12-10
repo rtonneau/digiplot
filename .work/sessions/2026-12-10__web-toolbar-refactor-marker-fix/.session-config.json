@@ -1,0 +1,77 @@
+{
+  "session_id": "2026-12-10__web-toolbar-refactor-marker-fix",
+  "feature_name": "web-toolbar-refactor-marker-fix",
+  "scratch_dir": ".scratch/tests/2026-12-10__web-toolbar-refactor-marker-fix",
+  "created_at": "2026-12-10T13:32:55.985Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T13:32:55.985Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T13:47:01.047Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T13:47:01.310Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T13:50:30.685Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-10T13:50:31.144Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/icon-toolbar-figure-panel",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-10T13:50:31.186Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-marker-box-needs-colour.md",
+        "02-plan/tickets/02-zone-drag-modifiers.md",
+        "02-plan/tickets/03-figure-side-panel.md",
+        "02-plan/tickets/04-web-icon-toolbar.md",
+        "02-plan/tickets/05-desktop-icon-toolbar.md",
+        "02-plan/tickets/06-web-build-date.md"
+      ],
+      "detail": {
+        "tickets": 6
+      }
+    }
+  ],
+  "start_commit": "c95c7805f21597c37a0e92834cb4e240dcddc778",
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/icon-toolbar-figure-panel",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-10T13:50:31.144Z",
+    "pr_url": null
+  }
+}
