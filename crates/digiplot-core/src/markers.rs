@@ -80,20 +80,10 @@ pub fn find_markers(
     metric: ColourMetric,
     tolerance: f64,
 ) -> Vec<Marker> {
-    let (rx, ry, rw, rh) = region;
-    let x1 = rx.saturating_add(rw).min(image.width());
-    let y1 = ry.saturating_add(rh).min(image.height());
-    if x1 <= rx || y1 <= ry {
+    let (rx, ry) = (region.0, region.1);
+    let Some((mask, w, h)) = region_mask(image, region, colour, metric, tolerance) else {
         return Vec::new();
-    }
-    let (w, h) = ((x1 - rx) as usize, (y1 - ry) as usize);
-    let matcher = Matcher::new(colour, metric, tolerance);
-    let mut mask = Vec::with_capacity(w * h);
-    for y in ry..y1 {
-        for x in rx..x1 {
-            mask.push(matcher.matches_pixel(image.get_pixel(x, y).0));
-        }
-    }
+    };
     let mut markers: Vec<Marker> = find_symbols(&mask, w, h, Cuts::default())
         .into_iter()
         .map(|s| Marker {
@@ -104,6 +94,62 @@ pub fn find_markers(
         .collect();
     markers.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
     markers
+}
+
+/// The mask (row by row) of the pixels of `region` (clipped to `image`) that pass the colour
+/// test, with its width and height; `None` when the clipped region is empty.
+fn region_mask(
+    image: &RgbaImage,
+    region: (u32, u32, u32, u32),
+    colour: [u8; 3],
+    metric: ColourMetric,
+    tolerance: f64,
+) -> Option<(Vec<bool>, usize, usize)> {
+    let (rx, ry, rw, rh) = region;
+    let x1 = rx.saturating_add(rw).min(image.width());
+    let y1 = ry.saturating_add(rh).min(image.height());
+    if x1 <= rx || y1 <= ry {
+        return None;
+    }
+    let (w, h) = ((x1 - rx) as usize, (y1 - ry) as usize);
+    let matcher = Matcher::new(colour, metric, tolerance);
+    let mut mask = Vec::with_capacity(w * h);
+    for y in ry..y1 {
+        for x in rx..x1 {
+            mask.push(matcher.matches_pixel(image.get_pixel(x, y).0));
+        }
+    }
+    Some((mask, w, h))
+}
+
+/// The centre of the `colour` pixels inside the pixel rectangle `region` (`x`, `y`, `width`,
+/// `height`; clipped to `image`): the centroid of the mask with its outline gaps closed and its
+/// enclosed holes filled (steps 1 and 2 of the module doc), so an open ring is centred on its
+/// middle like a filled dot. This is where a boxed marker is put; unlike [`find_markers`] it
+/// opens nothing, so a line through the box counts with the symbol. `None` when no pixel of the
+/// region passes the colour test. Coordinates are those of the full image.
+pub fn boxed_centroid(
+    image: &RgbaImage,
+    region: (u32, u32, u32, u32),
+    colour: [u8; 3],
+    metric: ColourMetric,
+    tolerance: f64,
+) -> Option<(f64, f64)> {
+    let (mask, w, h) = region_mask(image, region, colour, metric, tolerance)?;
+    if !mask.iter().any(|&m| m) {
+        return None;
+    }
+    let filled = close_and_fill(&mask, w, h);
+    let (mut sum_c, mut sum_r, mut n) = (0.0, 0.0, 0.0);
+    for i in (0..filled.len()).filter(|&i| filled[i]) {
+        sum_c += (i % w) as f64 + 0.5;
+        sum_r += (i / w) as f64 + 0.5;
+        n += 1.0;
+    }
+    Some((
+        sum_c / n + f64::from(region.0),
+        sum_r / n + f64::from(region.1),
+    ))
 }
 
 /// The Marker symbols of a `w` by `h` mask (row by row): the 8-connected blobs of the body (see

@@ -7,9 +7,9 @@
 //! source image (y down); `value`s are data values. [`ProjectState`] is the matching read side: a
 //! serialisable summary of one Figure.
 //!
-//! Most Operations need only the Figure. `auto_trace` also reads the source image, which the
-//! History does not hold: give it to [`apply_with_image`]; [`apply`] refuses `auto_trace` with a
-//! readable error.
+//! Most Operations need only the Figure. `auto_trace`, `detect_markers` and `add_marker` also
+//! read the source image, which the History does not hold: give it to [`apply_with_image`];
+//! [`apply`] refuses them with a readable error.
 //!
 //! ```json
 //! {"op": "set_calibration",
@@ -25,7 +25,19 @@
 //!  "shape": {"kind": "rect", "x": 100, "y": 120, "width": 300, "height": 200}}
 //! {"op": "clear_zones", "dataset": "OH"}
 //! {"op": "clear_points", "dataset": "OH"}
+//! {"op": "detect_markers", "dataset": "OH"}
+//! {"op": "add_marker", "dataset": "OH", "x": 300, "y": 220, "width": 24, "height": 24}
+//! {"op": "remove_marker", "dataset": "OH", "index": 3}
+//! {"op": "markers_to_points", "dataset": "OH"}
+//! {"op": "markers_to_points", "dataset": "OH", "indices": [0, 2]}
 //! ```
+//!
+//! A Dataset's Marker list (ADR 0013) is changed by `detect_markers` (rebuilds the detected
+//! markers, keeps the boxed ones, skips detections near a removed position; needs the image),
+//! `add_marker` (a box, `x` and `y` its top-left corner in pixels; needs the image) and
+//! `remove_marker`; `markers_to_points` turns listed markers into Points. A marker is addressed
+//! by its index in [`crate::MarkerList::listed`] (the detected ones, then the boxed ones), as
+//! [`ProjectState`] shows the list.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -38,11 +50,12 @@ use crate::calibration::{
 };
 use crate::colours::{format_hex, parse_hex};
 use crate::history::History;
+use crate::markers::boxed_centroid;
 use crate::metadata::{MetaField, Metadata, format_snap_x, set_field};
 use crate::project::{
-    CropRegion, Figure, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
+    CropRegion, Figure, MarkerList, Point, Project, ProjectError, ZoneMode, ZoneShape, ZoneStamp,
 };
-use crate::trace::{ColourMetric, LineSampling, TraceError, TraceKind};
+use crate::trace::{ColourMetric, LineSampling, TraceError, TraceKind, detect_markers_in_area};
 use crate::trace_job::{TraceIdentity, TraceJob};
 
 /// A Dataset, by its index (as in [`ProjectState`]) or by its exact name.
@@ -386,6 +399,41 @@ pub enum Operation {
     ClearZones {
         dataset: DatasetRef,
     },
+    /// Rebuild the detected markers of a Dataset's Marker list (needs [`apply_with_image`]) with
+    /// the shared Marker detector, over the search area Auto-trace uses (Crop region, plot
+    /// frame, Trace zones), by the Dataset's colour, metric and tolerance. The list is created
+    /// if the Dataset has none. Boxed markers are kept; a detection within a symbol size of a
+    /// removed position (or of a boxed marker) is left out. One undo step.
+    DetectMarkers {
+        dataset: DatasetRef,
+    },
+    /// Add a boxed marker to a Dataset's Marker list (needs [`apply_with_image`]): `x`, `y` is
+    /// the top-left corner of the box and `width`, `height` its size, in pixels. The marker goes
+    /// at the centroid of the Dataset-colour pixels in the box, holes filled, else at the box's
+    /// centre. If a listed marker already lies inside the box, nothing is added and the outcome's
+    /// `selected_marker` names it (the nearest to the box's centre if several). One undo step.
+    AddMarker {
+        dataset: DatasetRef,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    /// Remove the listed marker at `index` (detected ones first, then boxed ones) from a
+    /// Dataset's Marker list; a detected one's position is recorded as removed, so a re-Detect
+    /// does not bring it back. One undo step.
+    RemoveMarker {
+        dataset: DatasetRef,
+        index: usize,
+    },
+    /// Add Points at the listed markers `indices` of a Dataset (all of them when `indices` is
+    /// left out), in that order, skipping any marker with a Point within 2 pixels already. One
+    /// undo step.
+    MarkersToPoints {
+        dataset: DatasetRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indices: Option<Vec<usize>>,
+    },
 }
 
 /// What an applied Operation did, for the agent to read.
@@ -402,6 +450,15 @@ pub struct OpOutcome {
     /// Indices (in the Dataset) of the Points an `add_points` or `auto_trace` created.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub new_points: Vec<usize>,
+    /// Index (in the Marker list, see [`crate::MarkerList::listed`]) of the marker an
+    /// `add_marker` added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_marker: Option<usize>,
+    /// Index of the listed marker an `add_marker` found inside its box and so selected instead of
+    /// adding one (no change, no undo step). Which marker is selected in a window is the
+    /// window's state, not the Project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_marker: Option<usize>,
 }
 
 /// Why an Operation was refused; the History is unchanged. The text is meant to be read by an
@@ -429,6 +486,18 @@ pub enum OpError {
     NothingToClear {
         dataset: String,
     },
+    /// An Operation on a Dataset's Marker list that has none (`remove_marker`,
+    /// `markers_to_points`).
+    NoMarkerList {
+        dataset: String,
+    },
+    NoSuchMarker {
+        dataset: String,
+        marker: usize,
+        count: usize,
+    },
+    /// `add_marker` with a box that is not finite, or has no positive width and height.
+    BadBox(String),
     /// `set_metadata` with no fields.
     NoFields,
     /// `set_trace_settings` with neither metric nor tolerance.
@@ -491,6 +560,23 @@ impl fmt::Display for OpError {
             },
             Self::NoPoints => f.write_str("add_points needs at least one point"),
             Self::NothingToClear { dataset } => write!(f, "Dataset {dataset} has no Points"),
+            Self::NoMarkerList { dataset } => write!(
+                f,
+                "dataset `{dataset}` has no marker list; use detect_markers or add_marker first"
+            ),
+            Self::NoSuchMarker {
+                dataset,
+                marker,
+                count,
+            } => match count {
+                0 => write!(f, "dataset `{dataset}` lists no markers, so no marker {marker}"),
+                n => write!(
+                    f,
+                    "dataset `{dataset}` lists {n} markers (indices 0 to {}), so no marker {marker}",
+                    n - 1
+                ),
+            },
+            Self::BadBox(what) => write!(f, "add_marker: {what}"),
             Self::NoFields => f.write_str("set_metadata needs at least one field"),
             Self::NoTraceSettings => f.write_str(
                 "set_trace_settings needs a metric (`delta_e` or `rgb`), a tolerance, or both",
@@ -500,7 +586,7 @@ impl fmt::Display for OpError {
                 write!(f, "metadata field `{}`: {message}", field_name(*field))
             }
             Self::NoImage => f.write_str(
-                "auto_trace needs the source image, and none is loaded here; open the project together with its image",
+                "auto_trace, detect_markers and add_marker need the source image, and none is loaded here; open the project together with its image",
             ),
             Self::DatasetNotEmpty { dataset, points } => write!(
                 f,
@@ -547,7 +633,7 @@ pub fn apply(history: &mut History, figure: usize, op: Operation) -> Result<OpOu
 }
 
 /// Like [`apply`], with the Figure's loaded source image for the Operations that read it
-/// (`auto_trace`; the others ignore it). With `None`, `auto_trace` is refused with
+/// (`auto_trace`, `detect_markers`, `add_marker`; the others ignore it). With `None`, they are refused with
 /// [`OpError::NoImage`].
 pub fn apply_with_image(
     history: &mut History,
@@ -1007,7 +1093,247 @@ fn run(p: &mut Figure, op: Operation, image: Option<&RgbaImage>) -> Result<OpOut
                 ),
             ))
         }
+        Operation::DetectMarkers { dataset } => detect_markers(p, &dataset, image),
+        Operation::AddMarker {
+            dataset,
+            x,
+            y,
+            width,
+            height,
+        } => add_marker(p, &dataset, (x, y, width, height), image),
+        Operation::RemoveMarker { dataset, index } => remove_marker(p, &dataset, index),
+        Operation::MarkersToPoints { dataset, indices } => {
+            markers_to_points(p, &dataset, indices.as_deref())
+        }
     }
+}
+
+/// Two listed or picked positions this close (pixels) are the same place for
+/// `markers_to_points`.
+const SAME_POINT: f64 = 2.0;
+
+fn distance(a: Point, b: Point) -> f64 {
+    (a.px - b.px).hypot(a.py - b.py)
+}
+
+/// The diameter of a circle of `area` pixels: "a symbol size" for a symbol of that area.
+fn symbol_size(area: usize) -> f64 {
+    (4.0 * area as f64 / std::f64::consts::PI).sqrt()
+}
+
+fn detect_markers(
+    p: &mut Figure,
+    dataset: &DatasetRef,
+    image: Option<&RgbaImage>,
+) -> Result<OpOutcome, OpError> {
+    let index = resolve(p, dataset)?;
+    let image = image.ok_or(OpError::NoImage)?;
+    let (metric, tolerance) = p.datasets[index].trace_settings(None, None);
+    let found = detect_markers_in_area(
+        image,
+        p,
+        p.colour_of(index),
+        (metric, tolerance),
+        &p.datasets[index].zones,
+    )?;
+    let d = &mut p.datasets[index];
+    let list = d.markers.get_or_insert_with(MarkerList::default);
+    let mut detected = Vec::with_capacity(found.len());
+    let mut skipped = 0;
+    for m in &found {
+        let at = Point { px: m.x, py: m.y };
+        let size = symbol_size(m.area);
+        // A removed position stays removed; a boxed marker already stands for this symbol.
+        if list
+            .removed
+            .iter()
+            .chain(&list.boxed)
+            .any(|&other| distance(at, other) <= size)
+        {
+            skipped += 1;
+        } else {
+            detected.push(at);
+        }
+    }
+    let message = format!(
+        "dataset {index} `{}`: detected {} markers (colour metric {}, tolerance {tolerance}); kept {} boxed, left out {skipped} near a removed or boxed marker",
+        d.name,
+        detected.len(),
+        metric.name(),
+        list.boxed.len()
+    );
+    list.detected = detected;
+    Ok(on_dataset(index, message))
+}
+
+fn add_marker(
+    p: &mut Figure,
+    dataset: &DatasetRef,
+    (x, y, width, height): (f64, f64, f64, f64),
+    image: Option<&RgbaImage>,
+) -> Result<OpOutcome, OpError> {
+    let index = resolve(p, dataset)?;
+    if ![x, y, width, height].iter().all(|n| n.is_finite()) {
+        return Err(OpError::BadBox(
+            "the box needs a finite x, y, width and height".to_string(),
+        ));
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Err(OpError::BadBox(
+            "the box needs a positive width and height".to_string(),
+        ));
+    }
+    let image = image.ok_or(OpError::NoImage)?;
+    let name = p.datasets[index].name.clone();
+    let centre = Point {
+        px: x + width / 2.0,
+        py: y + height / 2.0,
+    };
+    // A listed marker inside the box is selected instead of adding another.
+    let inside = |m: &Point| m.px >= x && m.px <= x + width && m.py >= y && m.py <= y + height;
+    if let Some(list) = &p.datasets[index].markers {
+        let nearest = list
+            .listed()
+            .enumerate()
+            .filter(|(_, m)| inside(m))
+            .min_by(|a, b| distance(a.1, centre).total_cmp(&distance(b.1, centre)));
+        if let Some((marker, _)) = nearest {
+            let mut outcome = on_dataset(
+                index,
+                format!(
+                    "dataset {index} `{name}`: marker {marker} is inside the box, so it is selected and none is added"
+                ),
+            );
+            outcome.selected_marker = Some(marker);
+            return Ok(outcome);
+        }
+    }
+    let (metric, tolerance) = p.datasets[index].trace_settings(None, None);
+    // The pixels whose centre is inside the box.
+    let span = |lo: f64, len: f64, max: u32| {
+        let start = (lo - 0.5).ceil().max(0.0) as u32;
+        let end = (((lo + len - 0.5).floor() + 1.0).max(0.0) as u32).min(max);
+        (start, end.saturating_sub(start))
+    };
+    let (rx, rw) = span(x, width, image.width());
+    let (ry, rh) = span(y, height, image.height());
+    let found = boxed_centroid(
+        image,
+        (rx, ry, rw, rh),
+        p.colour_of(index),
+        metric,
+        tolerance,
+    );
+    let at = found.map_or(centre, |(px, py)| Point { px, py });
+    let list = p.datasets[index]
+        .markers
+        .get_or_insert_with(MarkerList::default);
+    list.boxed.push(at);
+    let marker = list.len() - 1;
+    let how = if found.is_some() {
+        "at the centre of its colour pixels"
+    } else {
+        "at the centre of the box (no pixel of the dataset colour in it)"
+    };
+    let mut outcome = on_dataset(
+        index,
+        format!(
+            "dataset {index} `{name}`: added boxed marker {marker} at ({}, {}), {how}",
+            at.px, at.py
+        ),
+    );
+    outcome.new_marker = Some(marker);
+    Ok(outcome)
+}
+
+fn remove_marker(
+    p: &mut Figure,
+    dataset: &DatasetRef,
+    marker: usize,
+) -> Result<OpOutcome, OpError> {
+    let index = resolve(p, dataset)?;
+    let d = &mut p.datasets[index];
+    let Some(list) = d.markers.as_mut() else {
+        return Err(OpError::NoMarkerList {
+            dataset: d.name.clone(),
+        });
+    };
+    if marker >= list.len() {
+        return Err(OpError::NoSuchMarker {
+            dataset: d.name.clone(),
+            marker,
+            count: list.len(),
+        });
+    }
+    let (at, note) = if marker < list.detected.len() {
+        let at = list.detected.remove(marker);
+        list.removed.push(at);
+        (at, "a re-detect will not bring it back")
+    } else {
+        (
+            list.boxed.remove(marker - list.detected.len()),
+            "it was a boxed marker",
+        )
+    };
+    Ok(on_dataset(
+        index,
+        format!(
+            "dataset {index} `{}`: removed marker {marker} at ({}, {}); {note}; later markers moved down one index",
+            d.name, at.px, at.py
+        ),
+    ))
+}
+
+fn markers_to_points(
+    p: &mut Figure,
+    dataset: &DatasetRef,
+    indices: Option<&[usize]>,
+) -> Result<OpOutcome, OpError> {
+    let index = resolve(p, dataset)?;
+    let d = &p.datasets[index];
+    let Some(list) = d.markers.as_ref() else {
+        return Err(OpError::NoMarkerList {
+            dataset: d.name.clone(),
+        });
+    };
+    let listed: Vec<Point> = list.listed().collect();
+    let wanted: Vec<usize> = match indices {
+        Some(indices) => indices.to_vec(),
+        None => (0..listed.len()).collect(),
+    };
+    if let Some(&marker) = wanted.iter().find(|&&i| i >= listed.len()) {
+        return Err(OpError::NoSuchMarker {
+            dataset: d.name.clone(),
+            marker,
+            count: listed.len(),
+        });
+    }
+    let mut new_points = Vec::new();
+    let mut skipped = 0;
+    for &i in &wanted {
+        let at = listed[i];
+        if p.datasets[index]
+            .points
+            .iter()
+            .any(|&point| distance(point, at) <= SAME_POINT)
+        {
+            skipped += 1;
+        } else {
+            new_points.push(p.add_point(index, at.px, at.py)?);
+        }
+    }
+    let d = &p.datasets[index];
+    let mut outcome = on_dataset(
+        index,
+        format!(
+            "dataset {index} `{}`: added {} points at listed markers, skipped {skipped} that already have a point within {SAME_POINT} px; it now has {} points",
+            d.name,
+            new_points.len(),
+            d.points.len()
+        ),
+    );
+    outcome.new_points = new_points;
+    Ok(outcome)
 }
 
 /// A shape in a few words, for a message.
@@ -1176,6 +1502,10 @@ pub struct DatasetState {
     /// region).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub zone_stamps: usize,
+    /// The Dataset's Marker list (ADR 0013), absent until a Detect or a box makes one. A marker's
+    /// index, as `remove_marker` and `markers_to_points` take it, counts `detected` then `boxed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markers: Option<MarkerList>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -1228,6 +1558,7 @@ impl ProjectState {
                     })
                     .collect(),
                 zone_stamps: d.zones.len(),
+                markers: d.markers.clone(),
             })
             .collect();
         Ok(Self {
@@ -3147,5 +3478,533 @@ mod tests {
             (state.figure, state.figure_slug.as_str(), state.figure_count),
             (1, "fig-b", 2)
         );
+    }
+
+    // ---- Marker list (ADR 0013) ----
+
+    const RED: image::Rgba<u8> = image::Rgba([230, 25, 75, 255]);
+
+    /// A white 400 x 500 image with a 7 pixel red square centred on each of `centres` (so its
+    /// marker centre is at the centre pixel plus 0.5).
+    fn square_markers(centres: &[(i32, i32)]) -> RgbaImage {
+        let mut img = RgbaImage::from_pixel(400, 500, image::Rgba([255, 255, 255, 255]));
+        for &(cx, cy) in centres {
+            for dy in -3i32..=3 {
+                for dx in -3i32..=3 {
+                    img.put_pixel((cx + dx) as u32, (cy + dy) as u32, RED);
+                }
+            }
+        }
+        img
+    }
+
+    fn with_image(h: &mut History, image: &RgbaImage, value: serde_json::Value) -> OpOutcome {
+        apply_with_image(h, 0, op(value), Some(image)).unwrap()
+    }
+
+    /// Like `one_step`, for an Operation that reads the image.
+    fn one_step_with_image(
+        h: &mut History,
+        image: &RgbaImage,
+        value: serde_json::Value,
+    ) -> OpOutcome {
+        let before = h.project().clone();
+        let steps = depth(h);
+        let outcome = with_image(h, image, value);
+        assert!(outcome.changed, "{outcome:?}");
+        assert_ne!(*h.project(), before);
+        assert_eq!(depth(h), steps + 1, "exactly one undo step");
+        let after = h.project().clone();
+        assert!(h.undo());
+        assert_eq!(*h.project(), before);
+        assert!(h.redo());
+        assert_eq!(*h.project(), after);
+        outcome
+    }
+
+    fn list(h: &History) -> MarkerList {
+        h.project().figures[0].datasets[0]
+            .markers
+            .clone()
+            .expect("the Dataset has a marker list")
+    }
+
+    fn at(list: &[Point]) -> Vec<(f64, f64)> {
+        list.iter().map(|p| (p.px, p.py)).collect()
+    }
+
+    const THREE: [(i32, i32); 3] = [(150, 350), (200, 300), (250, 250)];
+
+    #[test]
+    fn marker_operations_have_their_documented_json() {
+        for value in [
+            json!({"op": "detect_markers", "dataset": "OH"}),
+            json!({"op": "add_marker", "dataset": 0, "x": 300.0, "y": 220.0, "width": 24.0, "height": 24.0}),
+            json!({"op": "remove_marker", "dataset": 0, "index": 3}),
+            json!({"op": "markers_to_points", "dataset": "OH"}),
+            json!({"op": "markers_to_points", "dataset": "OH", "indices": [0, 2]}),
+        ] {
+            let parsed: Operation = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn detect_markers_lists_the_symbols_in_one_undo_step() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        assert!(h.project().figures[0].datasets[0].markers.is_none());
+        let o = one_step_with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        assert_eq!(o.dataset, Some(0));
+        let l = list(&h);
+        assert_eq!(
+            at(&l.detected),
+            vec![(250.5, 250.5), (200.5, 300.5), (150.5, 350.5)],
+            "top to bottom"
+        );
+        assert!(l.boxed.is_empty() && l.removed.is_empty());
+        assert!(h.project().figures[0].datasets[0].points.is_empty());
+    }
+
+    /// A Dataset of the ring's blue, at the tolerance of 15 the thin ring needs gap closing for.
+    fn with_blue_dataset() -> History {
+        let mut h = with_dataset();
+        run_json(
+            &mut h,
+            json!({"op": "recolour_dataset", "dataset": 0, "colour": "#1817fc"}),
+        );
+        run_json(
+            &mut h,
+            json!({"op": "set_trace_settings", "dataset": 0, "metric": "delta_e", "tolerance": 15}),
+        );
+        h
+    }
+
+    #[test]
+    fn detect_markers_finds_a_thin_ring_at_a_tolerance_of_15() {
+        use crate::markers::test_ring::thin_ring;
+        let mut img = RgbaImage::from_pixel(400, 500, image::Rgba([255, 255, 255, 255]));
+        thin_ring(&mut img, 200.5, 300.5);
+        let mut h = with_blue_dataset();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let l = list(&h);
+        assert_eq!(l.detected.len(), 1, "{l:?}");
+        assert!((l.detected[0].px - 200.5).abs() < 0.5 && (l.detected[0].py - 300.5).abs() < 0.5);
+    }
+
+    #[test]
+    fn detect_markers_searches_the_auto_trace_area() {
+        let img = square_markers(&THREE);
+        // The Crop region leaves out the lowest-left symbol.
+        let mut h = with_dataset();
+        run_json(
+            &mut h,
+            json!({"op": "set_crop", "x": 180, "y": 200, "width": 200, "height": 200}),
+        );
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        assert_eq!(at(&list(&h).detected), vec![(250.5, 250.5), (200.5, 300.5)]);
+
+        // An exclude zone leaves one out, an include zone limits the search to what it covers.
+        let mut h = with_dataset();
+        run_json(
+            &mut h,
+            json!({"op": "add_zone", "dataset": 0, "mode": "exclude",
+                "shape": {"kind": "rect", "x": 140, "y": 340, "width": 20, "height": 20}}),
+        );
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        assert_eq!(list(&h).detected.len(), 2);
+        let mut h = with_dataset();
+        run_json(
+            &mut h,
+            json!({"op": "add_zone", "dataset": 0, "mode": "include",
+                "shape": {"kind": "circle", "cx": 200, "cy": 300, "radius": 20}}),
+        );
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        assert_eq!(at(&list(&h).detected), vec![(200.5, 300.5)]);
+    }
+
+    #[test]
+    fn a_re_detect_keeps_a_boxed_marker_and_does_not_bring_back_a_removed_one() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        // Remove the middle one (index 1 in top-to-bottom order is (200.5, 300.5)).
+        run_json(
+            &mut h,
+            json!({"op": "remove_marker", "dataset": 0, "index": 1}),
+        );
+        // Box an empty spot: it has no pixel of the colour, so it lands at the box centre.
+        with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 90, "y": 90, "width": 20, "height": 10}),
+        );
+        let before = list(&h);
+        assert_eq!(at(&before.detected), vec![(250.5, 250.5), (150.5, 350.5)]);
+        assert_eq!(at(&before.boxed), vec![(100.0, 95.0)]);
+        assert_eq!(at(&before.removed), vec![(200.5, 300.5)]);
+
+        // The image gains a fourth symbol; a re-Detect is one undo step.
+        let more = square_markers(&[(150, 350), (200, 300), (250, 250), (300, 150)]);
+        one_step_with_image(&mut h, &more, json!({"op": "detect_markers", "dataset": 0}));
+        let after = list(&h);
+        assert_eq!(
+            at(&after.detected),
+            vec![(300.5, 150.5), (250.5, 250.5), (150.5, 350.5)],
+            "the removed symbol is not back, the new one is there"
+        );
+        assert_eq!(after.boxed, before.boxed, "boxed markers are kept");
+        assert_eq!(after.removed, before.removed);
+
+        // Detecting on the same image again changes nothing, so records no undo step.
+        let steps = depth(&h);
+        let o = with_image(&mut h, &more, json!({"op": "detect_markers", "dataset": 0}));
+        assert!(!o.changed && depth(&h) == steps, "{o:?}");
+    }
+
+    #[test]
+    fn a_detection_on_a_boxed_marker_is_not_listed_twice() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        // A box round the middle symbol, before any Detect.
+        let o = with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 190, "y": 290, "width": 20, "height": 20}),
+        );
+        assert_eq!(o.new_marker, Some(0));
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let l = list(&h);
+        assert_eq!(l.boxed.len(), 1);
+        assert_eq!(l.detected.len(), 2, "{l:?}");
+    }
+
+    #[test]
+    fn detect_markers_refusals_leave_the_history_alone() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        let e = refused(&mut h, op(json!({"op": "detect_markers", "dataset": 0})));
+        assert_eq!(e, OpError::NoImage);
+        let before = h.clone();
+        let e = apply_with_image(
+            &mut h,
+            0,
+            op(json!({"op": "detect_markers", "dataset": 3})),
+            Some(&img),
+        )
+        .unwrap_err();
+        assert!(matches!(e, OpError::NoSuchDataset { .. }), "{e}");
+        assert_eq!(h, before);
+
+        h.edit_figure(0, |f| {
+            f.datasets[0].tolerance = Some(-1.0);
+            Ok::<_, ProjectError>(())
+        })
+        .unwrap();
+        let before = h.clone();
+        let e = apply_with_image(
+            &mut h,
+            0,
+            op(json!({"op": "detect_markers", "dataset": 0})),
+            Some(&img),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, OpError::Trace(TraceError::BadTolerance { .. })),
+            "{e}"
+        );
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn add_marker_centres_on_the_dataset_colour_pixels_of_the_box() {
+        let img = square_markers(&[(200, 300)]);
+        let mut h = with_dataset();
+        // The box is off-centre round the symbol: the marker is on the symbol, not the box centre.
+        let o = one_step_with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 185, "y": 285, "width": 30, "height": 30}),
+        );
+        assert_eq!((o.new_marker, o.selected_marker), (Some(0), None));
+        assert_eq!(at(&list(&h).boxed), vec![(200.5, 300.5)]);
+        assert!(list(&h).detected.is_empty());
+    }
+
+    #[test]
+    fn add_marker_fills_the_holes_of_an_open_symbol() {
+        use crate::markers::test_ring::thin_ring;
+        let mut img = RgbaImage::from_pixel(400, 500, image::Rgba([255, 255, 255, 255]));
+        thin_ring(&mut img, 200.5, 300.5);
+        let mut h = with_blue_dataset();
+        // A box that is lopsided round the ring: the ring's own middle, not the box's.
+        with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 190, "y": 290, "width": 24, "height": 24}),
+        );
+        let b = list(&h).boxed[0];
+        assert!(
+            (b.px - 200.5).abs() < 0.5 && (b.py - 300.5).abs() < 0.5,
+            "{b:?}"
+        );
+    }
+
+    #[test]
+    fn add_marker_without_a_match_lands_on_the_box_centre() {
+        let img = square_markers(&[]);
+        let mut h = with_dataset();
+        let o = one_step_with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 10, "y": 20, "width": 30, "height": 40}),
+        );
+        assert!(o.message.contains("centre of the box"), "{}", o.message);
+        assert_eq!(at(&list(&h).boxed), vec![(25.0, 40.0)]);
+    }
+
+    #[test]
+    fn add_marker_over_a_listed_marker_selects_it_and_adds_nothing() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let steps = depth(&h);
+        let before = h.project().clone();
+        // A box over the middle one (detected index 1) and nothing else.
+        let o = with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 190, "y": 290, "width": 20, "height": 20}),
+        );
+        assert_eq!((o.selected_marker, o.new_marker), (Some(1), None));
+        assert!(!o.changed);
+        assert_eq!(*h.project(), before, "nothing was added");
+        assert_eq!(depth(&h), steps, "no undo step");
+
+        // With all three inside, the one nearest the box centre is named.
+        let o = with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 140, "y": 240, "width": 120, "height": 120}),
+        );
+        assert_eq!(o.selected_marker, Some(1), "nearest the centre (200, 300)");
+
+        // A boxed marker is indexed after the detected ones, and is selected the same way.
+        let o = with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 20, "y": 20, "width": 10, "height": 10}),
+        );
+        assert_eq!(o.new_marker, Some(3));
+        let o = with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 18, "y": 18, "width": 14, "height": 14}),
+        );
+        assert_eq!(o.selected_marker, Some(3));
+    }
+
+    #[test]
+    fn add_marker_refusals_leave_the_history_alone() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        let before = h.clone();
+        let boxed = |w: f64, hh: f64| {
+            op(
+                json!({"op": "add_marker", "dataset": 0, "x": 10, "y": 10, "width": w, "height": hh}),
+            )
+        };
+        assert_eq!(refused(&mut h, boxed(10.0, 10.0)), OpError::NoImage);
+        for (w, hh) in [(0.0, 10.0), (10.0, -1.0)] {
+            let e = apply_with_image(&mut h, 0, boxed(w, hh), Some(&img)).unwrap_err();
+            assert!(matches!(e, OpError::BadBox(_)), "{e}");
+        }
+        let nan = Operation::AddMarker {
+            dataset: 0.into(),
+            x: f64::NAN,
+            y: 0.0,
+            width: 5.0,
+            height: 5.0,
+        };
+        let e = apply_with_image(&mut h, 0, nan, Some(&img)).unwrap_err();
+        assert!(matches!(e, OpError::BadBox(_)), "{e}");
+        assert_eq!(h, before);
+    }
+
+    #[test]
+    fn remove_marker_records_a_detected_position_but_not_a_boxed_one() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        with_image(
+            &mut h,
+            &img,
+            json!({"op": "add_marker", "dataset": 0, "x": 20, "y": 20, "width": 10, "height": 10}),
+        );
+        assert_eq!(list(&h).len(), 4);
+
+        let o = one_step(
+            &mut h,
+            op(json!({"op": "remove_marker", "dataset": 0, "index": 0})),
+        );
+        assert_eq!(o.dataset, Some(0));
+        let l = list(&h);
+        assert_eq!(at(&l.detected), vec![(200.5, 300.5), (150.5, 350.5)]);
+        assert_eq!(at(&l.removed), vec![(250.5, 250.5)]);
+        assert_eq!(at(&l.boxed), vec![(25.0, 25.0)]);
+
+        // Index 2 is now the boxed marker: it is gone, and nothing more is recorded as removed.
+        one_step(
+            &mut h,
+            op(json!({"op": "remove_marker", "dataset": 0, "index": 2})),
+        );
+        let l = list(&h);
+        assert!(l.boxed.is_empty());
+        assert_eq!(l.removed.len(), 1);
+        assert_eq!(l.len(), 2);
+    }
+
+    #[test]
+    fn remove_marker_refusals_leave_the_history_alone() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        let e = refused(
+            &mut h,
+            op(json!({"op": "remove_marker", "dataset": 0, "index": 0})),
+        );
+        assert!(matches!(e, OpError::NoMarkerList { .. }), "{e}");
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let e = refused(
+            &mut h,
+            op(json!({"op": "remove_marker", "dataset": 0, "index": 3})),
+        );
+        assert!(matches!(e, OpError::NoSuchMarker { count: 3, .. }), "{e}");
+        assert!(e.to_string().contains("0 to 2"), "{e}");
+        let e = refused(
+            &mut h,
+            op(json!({"op": "remove_marker", "dataset": 9, "index": 0})),
+        );
+        assert!(matches!(e, OpError::NoSuchDataset { .. }), "{e}");
+    }
+
+    #[test]
+    fn markers_to_points_adds_all_or_the_chosen_markers_in_one_undo_step() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let o = one_step(&mut h, op(json!({"op": "markers_to_points", "dataset": 0})));
+        assert_eq!(o.new_points, vec![0, 1, 2]);
+        let points = &h.project().figures[0].datasets[0].points;
+        assert_eq!(
+            at(points),
+            vec![(250.5, 250.5), (200.5, 300.5), (150.5, 350.5)]
+        );
+
+        let mut h = with_dataset();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let o = one_step(
+            &mut h,
+            op(json!({"op": "markers_to_points", "dataset": 0, "indices": [2, 0]})),
+        );
+        assert_eq!(o.new_points, vec![0, 1]);
+        assert_eq!(
+            at(&h.project().figures[0].datasets[0].points),
+            vec![(150.5, 350.5), (250.5, 250.5)],
+            "in the order given"
+        );
+    }
+
+    #[test]
+    fn markers_to_points_skips_a_marker_with_a_point_within_2_px() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        // One point 2 px from the first marker (250.5, 250.5), one 3 px from the second.
+        run_json(
+            &mut h,
+            json!({"op": "add_points", "dataset": 0,
+                "points": [{"px": 252.5, "py": 250.5}, {"px": 203.5, "py": 300.5}]}),
+        );
+        let o = one_step(&mut h, op(json!({"op": "markers_to_points", "dataset": 0})));
+        assert_eq!(o.new_points, vec![2, 3], "{}", o.message);
+        let points = &h.project().figures[0].datasets[0].points;
+        assert_eq!(points.len(), 4);
+        assert_eq!(
+            at(&points[2..]),
+            vec![(200.5, 300.5), (150.5, 350.5)],
+            "the marker 2 px from a point is skipped, the one 3 px from a point is not"
+        );
+
+        // Run again: every marker now has a point, so nothing changes and no step is recorded.
+        let steps = depth(&h);
+        let o = run_json(&mut h, json!({"op": "markers_to_points", "dataset": 0}));
+        assert!(!o.changed && o.new_points.is_empty(), "{o:?}");
+        assert_eq!(depth(&h), steps);
+    }
+
+    #[test]
+    fn markers_to_points_refusals_leave_the_history_alone() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        let e = refused(&mut h, op(json!({"op": "markers_to_points", "dataset": 0})));
+        assert!(matches!(e, OpError::NoMarkerList { .. }), "{e}");
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let e = refused(
+            &mut h,
+            op(json!({"op": "markers_to_points", "dataset": 0, "indices": [0, 3]})),
+        );
+        assert!(matches!(e, OpError::NoSuchMarker { marker: 3, .. }), "{e}");
+    }
+
+    #[test]
+    fn the_read_side_shows_each_datasets_marker_list() {
+        let img = square_markers(&THREE);
+        let mut h = with_dataset();
+        let state = serde_json::to_value(ProjectState::of(&h, 0).unwrap()).unwrap();
+        assert!(state["datasets"][0].get("markers").is_none(), "{state}");
+
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        run_json(
+            &mut h,
+            json!({"op": "remove_marker", "dataset": 0, "index": 0}),
+        );
+        let state = ProjectState::of(&h, 0).unwrap();
+        assert_eq!(state.datasets[0].markers, Some(list(&h)));
+        let json = serde_json::to_value(&state).unwrap();
+        let shown = &json["datasets"][0]["markers"];
+        assert_eq!(shown["detected"].as_array().unwrap().len(), 2);
+        assert_eq!(shown["removed"][0]["px"], 250.5);
+        assert_eq!(shown["boxed"], json!([]));
+    }
+
+    /// Detect on an image of about 900 x 700 with about 20 rings, timed. Run in release mode:
+    /// `cargo test --release -p digiplot-core detect_markers_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, to run in release mode"]
+    fn detect_markers_timing() {
+        use crate::markers::test_ring::thin_ring;
+        let mut img = RgbaImage::from_pixel(900, 700, image::Rgba([255, 255, 255, 255]));
+        let mut centres = Vec::new();
+        for i in 0..20 {
+            let (cx, cy) = (60.5 + 40.0 * f64::from(i), 600.5 - 25.0 * f64::from(i));
+            thin_ring(&mut img, cx, cy);
+            centres.push((cx, cy));
+        }
+        // A connecting line of the same colour through them, as in a real plot.
+        for i in 0..19 {
+            let (a, b) = (centres[i], centres[i + 1]);
+            for t in 0..=100 {
+                let f = f64::from(t) / 100.0;
+                let (x, y) = (a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1));
+                img.put_pixel(x as u32, y as u32, image::Rgba([24, 23, 252, 255]));
+            }
+        }
+        let mut h = with_blue_dataset();
+        let start = std::time::Instant::now();
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let elapsed = start.elapsed();
+        let found = list(&h).detected.len();
+        println!("DETECT_TIMING 900x700, 20 rings: {elapsed:?} ({found} markers found)");
+        assert_eq!(found, 20);
     }
 }

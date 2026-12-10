@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 use crate::axes::detect_axes;
 use crate::calibration::{AxisScale, CalibrationError};
 use crate::colours::format_hex;
-use crate::markers::{Cuts, find_symbols};
+use crate::markers::{Cuts, Marker, find_symbols};
 use crate::project::{CropRegion, Figure, Point, ZoneMode, ZoneShape, ZoneStamp};
 
 /// Default tolerance of [`ColourMetric::Rgb`]: Euclidean distance in RGB, 0 to about 441.
@@ -527,6 +527,46 @@ pub fn auto_trace_covered(
         TraceKind::Line => trace_line(&grid, figure, n, sampling, &covering)?.ok_or_else(nothing),
         TraceKind::Markers => trace_markers(&grid).ok_or_else(nothing),
     }
+}
+
+/// The Marker symbols of `colour` in the search area Auto-trace uses for `figure` (its Crop
+/// region inside the detected plot frame, clear of the axis lines, limited by the Dataset's Trace
+/// `zones`), found with the shared Marker detector ([`crate::markers`]) and the colour test
+/// `(metric, tolerance)`. This is what `detect_markers` lists: unlike Auto-trace's Markers it
+/// keeps every symbol, whatever its size, for the user to review. Ordered top to bottom, then
+/// left to right; an empty list when none is found.
+pub fn detect_markers_in_area(
+    image: &RgbaImage,
+    figure: &Figure,
+    colour: [u8; 3],
+    (metric, tolerance): (ColourMetric, f64),
+    zones: &[ZoneStamp],
+) -> Result<Vec<Marker>, TraceError> {
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(TraceError::BadTolerance { metric, tolerance });
+    }
+    let bounds = search_bounds(image, figure.crop)?;
+    let mask = (!zones.is_empty())
+        .then(|| rasterise_zones(zones, figure.crop, image.width(), image.height()));
+    let grid = Grid::new(
+        image,
+        bounds,
+        Matcher::new(colour, metric, tolerance),
+        &[],
+        mask.as_ref(),
+    )
+    .ok_or(TraceError::NoRoom)?;
+    let hits: Vec<bool> = grid.matched.iter().map(|&m| m == TARGET).collect();
+    let mut markers: Vec<Marker> = find_symbols(&hits, grid.w, grid.h, Cuts::default())
+        .into_iter()
+        .map(|s| Marker {
+            x: s.centre.0 + grid.x0 as f64,
+            y: s.centre.1 + grid.y0 as f64,
+            area: s.pixels.len(),
+        })
+        .collect();
+    markers.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    Ok(markers)
 }
 
 /// What the Trace zones say about one pixel.

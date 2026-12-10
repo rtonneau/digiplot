@@ -616,6 +616,26 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_list_round_trips_through_the_project_file_zip() {
+        use crate::{MarkerList, Point};
+        let (mut project, mut bytes) = Project::from_image_bytes("fig", &tiny_png()).unwrap();
+        let d = project.figures[0].add_dataset("OH").unwrap();
+        let pt = |px, py| Point { px, py };
+        let list = MarkerList {
+            detected: vec![pt(1.5, 2.5)],
+            boxed: vec![pt(2.0, 1.0)],
+            removed: vec![pt(0.5, 0.5)],
+        };
+        project.figures[0].datasets[d].markers = Some(list);
+        let fresh = project.to_bytes().unwrap();
+        bytes.project_json = fresh.project_json;
+        // The Datasets are in each Figure's `figure.json`; the image copy stays as it is.
+        bytes.files.extend(fresh.files);
+        let read = ProjectBytes::from_zip(&bytes.to_zip("fig").unwrap()).unwrap();
+        assert_eq!(read.open().unwrap(), project);
+    }
+
+    #[test]
     fn a_project_made_in_memory_round_trips_through_a_zip() {
         let (project, mut bytes) = Project::from_image_bytes("fig", &tiny_png()).unwrap();
         let again = project.to_bytes().unwrap();
