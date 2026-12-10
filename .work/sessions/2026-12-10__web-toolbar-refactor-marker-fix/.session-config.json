@@ -64,6 +64,30 @@
       "detail": {
         "tickets": 6
       }
+    },
+    {
+      "at": "2026-12-10T13:50:40.289Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-marker-box-needs-colour.md",
+        "03-implement/01-marker-box-needs-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-marker-box-needs-colour"
+      }
+    },
+    {
+      "at": "2026-12-10T14:02:04.963Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-marker-box-needs-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-marker-box-needs-colour",
+        "commit": "f2af969"
+      }
     }
   ],
   "start_commit": "c95c7805f21597c37a0e92834cb4e240dcddc778",
@@ -73,5 +97,6 @@
     "base_branch": "main",
     "branch_created_at": "2026-12-10T13:50:31.144Z",
     "pr_url": null
-  }
+  },
+  "ship_mode": "delegate"
 }
