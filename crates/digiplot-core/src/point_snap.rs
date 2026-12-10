@@ -31,6 +31,13 @@
 //! A symbol wins over a curve when both are within the radius; with neither the position is
 //! unchanged ([`PointSnapKind::None`]).
 //!
+//! The Snap options pick which of the two are tried ([`SnapOptions::markers`] for symbols,
+//! [`SnapOptions::lines`] for the curve; Grid is not read here, see [`crate::snap`]). With Lines
+//! on, the pixels of every detected symbol body (the filled body grown by [`REGROW`]) are left
+//! out of the curve search, whether or not Markers is on: the outline of an open circle is not a
+//! curve, so a click on its rim with only Lines on does not snap, while the connecting line
+//! beyond the body does.
+//!
 //! Known limits: a stroke of [`STROKE_SIZE`] pixels or more is taken for a symbol body (a thick
 //! curve is then rejected only when longer than [`MAX_SYMBOL_SIZE`]); a symbol smaller than that
 //! is treated as a curve stroke and snaps to its centre as a speck; an open symbol whose outline
@@ -44,7 +51,7 @@
 
 use image::RgbaImage;
 
-use crate::snap::MAX_RADIUS;
+use crate::snap::{MAX_RADIUS, SnapOptions};
 use crate::trace::{ColourMetric, Matcher};
 
 /// Largest Marker symbol, in pixels (width and height): a bigger blob is not a symbol, and the
@@ -70,6 +77,12 @@ pub enum PointSnapKind {
     MarkerSymbol,
     /// The centre line of a curve stroke.
     Curve,
+    /// A vertical line of the Grid: only x changed.
+    Vertical,
+    /// A horizontal line of the Grid: only y changed.
+    Horizontal,
+    /// A vertical and a horizontal line of the Grid crossing: both changed.
+    Crossing,
 }
 
 /// The result of [`snap_point`]: the position, snapped or not, and what it snapped to.
@@ -84,20 +97,23 @@ pub struct PointSnap {
 }
 
 impl PointSnap {
-    /// Whether the position moved onto a symbol or a curve.
+    /// Whether the position moved onto a symbol, a curve or a Grid line.
     pub fn snapped(&self) -> bool {
         self.kind != PointSnapKind::None
     }
 }
 
 /// Snap the pixel position (`x`, `y`) of `image` onto the centre of the Marker symbol of
-/// `colour` within `radius` pixels, or else onto the centre line of the nearest stroke of that
-/// colour; see the module doc. `metric` and `tolerance` are Auto-trace's colour test.
+/// `colour` within `radius` pixels (when `options.markers` is on), or else onto the centre line
+/// of the nearest stroke of that colour (when `options.lines` is on); see the module doc.
+/// `metric` and `tolerance` are Auto-trace's colour test. `options.grid` is not read.
 ///
-/// With nothing near, a position outside the image by more than `radius`, a NaN or infinite
-/// position, or a radius that is zero, negative or NaN, the result is the position unchanged
+/// With Markers and Lines both off, with nothing near, with a position outside the image by more
+/// than `radius`, a NaN or infinite position, or a radius that is zero, negative or NaN, the
+/// result is the position unchanged
 /// ([`PointSnapKind::None`]). A radius over [`MAX_RADIUS`] is cut to it. A tolerance that is
 /// negative or NaN matches nothing; a huge one matches everything and finds no symbol.
+#[allow(clippy::too_many_arguments)]
 pub fn snap_point(
     image: &RgbaImage,
     x: f64,
@@ -106,13 +122,14 @@ pub fn snap_point(
     colour: [u8; 3],
     metric: ColourMetric,
     tolerance: f64,
+    options: SnapOptions,
 ) -> PointSnap {
     let unchanged = PointSnap {
         x,
         y,
         kind: PointSnapKind::None,
     };
-    if !(x.is_finite() && y.is_finite() && radius > 0.0) {
+    if !(options.markers || options.lines) || !(x.is_finite() && y.is_finite() && radius > 0.0) {
         return unchanged;
     }
     let r = radius.min(MAX_RADIUS);
@@ -158,19 +175,31 @@ pub fn snap_point(
     // Window coordinates of the position.
     let (px, py) = (x - win.x0 as f64, y - win.y0 as f64);
 
-    if let Some((sx, sy)) = nearest_symbol(&win, &mask, px, py, r) {
+    let symbols = find_symbols(&win, &mask);
+    if options.markers
+        && let Some((sx, sy)) = nearest_symbol(&win, &symbols, px, py, r)
+    {
         return PointSnap {
             x: sx + win.x0 as f64,
             y: sy + win.y0 as f64,
             kind: PointSnapKind::MarkerSymbol,
         };
     }
-    if let Some((sx, sy)) = curve_centre(&win, &mask, px, py, r) {
-        return PointSnap {
-            x: sx + win.x0 as f64,
-            y: sy + win.y0 as f64,
-            kind: PointSnapKind::Curve,
-        };
+    if options.lines {
+        // The symbols' own pixels (an outline, the body) are not a curve.
+        let mut curve = mask;
+        for symbol in &symbols {
+            for &i in &symbol.pixels {
+                curve[i] = false;
+            }
+        }
+        if let Some((sx, sy)) = curve_centre(&win, &curve, px, py, r) {
+            return PointSnap {
+                x: sx + win.x0 as f64,
+                y: sy + win.y0 as f64,
+                kind: PointSnapKind::Curve,
+            };
+        }
     }
     unchanged
 }
@@ -194,8 +223,16 @@ fn distance_to_pixel(px: f64, py: f64, col: usize, row: usize) -> f64 {
     dx.hypot(dy)
 }
 
-/// The centre (window coordinates) of the symbol nearest to the position within `r`.
-fn nearest_symbol(win: &Window, mask: &[bool], px: f64, py: f64, r: f64) -> Option<(f64, f64)> {
+/// A Marker symbol found in the window: the pixels of its body (window indices) and its centre
+/// (window coordinates).
+struct Symbol {
+    pixels: Vec<usize>,
+    centre: (f64, f64),
+}
+
+/// The Marker symbols of the window: the 8-connected blobs of the body (see the module doc) no
+/// larger than [`MAX_SYMBOL_SIZE`] and not cut by the edge of the window.
+fn find_symbols(win: &Window, mask: &[bool]) -> Vec<Symbol> {
     let (w, h) = (win.w, win.h);
     let filled = fill_holes(mask, w, h);
     let eroded = erode(&filled, w, h, STROKE_SIZE / 2);
@@ -208,7 +245,7 @@ fn nearest_symbol(win: &Window, mask: &[bool], px: f64, py: f64, r: f64) -> Opti
     }
 
     let mut seen = vec![false; w * h];
-    let mut best: Option<(f64, (f64, f64))> = None;
+    let mut symbols = Vec::new();
     let mut stack = Vec::new();
     for start in 0..w * h {
         if !body[start] || seen[start] {
@@ -254,15 +291,35 @@ fn nearest_symbol(win: &Window, mask: &[bool], px: f64, py: f64, r: f64) -> Opti
         if cut {
             continue;
         }
-        let distance = pixels
+        let n = pixels.len() as f64;
+        symbols.push(Symbol {
+            centre: (sum_c / n, sum_r / n),
+            pixels,
+        });
+    }
+    symbols
+}
+
+/// The centre (window coordinates) of the symbol nearest to the position within `r`.
+fn nearest_symbol(
+    win: &Window,
+    symbols: &[Symbol],
+    px: f64,
+    py: f64,
+    r: f64,
+) -> Option<(f64, f64)> {
+    let w = win.w;
+    let mut best: Option<(f64, (f64, f64))> = None;
+    for symbol in symbols {
+        let distance = symbol
+            .pixels
             .iter()
             .map(|&i| distance_to_pixel(px, py, i % w, i / w))
             .fold(f64::INFINITY, f64::min);
         if distance > r {
             continue;
         }
-        let n = pixels.len() as f64;
-        let centre = (sum_c / n, sum_r / n);
+        let centre = symbol.centre;
         // Ties go to the lower position (smaller y, then x).
         let better = match &best {
             None => true,
@@ -470,6 +527,27 @@ mod tests {
 
     const RED: [u8; 3] = [220, 30, 30];
     const BLUE: [u8; 3] = [30, 30, 220];
+    /// Markers and Lines on (Grid is not read here).
+    const BOTH: SnapOptions = SnapOptions {
+        grid: false,
+        lines: true,
+        markers: true,
+    };
+    const MARKERS: SnapOptions = SnapOptions {
+        grid: false,
+        lines: false,
+        markers: true,
+    };
+    const LINES: SnapOptions = SnapOptions {
+        grid: false,
+        lines: true,
+        markers: false,
+    };
+    const NEITHER: SnapOptions = SnapOptions {
+        grid: true,
+        lines: false,
+        markers: false,
+    };
 
     fn blank(w: u32, h: u32) -> RgbaImage {
         RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]))
@@ -531,7 +609,11 @@ mod tests {
     }
 
     fn snap(img: &RgbaImage, x: f64, y: f64, r: f64) -> PointSnap {
-        snap_point(img, x, y, r, RED, ColourMetric::DeltaE, 10.0)
+        snap_point(img, x, y, r, RED, ColourMetric::DeltaE, 10.0, BOTH)
+    }
+
+    fn snap_with(img: &RgbaImage, x: f64, y: f64, r: f64, options: SnapOptions) -> PointSnap {
+        snap_point(img, x, y, r, RED, ColourMetric::DeltaE, 10.0, options)
     }
 
     fn assert_near(s: PointSnap, x: f64, y: f64, tol: f64) {
@@ -643,7 +725,16 @@ mod tests {
         let s = snap(&img, 62.0, 60.0, 10.0);
         assert_eq!(s.kind, PointSnapKind::None);
         assert_eq!((s.x, s.y), (62.0, 60.0));
-        let s = snap_point(&img, 62.0, 60.0, 10.0, BLUE, ColourMetric::DeltaE, 10.0);
+        let s = snap_point(
+            &img,
+            62.0,
+            60.0,
+            10.0,
+            BLUE,
+            ColourMetric::DeltaE,
+            10.0,
+            BOTH,
+        );
         assert_eq!(s.kind, PointSnapKind::MarkerSymbol);
     }
 
@@ -711,7 +802,7 @@ mod tests {
         disc(&mut img, RED, 60.0, 60.0, 5.0);
         for tol in [0.0, -1.0, f64::NAN, 1e9, f64::INFINITY] {
             for metric in [ColourMetric::DeltaE, ColourMetric::Rgb] {
-                let s = snap_point(&img, 62.0, 60.0, 10.0, RED, metric, tol);
+                let s = snap_point(&img, 62.0, 60.0, 10.0, RED, metric, tol, BOTH);
                 assert!(s.x.is_finite() && s.y.is_finite());
             }
         }
@@ -724,6 +815,7 @@ mod tests {
             [220, 30, 30],
             ColourMetric::Rgb,
             0.0,
+            BOTH,
         );
         assert_eq!(exact.kind, PointSnapKind::MarkerSymbol);
         let none = snap_point(
@@ -734,6 +826,7 @@ mod tests {
             [221, 30, 30],
             ColourMetric::Rgb,
             0.0,
+            BOTH,
         );
         assert_eq!(none.kind, PointSnapKind::None);
     }
@@ -771,5 +864,114 @@ mod tests {
         let after = snap(&img, 603.0, 452.0, 10.0);
         assert_eq!(before, after);
         assert_eq!(after.kind, PointSnapKind::MarkerSymbol);
+    }
+
+    /// A circle ring of radius 7 centred (60, 60) with a 1.5 pixel connecting line through it,
+    /// along the row y = 60 across the whole width.
+    fn empty_circle_on_a_line() -> RgbaImage {
+        let mut img = blank(160, 120);
+        paint(&mut img, RED, |_, y| (y - 60.0).abs() <= 1.0);
+        ring(&mut img, RED, 60.0, 60.0, 7.0, 1.5);
+        img
+    }
+
+    #[test]
+    fn markers_alone_never_return_a_curve() {
+        let mut img = blank(200, 100);
+        paint(&mut img, RED, |_, y| (50.0 - y).abs() <= 1.5);
+        let s = snap_with(&img, 100.0, 54.0, 8.0, MARKERS);
+        assert_eq!(s.kind, PointSnapKind::None);
+        assert_eq!((s.x, s.y), (100.0, 54.0));
+        let mut dot = blank(120, 120);
+        disc(&mut dot, RED, 60.0, 60.0, 5.0);
+        let s = snap_with(&dot, 63.0, 58.0, 10.0, MARKERS);
+        assert_eq!(s.kind, PointSnapKind::MarkerSymbol);
+        assert_near(s, 60.0, 60.0, 0.3);
+    }
+
+    #[test]
+    fn lines_alone_never_return_a_marker_symbol() {
+        let mut dot = blank(120, 120);
+        disc(&mut dot, RED, 60.0, 60.0, 5.0);
+        assert_eq!(
+            snap_with(&dot, 63.0, 58.0, 10.0, LINES).kind,
+            PointSnapKind::None
+        );
+        let mut line = blank(200, 100);
+        paint(&mut line, RED, |_, y| (50.0 - y).abs() <= 1.5);
+        let s = snap_with(&line, 100.0, 54.0, 8.0, LINES);
+        assert_eq!(s.kind, PointSnapKind::Curve);
+        assert_near(s, 100.0, 50.0, 0.3);
+    }
+
+    #[test]
+    fn neither_markers_nor_lines_leaves_the_position_alone() {
+        let mut img = blank(200, 100);
+        paint(&mut img, RED, |_, y| (50.0 - y).abs() <= 1.5);
+        disc(&mut img, RED, 100.0, 70.0, 5.0);
+        for (x, y) in [(100.0, 54.0), (103.0, 68.0)] {
+            let s = snap_with(&img, x, y, 10.0, NEITHER);
+            assert_eq!(s.kind, PointSnapKind::None);
+            assert_eq!((s.x, s.y), (x, y));
+        }
+    }
+
+    #[test]
+    fn markers_and_lines_together_snap_an_empty_circle_to_its_centre() {
+        let img = empty_circle_on_a_line();
+        // On the rim, in the interior and on the connecting line just beside the symbol.
+        for (x, y) in [(67.0, 60.0), (60.5, 57.0), (60.0, 66.0), (70.0, 61.0)] {
+            let s = snap_with(&img, x, y, 6.0, BOTH);
+            assert_eq!(s.kind, PointSnapKind::MarkerSymbol, "at ({x}, {y})");
+            assert_near(s, 60.0, 60.0, 0.5);
+        }
+    }
+
+    #[test]
+    fn lines_alone_do_not_snap_to_the_rim_of_an_empty_circle() {
+        let mut img = blank(160, 120);
+        ring(&mut img, RED, 60.0, 60.0, 7.0, 1.5);
+        for (x, y) in [(67.0, 60.0), (60.0, 53.0), (53.5, 60.0), (65.0, 65.0)] {
+            let s = snap_with(&img, x, y, 4.0, LINES);
+            assert_eq!(s.kind, PointSnapKind::None, "at ({x}, {y})");
+            assert_eq!((s.x, s.y), (x, y));
+        }
+        // The same click with Markers on finds the symbol.
+        assert_eq!(
+            snap_with(&img, 67.0, 60.0, 4.0, BOTH).kind,
+            PointSnapKind::MarkerSymbol
+        );
+    }
+
+    #[test]
+    fn lines_alone_still_snap_to_the_connecting_line_outside_the_symbol() {
+        let img = empty_circle_on_a_line();
+        // 20 pixels from the centre, well past the body (radius 7 plus the regrow margin).
+        let s = snap_with(&img, 80.0, 63.0, 6.0, LINES);
+        assert_eq!(s.kind, PointSnapKind::Curve);
+        assert_near(s, 80.0, 60.0, 0.5);
+        // Inside the symbol the line is part of it and is skipped.
+        assert_eq!(
+            snap_with(&img, 60.0, 62.0, 2.0, LINES).kind,
+            PointSnapKind::None
+        );
+    }
+
+    #[test]
+    fn lines_skip_a_filled_symbol_whether_or_not_markers_is_on() {
+        let mut img = blank(200, 100);
+        paint(&mut img, RED, |_, y| (50.0 - y).abs() <= 1.0);
+        disc(&mut img, RED, 100.0, 50.0, 6.0);
+        // On the dot, away from the line it hangs on: LINES finds nothing, a click on the line
+        // far from the dot finds the line.
+        assert_eq!(
+            snap_with(&img, 100.0, 55.0, 3.0, LINES).kind,
+            PointSnapKind::None
+        );
+        let s = snap_with(&img, 150.0, 53.0, 6.0, LINES);
+        assert_eq!(s.kind, PointSnapKind::Curve);
+        assert_near(s, 150.0, 50.0, 0.3);
+        let s = snap_with(&img, 100.0, 55.0, 3.0, BOTH);
+        assert_eq!(s.kind, PointSnapKind::MarkerSymbol);
     }
 }

@@ -92,7 +92,7 @@ pub use project::{
     CropRegion, Dataset, Figure, Point, Project, ProjectError, SharedMetadata, ZoneMode, ZoneShape,
     ZoneStamp,
 };
-pub use snap::{Snap, SnapKind, snap_to_line};
+pub use snap::{Snap, SnapKind, SnapOptions, snap_to_line};
 pub use trace::{
     ColourMetric, CoveringCurve, DEFAULT_DELTA_E_TOLERANCE, DEFAULT_POINTS, DEFAULT_RGB_TOLERANCE,
     LineSampling, MAX_POINTS, TraceError, TraceKind, TraceResult, ZoneCell, ZoneMask, auto_trace,

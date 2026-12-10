@@ -30,10 +30,10 @@ use digiplot_core::editor::{
 use digiplot_core::{
     CalibrationPoint, CalibrationSlot, ColourMetric, CropRegion, CsvLayout, DatasetRef, Figure,
     MetaField, Operation, PointSnapKind, Project, ProjectBytes, ProjectError, SHARED_FIELDS,
-    SnapKind, add_figure, apply, apply_shared_field, apply_with_image, export_all_bytes,
-    export_all_zip, export_all_zip_name, export_figure_bytes, export_name, field_text, format_hex,
-    format_value, pasted_name, rasterise_zones, remove_figure, rename_figure, set_field,
-    set_shared_field,
+    SnapKind, SnapOptions, add_figure, apply, apply_shared_field, apply_with_image,
+    export_all_bytes, export_all_zip, export_all_zip_name, export_figure_bytes, export_name,
+    field_text, format_hex, format_value, pasted_name, rasterise_zones, remove_figure,
+    rename_figure, set_field, set_shared_field,
 };
 use digiplot_core::{
     TraceIdentity, TraceJob, TraceOutput, ZoneShape, ZoneStamp, apply_traced_points,
@@ -538,7 +538,15 @@ impl Editor {
         let s = &tab.session;
         let rotation = s.figure().calibration.rotation_correction;
         let reads = editor::calibration_reads(slot, shared, rotation);
-        editor::snap_calibration(&s.image, reads, at, s.view.zoom(), self.snap, alt)
+        editor::snap_calibration(
+            &s.image,
+            reads,
+            at,
+            s.view.zoom(),
+            SnapOptions::default(),
+            self.snap,
+            alt,
+        )
     }
 
     /// A Pick click or Point drag released at its position, resolved through the Point snap (see
@@ -555,6 +563,7 @@ impl Editor {
             s.figure(),
             tab.selection.active,
             s.view.zoom(),
+            SnapOptions::default(),
             self.snap,
             self.hover_alt,
         )
@@ -2310,6 +2319,7 @@ impl Editor {
                 &s.image,
                 figure,
                 view.zoom(),
+                SnapOptions::default(),
                 self.snap,
                 self.hover_alt,
             )
@@ -2403,7 +2413,10 @@ impl Editor {
         // Where the next Calibration click, or the cross being dragged, would land.
         let point_kind = |kind: PointSnapKind| match kind {
             PointSnapKind::MarkerSymbol => "marker",
-            _ => "curve",
+            PointSnapKind::Vertical => "vertical",
+            PointSnapKind::Horizontal => "horizontal",
+            PointSnapKind::Crossing => "crossing",
+            PointSnapKind::Curve | PointSnapKind::None => "curve",
         };
         let snap_preview = if tab.eyedropper {
             None
@@ -2427,6 +2440,7 @@ impl Editor {
                             at,
                             active,
                             view.zoom(),
+                            SnapOptions::default(),
                             self.snap,
                             self.hover_alt,
                         )
@@ -2453,9 +2467,15 @@ impl Editor {
                 }
             };
             at.and_then(|at| {
-                editor::snap_preview(tab.mode, slot, true, self.snap, self.hover_alt, |slot| {
-                    self.snapped_calibration(slot, shared, at, self.hover_alt)
-                })
+                editor::snap_preview(
+                    tab.mode,
+                    slot,
+                    true,
+                    SnapOptions::default(),
+                    self.snap,
+                    self.hover_alt,
+                    |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),
+                )
             })
             .map(|s| SnapOut {
                 x: s.at.0,

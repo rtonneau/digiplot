@@ -36,10 +36,10 @@ use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, Dropped, ExportFormats,
     Figure, IoError, Operation, PointSnapKind, Project, ProjectError, ProjectFile, RgbaImage,
-    SnapKind, add_figure, apply, apply_shared_field, apply_with_image, classify_dropped,
-    digitise_command, export_all, export_csv, export_file_name, export_name, export_to,
-    format_value, overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure,
-    save_export, save_overlay, set_shared_field,
+    SnapKind, SnapOptions, add_figure, apply, apply_shared_field, apply_with_image,
+    classify_dropped, digitise_command, export_all, export_csv, export_file_name, export_name,
+    export_to, format_value, overlay_file_name, pasted_name, plan_export_to, remove_figure,
+    rename_figure, save_export, save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -527,7 +527,15 @@ impl App {
         };
         let rotation = s.figure().calibration.rotation_correction;
         let reads = state::calibration_reads(slot, shared, rotation);
-        state::snap_calibration(&s.image, reads, at, s.view.zoom(), self.settings.snap, alt)
+        state::snap_calibration(
+            &s.image,
+            reads,
+            at,
+            s.view.zoom(),
+            SnapOptions::default(),
+            self.settings.snap,
+            alt,
+        )
     }
 
     /// The Snap preview now: where the next Calibration click, or the cross being dragged, would
@@ -556,6 +564,7 @@ impl App {
             tab.mode,
             slot,
             true,
+            SnapOptions::default(),
             self.settings.snap,
             self.hover_alt,
             |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),
@@ -575,6 +584,7 @@ impl App {
             s.figure(),
             self.tab().selection.active,
             s.view.zoom(),
+            SnapOptions::default(),
             self.settings.snap,
             self.alt,
         )
@@ -597,9 +607,16 @@ impl App {
         }
         let zoom = s.view.zoom();
         let on = self.settings.snap;
-        if let Some((hit, snap)) =
-            state::moving_point_snapped(&tab.drag, &s.image, s.figure(), zoom, on, self.hover_alt)
-        {
+        let options = SnapOptions::default();
+        if let Some((hit, snap)) = state::moving_point_snapped(
+            &tab.drag,
+            &s.image,
+            s.figure(),
+            zoom,
+            options,
+            on,
+            self.hover_alt,
+        ) {
             return PointSnapNow {
                 moving: Some((hit, (snap.x, snap.y))),
                 preview: Some(snap).filter(|s| s.snapped()),
@@ -621,6 +638,7 @@ impl App {
                     at,
                     active,
                     zoom,
+                    options,
                     on,
                     self.hover_alt,
                 )
@@ -2401,12 +2419,16 @@ fn hint(app: &App) -> &'static str {
     }
 }
 
-/// The Slint `snap-point-kind` of a Point snap: 1 a Marker symbol centre, 2 a curve, else 0.
+/// The Slint `snap-point-kind` of a Point snap: 1 a Marker symbol centre, 2 a curve, 3 a vertical
+/// Grid line, 4 a horizontal one, 5 a crossing, else 0.
 fn point_snap_kind(kind: PointSnapKind) -> i32 {
     match kind {
         PointSnapKind::None => 0,
         PointSnapKind::MarkerSymbol => 1,
         PointSnapKind::Curve => 2,
+        PointSnapKind::Vertical => 3,
+        PointSnapKind::Horizontal => 4,
+        PointSnapKind::Crossing => 5,
     }
 }
 
@@ -5083,15 +5105,15 @@ mod tests {
         let preview = now.preview.expect("a preview near the symbol");
         assert_eq!(preview.kind, PointSnapKind::MarkerSymbol);
         assert_eq!(point_snap_kind(preview.kind), 1);
-        // On a curve: the other kind, drawn differently.
+        // On the line: Lines is off by default, so it is the Grid (a horizontal line) that snaps.
         app.cursor = Some((5.0, 37.0));
-        let curve = app
+        let line = app
             .point_snap_now()
             .preview
             .expect("a preview near the line");
-        assert_eq!(curve.kind, PointSnapKind::Curve);
-        assert_eq!(point_snap_kind(curve.kind), 2);
-        assert!((curve.y - 35.0).abs() < 1.0, "centre line, got {}", curve.y);
+        assert_eq!(line.kind, PointSnapKind::Horizontal);
+        assert_eq!(point_snap_kind(line.kind), 4);
+        assert!((line.y - 35.0).abs() < 1.0, "centre line, got {}", line.y);
         app.cursor = Some((22.0, 19.0));
         // Alt, or Snap off: no preview.
         app.hover_alt = true;
