@@ -191,6 +191,7 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::Calibrate => "calibrate",
         Mode::Pick => "pick",
         Mode::Zone => "zone",
+        Mode::Marker => "marker",
     }
 }
 
@@ -201,6 +202,7 @@ fn mode_from_name(name: &str) -> Option<Mode> {
         "calibrate" => Mode::Calibrate,
         "pick" => Mode::Pick,
         "zone" => Mode::Zone,
+        "marker" => Mode::Marker,
         _ => return None,
     })
 }
@@ -663,6 +665,8 @@ impl Editor {
                     Err(e) => self.fail(format!("Refused: {e}")),
                 }
             }
+            // Marker mode has no button yet: its actions are wired with the Marker panel.
+            Action::AddMarker { .. } | Action::SelectMarker { .. } => {}
         }
     }
 
@@ -1195,6 +1199,7 @@ impl Editor {
             Some(Mode::Crop) => "Crop: drag a rectangle over the region to keep. Esc leaves.",
             Some(Mode::Calibrate) => editor::CALIBRATE_HINT,
             Some(Mode::Pick) => editor::PICK_HINT,
+            Some(Mode::Marker) => editor::MARKER_HINT,
             Some(Mode::Zone) => "Zone: drag to paint the active Dataset's Trace zone with the brush (green include, red exclude, Eraser removes either). Trace then searches only the included pixels, never the excluded ones.",
             None => "",
         }

@@ -970,6 +970,8 @@ impl App {
             Action::Outside => self.error("Click on the image."),
             Action::NoDataset => self.error("No active Dataset: add or select one first."),
             Action::Paint { dataset, stamp } => self.paint_zone(dataset, stamp),
+            // Marker mode has no button yet: its actions are wired with the Marker panel.
+            Action::AddMarker { .. } | Action::SelectMarker { .. } => {}
         }
     }
 
@@ -2480,6 +2482,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => state::CALIBRATE_HINT,
         state::Mode::Pick => state::PICK_HINT,
+        state::Mode::Marker => state::MARKER_HINT,
         state::Mode::Zone => {
             "Zone: drag to paint the active Dataset's Trace zone with the brush (green include, red exclude, Eraser removes either). Trace then searches only the included pixels, never the excluded ones."
         }
@@ -2493,6 +2496,7 @@ fn ui_mode(mode: state::Mode) -> Mode {
         state::Mode::Calibrate => Mode::Calibrate,
         state::Mode::Pick => Mode::Pick,
         state::Mode::Zone => Mode::Zone,
+        state::Mode::Marker => Mode::Marker,
     }
 }
 
@@ -2503,6 +2507,7 @@ fn state_mode(mode: Mode) -> state::Mode {
         Mode::Calibrate => state::Mode::Calibrate,
         Mode::Pick => state::Mode::Pick,
         Mode::Zone => state::Mode::Zone,
+        Mode::Marker => state::Mode::Marker,
     }
 }
 

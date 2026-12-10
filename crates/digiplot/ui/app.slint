@@ -10,7 +10,7 @@ import { Button, AboutSlint, VerticalBox, HorizontalBox, GroupBox, Palette, Line
 export { Palette }
 
 // What a primary (left-button) press on the canvas does.
-export enum Mode { navigate, crop, calibrate, pick, zone }
+export enum Mode { navigate, crop, calibrate, pick, zone, marker }
 
 // A rectangle in image pixels.
 export struct ImageRect {
@@ -2519,7 +2519,7 @@ export component AppWindow inherits Window {
         border-color: Brand.border;
         border-radius: 3px;
         snap-tip := Text {
-            text: "Snap on or off; options: Grid (lines and crossings of the plot), Lines (curves of the Dataset colour), Markers (Marker symbols of the Dataset colour); Alt places freely";
+            text: "Snap on or off; options: Grid (lines and crossings of the plot), Lines (curves of the Dataset colour), Markers (Marker symbols of the Dataset colour, or the Marker list of a Dataset that has one); Alt places freely";
             font-size: 11px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -2937,6 +2937,9 @@ export component AppWindow inherits Window {
                         checked <=> root.snap-markers;
                         toggled => { root.snap-option-set(2, self.checked); }
                     }
+                }
+                Hint {
+                    text: "Markers snaps onto a Dataset's Marker list when it has one, and detects Marker symbols live otherwise.";
                 }
                 CheckBox {
                     text: "Reopen last tabs at start";
