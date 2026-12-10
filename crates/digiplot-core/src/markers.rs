@@ -122,12 +122,20 @@ fn region_mask(
     Some((mask, w, h))
 }
 
-/// The centre of the `colour` pixels inside the pixel rectangle `region` (`x`, `y`, `width`,
-/// `height`; clipped to `image`): the centroid of the mask with its outline gaps closed and its
-/// enclosed holes filled (steps 1 and 2 of the module doc), so an open ring is centred on its
-/// middle like a filled dot. This is where a boxed marker is put; unlike [`find_markers`] it
-/// opens nothing, so a line through the box counts with the symbol. `None` when no pixel of the
-/// region passes the colour test. Coordinates are those of the full image.
+/// The centre of the Marker symbol of `colour` the user boxed with the pixel rectangle `region`
+/// (`x`, `y`, `width`, `height`; clipped to `image`). The box is an explicit choice, so it is
+/// tried in three steps, the first that finds something winning:
+///
+/// 1. the symbol ([`find_symbols`] on the box) whose centre is nearest the box's centre, at
+///    `tolerance`;
+/// 2. the same at twice `tolerance`, so a faint anti-aliased ring whose outline mostly drops out
+///    at the Dataset's tolerance is still centred on its middle;
+/// 3. the centroid of the colour mask at `tolerance` with its outline gaps closed and its
+///    enclosed holes filled (steps 1 and 2 of the module doc): unlike a symbol it opens nothing,
+///    so a dot smaller than a stroke, or a line through the box, still counts.
+///
+/// `None` when no pixel of the region passes the colour test at `tolerance`. Coordinates are
+/// those of the full image.
 pub fn boxed_centroid(
     image: &RgbaImage,
     region: (u32, u32, u32, u32),
@@ -138,6 +146,28 @@ pub fn boxed_centroid(
     let (mask, w, h) = region_mask(image, region, colour, metric, tolerance)?;
     if !mask.iter().any(|&m| m) {
         return None;
+    }
+    let origin = (f64::from(region.0), f64::from(region.1));
+    let middle = (w as f64 / 2.0, h as f64 / 2.0);
+    let nearest = |symbols: Vec<Symbol>| {
+        symbols
+            .into_iter()
+            .map(|s| s.centre)
+            .min_by(|a, b| {
+                let da = (a.0 - middle.0).hypot(a.1 - middle.1);
+                let db = (b.0 - middle.0).hypot(b.1 - middle.1);
+                da.total_cmp(&db)
+            })
+            .map(|(c, r)| (c + origin.0, r + origin.1))
+    };
+    if let Some(centre) = nearest(find_symbols(&mask, w, h, Cuts::default())) {
+        return Some(centre);
+    }
+    if tolerance.is_finite()
+        && let Some((loose, lw, lh)) = region_mask(image, region, colour, metric, tolerance * 2.0)
+        && let Some(centre) = nearest(find_symbols(&loose, lw, lh, Cuts::default()))
+    {
+        return Some(centre);
     }
     let filled = close_and_fill(&mask, w, h);
     let (mut sum_c, mut sum_r, mut n) = (0.0, 0.0, 0.0);
@@ -416,6 +446,48 @@ mod tests {
             assert_eq!(found.len(), 1, "tolerance {tolerance}: {found:?}");
             assert!((found[0].x - 30.5).abs() < 0.5 && (found[0].y - 20.5).abs() < 0.5);
         }
+    }
+
+    #[test]
+    fn a_boxed_faint_ring_is_centred_on_its_middle_not_on_its_strong_half() {
+        // A ring whose whole left half is faint: at ΔE 20 only a "C" of its right half matches,
+        // which is no symbol and whose colour centroid lies well right of the ring's centre.
+        let (cx, cy) = (20.5, 20.5);
+        let mut img = blank(40, 40);
+        for y in 0..40u32 {
+            for x in 0..40u32 {
+                let (dx, dy) = (f64::from(x) + 0.5 - cx, f64::from(y) + 0.5 - cy);
+                let mut cover = (1.5 - (dx.hypot(dy) - 3.9).abs()).clamp(0.0, 1.0);
+                if dx < 0.0 {
+                    cover *= 0.75;
+                }
+                if cover > 0.0 {
+                    let px = BLUE.map(|c| (255.0 - cover * (255.0 - f64::from(c))).round() as u8);
+                    img.put_pixel(x, y, Rgba([px[0], px[1], px[2], 255]));
+                }
+            }
+        }
+        assert!(
+            find(&img, 20.0).is_empty(),
+            "precondition: no symbol at ΔE 20"
+        );
+        let (x, y) = boxed_centroid(&img, (12, 12, 17, 17), BLUE, ColourMetric::DeltaE, 20.0)
+            .expect("the box holds matching pixels");
+        assert!((x - cx).abs() < 0.5 && (y - cy).abs() < 0.5, "({x}, {y})");
+    }
+
+    #[test]
+    fn a_box_over_two_rings_takes_the_one_nearest_its_centre() {
+        let mut img = blank(60, 40);
+        thin_ring(&mut img, 20.5, 20.5);
+        thin_ring(&mut img, 34.5, 20.5);
+        // Centred near the right ring, but holding both.
+        let (x, y) = boxed_centroid(&img, (14, 12, 28, 17), BLUE, ColourMetric::DeltaE, 15.0)
+            .expect("the box holds matching pixels");
+        assert!(
+            (x - 34.5).abs() < 0.5 && (y - 20.5).abs() < 0.5,
+            "({x}, {y})"
+        );
     }
 
     /// A one pixel wide square outline of `side` pixels, with `gap` pixels missing in the middle
