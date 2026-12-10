@@ -2,6 +2,32 @@
 
 All notable changes to this project. Versions follow [semantic versioning](https://semver.org/).
 
+## 1.0.0 (2026-12-10)
+
+- Snap now helps picking Points too: in Pick mode a click or a Point drag lands on the centre of the nearest Marker symbol of the active Dataset colour (filled or open, even on a connecting line or with error bars), or else on the centre of a curve stroke of that colour; a hover marker shows where it will land (desktop canvas and Loupe, web canvas). The Snap toggle covers both modes; hold Alt to place freely.
+- Pick mode no longer grabs another Dataset's Points: a click near one adds a Point to the active Dataset, and only the active Dataset's Points can be moved or right-click deleted (desktop and web). Navigate mode still selects any Dataset's Point.
+- New: digiplot in the browser. The Web app runs entirely in your browser (current Chrome, Edge, Firefox and Safari) with no install, and nothing is uploaded. It offers the same digitising as the desktop app: Tabs, multi-figure Projects, crop, Calibration with Snap, Shared origin, Rotation correction and log axes, Datasets and Points, undo/redo, Loupe, Auto-trace with Trace zones and Image colours, metadata, and downloads of the WPD JSON, CSV, Overlay PNG and Export all zip. It has no MCP, agent features, Drafts or Recent Projects.
+- New: Project file (`.digiplot.zip`), one file holding a whole Project. The desktop app can now Open Project file… (also by drop) and Save as Project file…, and the Web app saves and reopens Projects the same way, so work moves between the two.
+- Desktop and Web exports stay byte-identical, so LiterArthur imports both the same way.
+- Clear points: empty a Dataset's Points at once, after a confirmation; Undo brings them back (desktop and web; MCP `clear_points`).
+- Snap's Markers option now snaps onto thin open circles whose anti-aliased outline has small gaps, and Auto-trace Markers finds them too.
+- Marker list: Detect lists the Marker symbols of the active Dataset's colour in a new Markers view (Points | Markers toggle); remove false ones, add them as Points, select one to pan to it. The list is saved with the Dataset, and Snap uses it when present.
+- Marker mode: draw a box around a Marker symbol that Detect missed to add it to the Marker list.
+- MCP tools `detect_markers`, `list_markers`, `add_marker`, `remove_marker` and `markers_to_points`.
+- A Pick click adds a Point only on a Marker symbol or curve of the Dataset colour; on an empty area or a far colour nothing is added and the status line says why (hold Alt to place freely).
+- Grid snap now applies to Calibration only; it no longer moves Points.
+- A dragged Point is no longer snapped: it stays where it is dropped, so a Point on a Marker symbol can be fine-tuned.
+- Web app: the right panel is now a side bar like the desktop's (Project, Calibration, Datasets, Metadata, Export), with the Markers and Lines Snap options in the Datasets panel.
+- Web app: an Eyedropper in the Datasets panel sets the Dataset colour from the image.
+- Snap now has three options next to its toggle, also in Settings, desktop and web: Grid (lines and crossings of the plot, for Calibration and Points; on by default), Lines (curves of the Dataset colour; off by default) and Markers (Marker symbol centres of the Dataset colour; on by default). Points can now snap to Marker symbols without snapping to curves.
+- With Lines on, the outline of an open Marker symbol (an empty circle) no longer pulls a Point onto its rim; a connecting line outside the symbol still snaps.
+- Pick mode can snap Points onto gridlines and their crossings (Grid option), with a line or crossing preview.
+- In Marker mode, a box with no pixel of the Dataset colour (a white background) no longer adds a marker; the status line says why, and the MCP `add_marker` tool returns an error.
+- In Zone mode, Ctrl+drag paints Exclude and Shift+drag erases for that drag, whatever brush is chosen (brush, rectangle and circle).
+- A new Figure side item holds Crop, Clear crop and Fit.
+- One icon Toolbar on the web page and the desktop: Undo, Redo, Calibrate, the Navigate, Pick, Marker and Zone modes, a Snap magnet button whose ▾ opens Grid, Lines and Markers, and Save. Open Project file… moved to the web Project panel.
+- The web page shows its build date in About and at the bottom of the Start page.
+
 ## 0.2.0 (2026-12-09)
 
 - New `digiplot-mcp` MCP server: an AI agent can create or open a Project, view the image with a labelled pixel grid, detect axes and ticks, calibrate, add Datasets, trace or pick Points, set metadata, undo/redo and export (Export, Overlay and the `literarthur digitise` line). See `docs/mcp.md`.
