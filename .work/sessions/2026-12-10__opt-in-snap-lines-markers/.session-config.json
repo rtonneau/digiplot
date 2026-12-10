@@ -84,6 +84,30 @@
         "ticket": "01-core-snap-options",
         "commit": "716ac2d"
       }
+    },
+    {
+      "at": "2026-12-10T08:01:44.450Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-desktop-snap-options.md",
+        "03-implement/02-desktop-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-desktop-snap-options"
+      }
+    },
+    {
+      "at": "2026-12-10T08:05:59.835Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-desktop-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-desktop-snap-options",
+        "commit": "a28c400"
+      }
     }
   ],
   "current_phase": "ship",
