@@ -1468,6 +1468,61 @@ mod tests {
     }
 
     #[test]
+    fn detect_markers_reads_the_windows_image_through_the_control_port_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = window(dir.path());
+        dispatch(&mut session, add("blob"));
+        let handled = dispatch(
+            &mut session,
+            apply_op(Operation::DetectMarkers {
+                dataset: "blob".into(),
+            }),
+        );
+        assert!(
+            matches!(handled.change, Change::Edited { .. }),
+            "{:?}",
+            handled.change
+        );
+        match handled.reply {
+            Reply::Outcome(o) => assert!(o.changed, "{o:?}"),
+            other => panic!("{other:?}"),
+        }
+        let state = dispatch(
+            &mut session,
+            Request::State {
+                project: None,
+                figure: None,
+            },
+        );
+        let markers = project_info(&state).state.datasets[0]
+            .markers
+            .clone()
+            .expect("a Marker list");
+        assert_eq!(markers.detected.len(), 1, "{markers:?}");
+        let m = markers.detected[0];
+        assert!(
+            (m.px - 55.0).abs() < 1.0 && (m.py - 35.0).abs() < 1.0,
+            "{m:?}"
+        );
+
+        // A box round the block adds a boxed marker only where none is listed.
+        let handled = dispatch(
+            &mut session,
+            apply_op(Operation::AddMarker {
+                dataset: "blob".into(),
+                x: 45.0,
+                y: 25.0,
+                width: 20.0,
+                height: 20.0,
+            }),
+        );
+        match handled.reply {
+            Reply::Outcome(o) => assert_eq!(o.selected_marker, Some(0), "{o:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn queries_and_auto_trace_read_the_windows_image_and_export_writes_both_files() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = window(dir.path());

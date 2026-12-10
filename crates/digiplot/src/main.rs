@@ -71,6 +71,8 @@ struct Models {
     datasets: Rc<VecModel<DatasetItem>>,
     tree: Rc<VecModel<TreeItem>>,
     points: Rc<VecModel<PointItem>>,
+    marker_rows: Rc<VecModel<MarkerItem>>,
+    listed_markers: Rc<VecModel<ListedMark>>,
     image_colours: Rc<VecModel<Color>>,
 }
 
@@ -84,6 +86,8 @@ impl Models {
             datasets: Rc::new(VecModel::default()),
             tree: Rc::new(VecModel::default()),
             points: Rc::new(VecModel::default()),
+            marker_rows: Rc::new(VecModel::default()),
+            listed_markers: Rc::new(VecModel::default()),
             image_colours: Rc::new(VecModel::default()),
         }
     }
@@ -96,6 +100,8 @@ impl Models {
         ui.set_datasets(ModelRc::from(self.datasets.clone()));
         ui.set_tree(ModelRc::from(self.tree.clone()));
         ui.set_points(ModelRc::from(self.points.clone()));
+        ui.set_marker_rows(ModelRc::from(self.marker_rows.clone()));
+        ui.set_listed_markers(ModelRc::from(self.listed_markers.clone()));
         ui.set_image_colours(ModelRc::from(self.image_colours.clone()));
     }
 }
@@ -713,6 +719,10 @@ impl App {
         let tab = self.tabs.active_mut();
         tab.mode = mode;
         tab.drag = Drag::None;
+        // Marker mode works on the Markers table: show it.
+        if mode == state::Mode::Marker {
+            tab.markers_view = true;
+        }
         tab.calibrate = match tab.session.as_ref().map(Session::figure) {
             Some(p) if mode == state::Mode::Calibrate => Calibrate::start(&p.calibration),
             _ => Calibrate::default(),
@@ -970,6 +980,16 @@ impl App {
             Action::Outside => self.error("Click on the image."),
             Action::NoDataset => self.error("No active Dataset: add or select one first."),
             Action::Paint { dataset, stamp } => self.paint_zone(dataset, stamp),
+            Action::AddMarker {
+                dataset,
+                x,
+                y,
+                width,
+                height,
+            } => self.add_marker_box(dataset, [x, y, width, height]),
+            Action::SelectMarker { dataset, marker } => {
+                self.select_marker_on_canvas(dataset, marker)
+            }
         }
     }
 
@@ -1022,6 +1042,213 @@ impl App {
         match state::clear_zone_stamps(&mut s.history, active, d) {
             Ok(outcome) => self.info(format!("{}. Ctrl+Z undoes it.", outcome.message)),
             Err(e) => self.error(format!("Refused: {e}")),
+        }
+    }
+
+    /// Remove every Point of the active Dataset (one undo step); the dialog has confirmed.
+    fn clear_points(&mut self) {
+        let Some(d) = self.tab().selection.active else {
+            self.error("No active Dataset: add or select one first.");
+            return;
+        };
+        let Some(s) = self.session_mut() else {
+            return;
+        };
+        let active = s.active_figure;
+        match state::clear_points(&mut s.history, active, d) {
+            Ok(outcome) => {
+                self.tab_mut().selection.point = None;
+                self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
+            }
+            Err(e) => self.error(format!("Refused: {e}")),
+        }
+    }
+
+    /// Run an Operation on the Marker list of the active tab's Figure through the History (one
+    /// undo step), with the Figure's loaded image for the ones that read it. A refusal goes to
+    /// the status line.
+    fn marker_op(&mut self, op: Operation) -> Option<digiplot_core::OpOutcome> {
+        let tab = self.tabs.active_mut();
+        let s = tab.session.as_mut()?;
+        let (_, editor) = s.parts();
+        match apply_with_image(
+            &mut editor.history,
+            editor.active_figure,
+            op,
+            Some(&editor.image),
+        ) {
+            Ok(outcome) => {
+                tab.selection.normalise(s.figure());
+                Some(outcome)
+            }
+            Err(e) => {
+                self.error(format!("Refused: {e}"));
+                None
+            }
+        }
+    }
+
+    /// The active Dataset for a Marker list edit, or the refusal on the status line.
+    fn marker_dataset(&mut self) -> Option<usize> {
+        let d = self.tab().selection.active;
+        if d.is_none() {
+            self.error("No active Dataset: add or select one first.");
+        }
+        d
+    }
+
+    /// The rows selected in the Markers table of the active Dataset `d`.
+    fn selected_marker_rows(&self, d: usize) -> Vec<usize> {
+        match self.figure() {
+            Some(p) => self.tab().marker_selection.rows(p, d),
+            None => Vec::new(),
+        }
+    }
+
+    /// The Datasets panel shows the Markers table (`on`) or the Points table.
+    fn set_markers_view(&mut self, on: bool) {
+        self.tab_mut().markers_view = on;
+    }
+
+    /// The Markers table's Detect: rebuild the active Dataset's detected markers (one undo step).
+    fn detect_markers(&mut self) {
+        let Some(d) = self.marker_dataset() else {
+            return;
+        };
+        let op = Operation::DetectMarkers {
+            dataset: DatasetRef::Index(d),
+        };
+        if let Some(outcome) = self.marker_op(op) {
+            // Detected markers took new indices: no row stays selected.
+            self.tab_mut().marker_selection.clear();
+            self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
+        }
+    }
+
+    /// The Markers table's Add as Points: a Point at each selected marker, or at every listed
+    /// marker when none is selected (one undo step).
+    fn markers_to_points(&mut self) {
+        let Some(d) = self.marker_dataset() else {
+            return;
+        };
+        let indices = state::markers_to_add(&self.selected_marker_rows(d));
+        let op = Operation::MarkersToPoints {
+            dataset: DatasetRef::Index(d),
+            indices,
+        };
+        if let Some(outcome) = self.marker_op(op) {
+            self.info(format!("{}. Ctrl+Z undoes it.", outcome.message));
+        }
+    }
+
+    /// The Markers table's Remove: the selected markers leave the list, last first so the
+    /// indices still to remove stay valid; each is one undo step.
+    fn remove_markers(&mut self) {
+        let Some(d) = self.marker_dataset() else {
+            return;
+        };
+        let rows = self.selected_marker_rows(d);
+        if rows.is_empty() {
+            self.error("Select a marker in the table first (Ctrl+click selects several).");
+            return;
+        }
+        let mut removed = 0;
+        for &row in rows.iter().rev() {
+            let op = Operation::RemoveMarker {
+                dataset: DatasetRef::Index(d),
+                index: row,
+            };
+            if self.marker_op(op).is_none() {
+                break;
+            }
+            removed += 1;
+        }
+        if removed > 0 {
+            self.tab_mut().marker_selection.clear();
+            let steps = if removed == 1 {
+                "Ctrl+Z brings it back".to_string()
+            } else {
+                format!("Ctrl+Z brings them back, one at a time ({removed} steps)")
+            };
+            self.info(format!(
+                "Removed {removed} {}. {steps}.",
+                if removed == 1 { "marker" } else { "markers" }
+            ));
+        }
+    }
+
+    /// A click on row `row` of the Markers table (`ctrl`: toggle it in the selection): select it
+    /// and pan the view to it (centred in a canvas of `viewport`, zoom unchanged).
+    fn select_marker_row(&mut self, row: usize, ctrl: bool, viewport: (f64, f64)) {
+        self.end_nudge_run();
+        let Some(d) = self.tab().selection.active else {
+            return;
+        };
+        let tab = self.tabs.active_mut();
+        let Some(s) = tab.session.as_mut() else {
+            return;
+        };
+        let Some(m) = s
+            .figure()
+            .datasets
+            .get(d)
+            .and_then(|ds| ds.markers.as_ref())
+            .and_then(|list| list.listed().nth(row))
+        else {
+            return;
+        };
+        if ctrl {
+            tab.marker_selection.toggle(d, row);
+        } else {
+            tab.marker_selection.only(d, row);
+        }
+        if tab.marker_selection.rows(s.figure(), d).contains(&row) {
+            state::centre_on(&mut s.view, viewport, (m.px, m.py));
+            s.auto_fit = false;
+        }
+    }
+
+    /// A click on a listed marker of the canvas in Marker mode: select its row (the table is
+    /// shown; the view stays, the marker is under the pointer).
+    fn select_marker_on_canvas(&mut self, dataset: usize, marker: usize) {
+        self.end_nudge_run();
+        let tab = self.tab_mut();
+        tab.marker_selection.only(dataset, marker);
+        tab.markers_view = true;
+        let name = self
+            .figure()
+            .and_then(|p| p.datasets.get(dataset))
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.info(format!("Selected marker {} of {name}.", marker + 1));
+    }
+
+    /// A finished box in Marker mode: add a boxed marker to the Dataset, or select the listed
+    /// marker already inside the box (one undo step for an addition).
+    fn add_marker_box(&mut self, dataset: usize, [x, y, width, height]: [f64; 4]) {
+        let op = Operation::AddMarker {
+            dataset: DatasetRef::Index(dataset),
+            x,
+            y,
+            width,
+            height,
+        };
+        let Some(outcome) = self.marker_op(op) else {
+            return;
+        };
+        let tab = self.tab_mut();
+        tab.markers_view = true;
+        if let Some(i) = outcome.new_marker {
+            tab.marker_selection.only(dataset, i);
+            self.info(format!("Added boxed marker {}. Ctrl+Z undoes it.", i + 1));
+        } else if let Some(i) = outcome.selected_marker {
+            tab.marker_selection.only(dataset, i);
+            self.info(format!(
+                "Marker {} is already listed inside the box: selected, none added.",
+                i + 1
+            ));
+        } else {
+            self.info(outcome.message);
         }
     }
 
@@ -2393,6 +2620,7 @@ impl App {
                     tab.drag = Drag::None;
                     // Indexes may now name other Points: drop the selected one.
                     tab.selection.point = None;
+                    tab.marker_selection.clear();
                     if let Some(s) = &tab.session {
                         tab.selection.normalise(s.figure());
                         if calibration {
@@ -2461,6 +2689,7 @@ fn mode_hint(mode: state::Mode) -> &'static str {
         state::Mode::Crop => "Crop: drag a rectangle over the region to keep. Esc leaves.",
         state::Mode::Calibrate => state::CALIBRATE_HINT,
         state::Mode::Pick => state::PICK_HINT,
+        state::Mode::Marker => state::MARKER_HINT,
         state::Mode::Zone => {
             "Zone: drag to paint the active Dataset's Trace zone with the brush (green include, red exclude, Eraser removes either). Trace then searches only the included pixels, never the excluded ones."
         }
@@ -2474,6 +2703,7 @@ fn ui_mode(mode: state::Mode) -> Mode {
         state::Mode::Calibrate => Mode::Calibrate,
         state::Mode::Pick => Mode::Pick,
         state::Mode::Zone => Mode::Zone,
+        state::Mode::Marker => Mode::Marker,
     }
 }
 
@@ -2484,6 +2714,7 @@ fn state_mode(mode: Mode) -> state::Mode {
         Mode::Calibrate => state::Mode::Calibrate,
         Mode::Pick => state::Mode::Pick,
         Mode::Zone => state::Mode::Zone,
+        Mode::Marker => state::Mode::Marker,
     }
 }
 
@@ -2953,6 +3184,13 @@ fn push(ui: &AppWindow, app: &mut App) {
         ui.set_cal_status("".into());
         ui.set_cal_prompt("".into());
         sync(&app.models.markers, Vec::new());
+        sync(&app.models.listed_markers, Vec::new());
+        sync(&app.models.marker_rows, Vec::new());
+        ui.set_markers_view(false);
+        ui.set_markers_title("Markers".into());
+        ui.set_markers_add_text("Add as Points".into());
+        ui.set_can_markers_add(false);
+        ui.set_can_marker_remove(false);
         sync(&app.models.crosses, Vec::new());
         sync(&app.models.slots, Vec::new());
         sync(&app.models.datasets, Vec::new());
@@ -3015,7 +3253,11 @@ fn push(ui: &AppWindow, app: &mut App) {
             v.image_to_screen(start.0, start.1),
             v.image_to_screen(current.0, current.1),
         ),
-        _ => None,
+        // The Marker box in progress, shown as the Crop one is.
+        _ => tab
+            .drag
+            .marker_box()
+            .and_then(|(_, [a, b])| Rect::from_corners(a, b).intersect(&v.region())),
     };
     ui.set_rubber_visible(rubber.is_some());
     if let Some(r) = rubber {
@@ -3050,6 +3292,24 @@ fn push(ui: &AppWindow, app: &mut App) {
     let point_snap = app.point_snap_now();
     let moving = point_snap.moving.or_else(|| tab.drag.moving_point());
     sync(&app.models.markers, markers(p, &tab.selection, moving));
+    let marked = tab
+        .selection
+        .active
+        .map(|d| tab.marker_selection.rows(p, d))
+        .unwrap_or_default();
+    sync(
+        &app.models.listed_markers,
+        state::marker_squares(p, tab.selection.active, &marked)
+            .into_iter()
+            .map(|m| ListedMark {
+                x: m.x as f32,
+                y: m.y as f32,
+                color: colour(p, m.dataset),
+                selected: m.selected,
+                active: m.active,
+            })
+            .collect(),
+    );
     sync(
         &app.models.crosses,
         crosses(p, &tab.calibrate, tab.mode, &tab.drag),
@@ -3199,7 +3459,45 @@ fn push(ui: &AppWindow, app: &mut App) {
         None => ("Points (no Dataset yet)".to_string(), Vec::new()),
     };
     ui.set_points_title(title.into());
+    let (question, can_clear) = match tab.selection.active {
+        Some(d) => state::clear_points_prompt(&p.datasets[d].name, p.datasets[d].points.len()),
+        None => (String::new(), false),
+    };
+    ui.set_clear_points_question(question.into());
+    ui.set_can_clear_points(can_clear);
     sync(&app.models.points, rows);
+
+    // The Markers table of the active Dataset, beside the Points table.
+    ui.set_markers_view(tab.markers_view);
+    let (rows, selected, title) = match tab.selection.active {
+        Some(d) => {
+            let selected = tab.marker_selection.rows(p, d);
+            let rows = state::marker_rows(p, d);
+            let title = state::markers_title(&p.datasets[d].name, rows.len());
+            (rows, selected, title)
+        }
+        None => (
+            Vec::new(),
+            Vec::new(),
+            "Markers (no Dataset yet)".to_string(),
+        ),
+    };
+    ui.set_markers_title(title.into());
+    ui.set_markers_add_text(state::markers_add_text(selected.len(), rows.len()).into());
+    ui.set_can_markers_add(!rows.is_empty());
+    ui.set_can_marker_remove(!selected.is_empty());
+    sync(
+        &app.models.marker_rows,
+        rows.into_iter()
+            .map(|r| MarkerItem {
+                index: r.index as i32,
+                x: r.x.into(),
+                y: r.y.into(),
+                detected: r.kind == state::MarkerKind::Detected,
+                selected: selected.contains(&r.index),
+            })
+            .collect(),
+    );
 
     // Export.
     let figure_folder = s.figure_folder();
@@ -4576,6 +4874,28 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     ui.on_clear_zones(move || c.update(|_, app| app.clear_zones()));
     let c = ctx.clone();
+    ui.on_clear_points(move || c.update(|_, app| app.clear_points()));
+    let c = ctx.clone();
+    ui.on_markers_view_set(move |on| c.update(move |_, app| app.set_markers_view(on)));
+    let c = ctx.clone();
+    ui.on_marker_detect(move || c.update(|_, app| app.detect_markers()));
+    let c = ctx.clone();
+    ui.on_markers_add_points(move || c.update(|_, app| app.markers_to_points()));
+    let c = ctx.clone();
+    ui.on_marker_remove(move || c.update(|_, app| app.remove_markers()));
+    let c = ctx.clone();
+    ui.on_marker_select(move |i, ctrl| {
+        if let Ok(i) = usize::try_from(i) {
+            c.update(move |ui, app| {
+                let viewport = (
+                    f64::from(ui.get_canvas_width()),
+                    f64::from(ui.get_canvas_height()),
+                );
+                app.select_marker_row(i, ctrl, viewport);
+            });
+        }
+    });
+    let c = ctx.clone();
     ui.on_fit_view(move || {
         c.update(|ui, app| {
             if let Some(s) = app.session_mut() {
@@ -5560,5 +5880,235 @@ mod tests {
                 folder.display()
             );
         }
+    }
+
+    type Xy = (f64, f64);
+
+    /// The listed markers of the active Dataset of `app`: (detected, boxed).
+    fn marker_lists(app: &App) -> (Vec<Xy>, Vec<Xy>) {
+        let d = app.tab().selection.active.unwrap();
+        let list = app.figure().unwrap().datasets[d]
+            .markers
+            .clone()
+            .unwrap_or_default();
+        let at = |v: Vec<digiplot_core::Point>| v.into_iter().map(|p| (p.px, p.py)).collect();
+        (at(list.detected), at(list.boxed))
+    }
+
+    fn points_of(app: &App) -> usize {
+        let d = app.tab().selection.active.unwrap();
+        app.figure().unwrap().datasets[d].points.len()
+    }
+
+    #[test]
+    fn detect_lists_the_symbols_and_is_one_undo_step_that_dirties_the_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.session_mut().unwrap().save().unwrap();
+        assert!(!app.tab().is_dirty());
+        app.detect_markers();
+        assert!(!app.status_error, "{}", app.status);
+        let (detected, boxed) = marker_lists(&app);
+        assert!(boxed.is_empty());
+        let disk = detected
+            .iter()
+            .find(|m| (m.0 - 19.5).abs() < 1.0 && (m.1 - 19.5).abs() < 1.0);
+        assert!(disk.is_some(), "the disk is listed: {detected:?}");
+        assert!(app.tab().is_dirty(), "the Tab is dirty");
+        // One undo step takes the whole list back, and drops the selection with it.
+        app.tab_mut().marker_selection.only(0, 0);
+        assert!(app.tab_mut().step_history(true).done);
+        assert!(marker_lists(&app).0.is_empty());
+        assert!(
+            app.tab()
+                .marker_selection
+                .rows(app.figure().unwrap(), 0)
+                .is_empty()
+        );
+        assert!(app.tab_mut().step_history(false).done);
+        assert_eq!(marker_lists(&app).0, detected);
+    }
+
+    #[test]
+    fn a_box_adds_a_boxed_marker_or_selects_the_one_already_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.detect_markers();
+        let listed = marker_lists(&app).0.len();
+        assert!(listed >= 1);
+        // A box round the disk: the listed marker is selected, nothing is added or undone.
+        app.add_marker_box(0, [10.0, 10.0, 20.0, 20.0]);
+        assert!(!app.status_error, "{}", app.status);
+        assert!(marker_lists(&app).1.is_empty());
+        let disk = app.tab().marker_selection.rows(app.figure().unwrap(), 0);
+        assert_eq!(disk.len(), 1);
+        // A box round the red line (rows 34, 35) that Detect did not list: a boxed marker, selected.
+        let line_listed = marker_lists(&app).0.iter().any(|m| m.1 > 30.0);
+        if !line_listed {
+            app.add_marker_box(0, [2.0, 30.0, 36.0, 8.0]);
+            let (_, boxed) = marker_lists(&app);
+            assert_eq!(boxed.len(), 1, "{}", app.status);
+            assert!((boxed[0].1 - 35.0).abs() < 1.5, "{boxed:?}");
+            let now = app.tab().marker_selection.rows(app.figure().unwrap(), 0);
+            assert_eq!(now, vec![listed]);
+            assert!(app.tab().markers_view);
+            assert!(app.tab_mut().step_history(true).done);
+            assert!(marker_lists(&app).1.is_empty());
+        }
+        // A box with no area is refused on the status line, the list unchanged.
+        app.add_marker_box(0, [5.0, 5.0, 0.0, 4.0]);
+        assert!(app.status_error, "{}", app.status);
+    }
+
+    #[test]
+    fn add_as_points_adds_the_selected_markers_or_all_when_none_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.detect_markers();
+        // A second, boxed marker on the line, so there are two rows.
+        app.add_marker_box(0, [2.0, 30.0, 36.0, 8.0]);
+        let (detected, boxed) = marker_lists(&app);
+        let listed = detected.len() + boxed.len();
+        assert!(listed >= 2, "{detected:?} {boxed:?}");
+        // One row selected: one Point, at that marker.
+        app.tab_mut().marker_selection.only(0, 0);
+        app.markers_to_points();
+        assert!(!app.status_error, "{}", app.status);
+        assert_eq!(points_of(&app), 1);
+        // None selected: every marker, but the one that has its Point already.
+        app.tab_mut().marker_selection.clear();
+        app.markers_to_points();
+        assert_eq!(points_of(&app), listed);
+        // Each is one undo step.
+        assert!(app.tab_mut().step_history(true).done);
+        assert_eq!(points_of(&app), 1);
+    }
+
+    #[test]
+    fn remove_takes_the_selected_markers_out_and_each_removal_undoes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.detect_markers();
+        app.add_marker_box(0, [2.0, 30.0, 36.0, 8.0]);
+        let before = marker_lists(&app);
+        let listed = before.0.len() + before.1.len();
+        // Nothing selected: refused with a hint, nothing removed.
+        app.tab_mut().marker_selection.clear();
+        app.remove_markers();
+        assert!(app.status_error);
+        assert_eq!(marker_lists(&app), before);
+        // The first and the last row: both go, the selection with them.
+        app.tab_mut().marker_selection.only(0, 0);
+        app.tab_mut().marker_selection.toggle(0, listed - 1);
+        app.remove_markers();
+        assert!(!app.status_error, "{}", app.status);
+        let after = marker_lists(&app);
+        assert_eq!(after.0.len() + after.1.len(), listed - 2);
+        assert!(
+            app.tab()
+                .marker_selection
+                .rows(app.figure().unwrap(), 0)
+                .is_empty()
+        );
+        // A removed detection is not brought back by a new Detect.
+        app.detect_markers();
+        assert!(
+            !marker_lists(&app)
+                .0
+                .iter()
+                .any(|m| (m.0 - 19.5).abs() < 1.0 && (m.1 - 19.5).abs() < 1.0)
+        );
+        // Undo steps bring them back one at a time.
+        assert!(app.tab_mut().step_history(true).done);
+        assert!(app.tab_mut().step_history(true).done);
+        assert!(app.tab_mut().step_history(true).done);
+        assert_eq!(
+            marker_lists(&app).0.len() + marker_lists(&app).1.len(),
+            listed - 1
+        );
+    }
+
+    #[test]
+    fn clicking_a_marker_row_selects_it_pans_to_it_and_ctrl_click_toggles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.detect_markers();
+        app.add_marker_box(0, [2.0, 30.0, 36.0, 8.0]);
+        let (detected, boxed) = marker_lists(&app);
+        let all: Vec<_> = detected.into_iter().chain(boxed).collect();
+        let last = all.len() - 1;
+        let viewport = (300.0, 200.0);
+        app.select_marker_row(last, false, viewport);
+        let s = app.session().unwrap();
+        let (sx, sy) = s.view.image_to_screen(all[last].0, all[last].1);
+        assert!(
+            (sx - 150.0).abs() < 1e-6 && (sy - 100.0).abs() < 1e-6,
+            "{sx} {sy}"
+        );
+        assert_eq!(app.selected_marker_rows(0), vec![last]);
+        // Ctrl+click on another row adds it (and pans to it); on a selected row takes it out.
+        app.select_marker_row(0, true, viewport);
+        assert_eq!(app.selected_marker_rows(0), vec![0, last]);
+        app.select_marker_row(last, true, viewport);
+        assert_eq!(app.selected_marker_rows(0), vec![0]);
+        // A click on a row that is not there changes nothing.
+        app.select_marker_row(99, false, viewport);
+        assert_eq!(app.selected_marker_rows(0), vec![0]);
+    }
+
+    #[test]
+    fn a_marker_mode_drag_adds_a_marker_and_a_click_selects_a_listed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.tab_mut().mode = state::Mode::Marker;
+        // The Marker button's mode shows the Markers table.
+        app.set_markers_view(false);
+        let scene_action = |app: &mut App, from: (f64, f64), to: (f64, f64)| {
+            let tab = app.tabs.active_mut();
+            let s = tab.session.as_mut().unwrap();
+            let scene = Scene {
+                mode: tab.mode,
+                view: &s.view,
+                figure: s.figure(),
+                active: tab.selection.active,
+                placing: false,
+                marker_scale: 1.0,
+                brush: Brush::default(),
+            };
+            let (drag, _) = Drag::press(&scene, false, state::BUTTON_LEFT, from);
+            let mut drag = drag;
+            let mut view = s.view.clone();
+            drag.moved(&mut view, to);
+            let box_shown = drag.marker_box();
+            let (_, action) = drag.release(&scene, state::BUTTON_LEFT, to);
+            (box_shown, action)
+        };
+        // Drag a box round the disk (zoom 1, offset 0: screen = image).
+        let (shown, action) = scene_action(&mut app, (10.0, 10.0), (30.0, 30.0));
+        assert!(shown.is_some(), "the box is shown while dragging");
+        let Action::AddMarker {
+            dataset,
+            x,
+            y,
+            width,
+            height,
+        } = action
+        else {
+            panic!("a drag adds a marker: {action:?}");
+        };
+        app.add_marker_box(dataset, [x, y, width, height]);
+        assert!(!app.status_error, "{}", app.status);
+        let (detected, boxed) = marker_lists(&app);
+        assert_eq!(detected.len() + boxed.len(), 1);
+        assert!(app.tab().markers_view);
+        // A click on the listed marker selects its row.
+        app.tab_mut().marker_selection.clear();
+        let at = (detected.iter().chain(&boxed).next().copied()).unwrap();
+        let (_, action) = scene_action(&mut app, at, at);
+        let Action::SelectMarker { dataset, marker } = action else {
+            panic!("a click selects: {action:?}");
+        };
+        app.select_marker_on_canvas(dataset, marker);
+        assert_eq!(app.selected_marker_rows(0), vec![0]);
     }
 }

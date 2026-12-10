@@ -19,7 +19,7 @@ pub use digiplot_core::control::{
 use digiplot_core::{
     AxisScale, CalibrationPoint, ColourMetric, ColourSpec, CropRegion, CsvLayout, DatasetRef,
     DetectedAxes, FigureInfo, FigureRef, MetaField, MetaValue, OpOutcome, Operation, Point,
-    TraceKind, ZoneMode, ZoneShape, format_hex,
+    ProjectState, TraceKind, ZoneMode, ZoneShape, format_hex,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -141,8 +141,10 @@ const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its a
     value from the label (log10 for a log axis). 6. image_colours, then add_dataset per curve \
     with its colour, named as the LiterArthur record text (species, reaction, particle). \
     7. auto_trace (a line, or markers) or add_points by hand; fix with move_point and \
-    remove_point. add_zone (include, exclude) keeps auto_trace off a legend or a neighbouring \
-    curve of the same colour; view with zones_of shows them. 8. view again and project_state to check the Points and their values against \
+    remove_point; detect_markers, list_markers, add_marker, remove_marker and markers_to_points \
+    curate a dataset's markers before they become points. add_zone (include, exclude) keeps \
+    auto_trace off a legend or a neighbouring curve of the same colour; view with zones_of shows \
+    them. 8. view again and project_state to check the Points and their values against \
     the figure. 9. set_metadata (paper, page, figure, source, record_type, x_condition, x_unit, \
     y_unit, note, snap_x). 10. export: writes the Export and the Overlay into the Figure's folder \
     and returns the `literarthur digitise …` line, which you run yourself (digiplot never runs \
@@ -584,6 +586,49 @@ struct RemovePointArgs {
     point: usize,
 }
 
+/// Arguments of `add_marker`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AddMarkerArgs {
+    #[serde(flatten)]
+    target: Target,
+    /// The dataset: its index (from 0) or its exact name.
+    #[schemars(with = "DatasetSchema")]
+    dataset: Value,
+    /// Left edge of the box, full-image pixels.
+    x: f64,
+    /// Top edge of the box, full-image pixels (y down).
+    y: f64,
+    /// Width of the box in pixels.
+    width: f64,
+    /// Height of the box in pixels.
+    height: f64,
+}
+
+/// Arguments of `remove_marker`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RemoveMarkerArgs {
+    #[serde(flatten)]
+    target: Target,
+    /// The dataset: its index (from 0) or its exact name.
+    #[schemars(with = "DatasetSchema")]
+    dataset: Value,
+    /// Index of the marker in the Marker list (as in list_markers); later ones move down one.
+    index: usize,
+}
+
+/// Arguments of `markers_to_points`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MarkersToPointsArgs {
+    #[serde(flatten)]
+    target: Target,
+    /// The dataset: its index (from 0) or its exact name.
+    #[schemars(with = "DatasetSchema")]
+    dataset: Value,
+    /// Indices of the markers to turn into points (as in list_markers), in that order. Default:
+    /// every listed marker.
+    indices: Option<Vec<usize>>,
+}
+
 /// What auto_trace looks for.
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -892,6 +937,76 @@ fn metadata_fields(fields: Map<String, Value>) -> Result<BTreeMap<MetaField, Met
         out.insert(field, parsed);
     }
     Ok(out)
+}
+
+/// One marker of `list_markers`.
+#[derive(Debug, Serialize)]
+struct ListedMarker {
+    index: usize,
+    px: f64,
+    py: f64,
+    /// Data value, once the Calibration is complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    y: Option<f64>,
+    /// `detected` or `boxed`.
+    kind: &'static str,
+}
+
+/// The Marker list of `dataset` in `state`, as `list_markers` returns it.
+fn list_markers_of(state: &ProjectState, dataset: DatasetRef) -> Result<Value, String> {
+    let found = match &dataset {
+        DatasetRef::Index(i) => state.datasets.get(*i),
+        DatasetRef::Name(n) => state.datasets.iter().find(|d| &d.name == n),
+    };
+    let Some(d) = found else {
+        let names: Vec<String> = state
+            .datasets
+            .iter()
+            .map(|d| format!("{} ({})", d.index, d.name))
+            .collect();
+        return Err(format!(
+            "no dataset {dataset:?}; the datasets are: {}",
+            names.join(", ")
+        ));
+    };
+    let c = &state.calibration;
+    let calibration = digiplot_core::Calibration {
+        x_scale: c.x_scale,
+        y_scale: c.y_scale,
+        x1: c.x1,
+        x2: c.x2,
+        y1: c.y1,
+        y2: c.y2,
+        rotation_correction: c.rotation_correction,
+        shared_origin: c.shared_origin,
+    };
+    let mut markers = Vec::new();
+    if let Some(list) = &d.markers {
+        let kinds = list
+            .detected
+            .iter()
+            .map(|p| (p, "detected"))
+            .chain(list.boxed.iter().map(|p| (p, "boxed")));
+        for (index, (p, kind)) in kinds.enumerate() {
+            let value = calibration.to_value(p.px, p.py).ok();
+            markers.push(ListedMarker {
+                index,
+                px: p.px,
+                py: p.py,
+                x: value.map(|v| v.0),
+                y: value.map(|v| v.1),
+                kind,
+            });
+        }
+    }
+    Ok(json!({
+        "dataset": d.index,
+        "name": d.name,
+        "calibrated": c.complete,
+        "markers": markers,
+    }))
 }
 
 fn to_text<T: Serialize>(value: &T) -> Result<String, String> {
@@ -1294,6 +1409,107 @@ impl DigiplotMcp {
     }
 
     #[tool(
+        description = "Remove every point of a dataset (by index or exact name), with no \
+                       confirmation. One undo step. Refused when the dataset has no points.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    fn clear_points(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
+        self.apply(
+            &a.target,
+            Operation::ClearPoints {
+                dataset: dataset_ref(a.dataset)?,
+            },
+        )
+    }
+
+    #[tool(
+        description = "Rebuild a dataset's detected markers (its Marker list) from the dataset's \
+                       colour, metric and tolerance, over the area auto_trace searches (Crop \
+                       region, axis frame, trace zones). Boxed markers are kept; a detection \
+                       near a removed or boxed marker is left out. One undo step. Next: \
+                       list_markers, then add_marker / remove_marker, then markers_to_points.",
+        annotations(read_only_hint = false)
+    )]
+    fn detect_markers(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
+        self.apply(
+            &a.target,
+            Operation::DetectMarkers {
+                dataset: dataset_ref(a.dataset)?,
+            },
+        )
+    }
+
+    #[tool(
+        description = "List a dataset's Marker list: each marker's `index` (the one remove_marker \
+                       and markers_to_points take; detected markers first, then boxed ones), \
+                       pixel position px/py, data value x/y (once the Calibration is complete) \
+                       and `kind` (`detected` or `boxed`). Empty before detect_markers or \
+                       add_marker.",
+        annotations(read_only_hint = true)
+    )]
+    fn list_markers(&self, Parameters(a): Parameters<DatasetArgs>) -> Result<String, String> {
+        let figure = a.target.figure()?;
+        let state = self.exec().state(a.target.path(), figure.as_ref())?;
+        to_text(&list_markers_of(&state.state, dataset_ref(a.dataset)?)?)
+    }
+
+    #[tool(
+        description = "Add a marker to a dataset's Marker list by drawing a box (x, y = top-left \
+                       corner, width, height, full-image pixels) round one symbol. The marker \
+                       goes at the centroid of the dataset-colour pixels in the box, else at the \
+                       box centre. If a listed marker already lies in the box, nothing is added \
+                       and `selected_marker` names it. One undo step.",
+        annotations(read_only_hint = false)
+    )]
+    fn add_marker(&self, Parameters(a): Parameters<AddMarkerArgs>) -> Result<String, String> {
+        self.apply(
+            &a.target,
+            Operation::AddMarker {
+                dataset: dataset_ref(a.dataset)?,
+                x: a.x,
+                y: a.y,
+                width: a.width,
+                height: a.height,
+            },
+        )
+    }
+
+    #[tool(
+        description = "Remove the marker at `index` (see list_markers) from a dataset's Marker \
+                       list. A detected marker's position is remembered, so detect_markers does \
+                       not bring it back. One undo step.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    fn remove_marker(&self, Parameters(a): Parameters<RemoveMarkerArgs>) -> Result<String, String> {
+        self.apply(
+            &a.target,
+            Operation::RemoveMarker {
+                dataset: dataset_ref(a.dataset)?,
+                index: a.index,
+            },
+        )
+    }
+
+    #[tool(
+        description = "Add points to a dataset at its listed markers: those in `indices` (see \
+                       list_markers), in that order, else all of them. A marker with a point \
+                       within 2 pixels already is skipped. One undo step.",
+        annotations(read_only_hint = false)
+    )]
+    fn markers_to_points(
+        &self,
+        Parameters(a): Parameters<MarkersToPointsArgs>,
+    ) -> Result<String, String> {
+        self.apply(
+            &a.target,
+            Operation::MarkersToPoints {
+                dataset: dataset_ref(a.dataset)?,
+                indices: a.indices,
+            },
+        )
+    }
+
+    #[tool(
         description = "Fill a dataset with points found from its colour: kind `line` follows the \
                        curve and samples it at the snap_x metadata values when set, else at n \
                        points spread by `sampling` (Line sampling): `along_curve`, the default, \
@@ -1594,17 +1810,22 @@ mod tests {
             [
                 "add_dataset",
                 "add_figure",
+                "add_marker",
                 "add_points",
                 "add_zone",
                 "auto_trace",
+                "clear_points",
                 "clear_zones",
                 "detect_axes",
+                "detect_markers",
                 "export",
                 "export_all",
                 "export_csv",
                 "image_colours",
                 "list_figures",
+                "list_markers",
                 "list_tabs",
+                "markers_to_points",
                 "move_point",
                 "new_project",
                 "open_project",
@@ -1612,6 +1833,7 @@ mod tests {
                 "recolour_dataset",
                 "redo",
                 "remove_dataset",
+                "remove_marker",
                 "remove_point",
                 "rename_dataset",
                 "save",

@@ -117,7 +117,13 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `add_points` | Append pixel points to a dataset. |
 | `move_point` | Move one point. |
 | `remove_point` | Remove one point. |
+| `clear_points` | Remove every point of a dataset (one undo step, no confirmation); refused with "Dataset NAME has no Points" when it has none. |
 | `auto_trace` | Auto-trace a dataset from its colour: `line` or `markers`; optional `n`, `sampling` (see Line sampling), `follow_hidden` (see Hidden stretches), `metric` and `tolerance` (see Colour metric). |
+| `detect_markers` | Rebuild a dataset's detected markers (its Marker list) with the Marker detector, over the area `auto_trace` searches and by the dataset's colour, metric and tolerance. Boxed markers are kept; a detection near a removed or boxed marker is left out. Needs the image. One undo step. |
+| `list_markers` | A dataset's Marker list: per marker its `index`, pixel `px`/`py`, data value `x`/`y` (once the Calibration is complete) and `kind` (`detected` or `boxed`). Read only. |
+| `add_marker` | Add a marker by a box (`x`, `y` top-left, `width`, `height`, pixels): at the centroid of the dataset-colour pixels in it, else its centre. Needs the image. If a listed marker lies in the box, nothing is added and the result's `selected_marker` names it; else `new_marker` is the new index. One undo step. |
+| `remove_marker` | Remove the marker at `index` of the list; a detected one is remembered as removed, so `detect_markers` does not bring it back. One undo step. |
+| `markers_to_points` | Add points at the listed markers in `indices` (in that order), else at all of them, skipping a marker with a point within 2 pixels already. One undo step. |
 | `set_trace_settings` | Store a dataset's colour `metric` and `tolerance` with the Project (one undo step). |
 | `add_zone` | Add a trace zone stamp (`rect`, `circle` or `stroke`; `include`, `exclude` or `erase`) to a dataset (one undo step; see Trace zones). |
 | `clear_zones` | Remove all trace zone stamps of a dataset (one undo step). |
@@ -142,8 +148,9 @@ Calibration, datasets, metadata, Export and Overlay. `list_figures` names them (
 its index (a number) or its exact slug (text): all the Operation tools (`set_crop`,
 `set_calibration`, `set_rotation_correction`, `set_shared_origin`, `add_dataset`,
 `rename_dataset`, `recolour_dataset`, `remove_dataset`, `add_points`, `move_point`,
-`remove_point`, `auto_trace`, `set_trace_settings`, `add_zone`, `clear_zones`, `set_metadata`), the
-views and queries (`project_state`, `view`, `detect_axes`, `image_colours`) and the exports
+`remove_point`, `clear_points`, `auto_trace`, `detect_markers`, `add_marker`, `remove_marker`,
+`markers_to_points`, `set_trace_settings`, `add_zone`, `clear_zones`, `set_metadata`), the
+views and queries (`project_state`, `list_markers`, `view`, `detect_axes`, `image_colours`) and the exports
 (`export`, `export_csv`). `undo`, `redo`, `save`, `list_figures`, `add_figure` and `export_all`
 act on the whole Project and take no `figure`. (`set_metadata`'s field `figure`, "Fig. 3", is the
 Figure's name, not this argument.)
@@ -288,6 +295,10 @@ loads with none. The Export is unchanged.
    or set the dataset's `metric` and `tolerance` with `set_trace_settings`. To keep a trace off a
    legend or another curve of the same colour, `add_zone` first (`include` the plot area of the
    curve, `exclude` the legend) and check with `view` and `zones_of`.
+   For markers you want to curate first: `detect_markers`, `list_markers` (indices, positions,
+   values), `add_marker` by a box for a symbol the detector missed, `remove_marker` for a false
+   one, then `markers_to_points` to turn the list into points. `detect_markers` and `add_marker`
+   need the image, headless and live alike.
 8. `view` again and `project_state` to check the points against the figure.
 9. `set_metadata`.
 10. `export`, then for the whole Project `export_csv` or `export_all` if a CSV is wanted.

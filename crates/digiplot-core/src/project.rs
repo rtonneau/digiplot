@@ -166,6 +166,44 @@ pub struct Dataset {
     /// where they overlap. None in a Project saved before they existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<ZoneStamp>,
+    /// The Marker list (ADR 0013): `None` until the first Detect or box, and in a Project saved
+    /// before it existed. When present, Snap's Markers option snaps onto it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markers: Option<MarkerList>,
+}
+
+/// A Dataset's Marker list (ADR 0013): the reviewed Marker symbols of its colour, each a pixel
+/// position in the full image. A listed marker is addressed by its index in
+/// [`MarkerList::listed`]: the `detected` markers first, then the `boxed` ones.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MarkerList {
+    /// Markers the detector found; `detect_markers` rebuilds this field and leaves the others.
+    #[serde(default)]
+    pub detected: Vec<Point>,
+    /// Markers added by drawing a box (`add_marker`); a re-Detect keeps them.
+    #[serde(default)]
+    pub boxed: Vec<Point>,
+    /// Positions of detected markers the user removed (`remove_marker`): a re-Detect does not
+    /// bring a detection near one of them back. Not a target of Snap.
+    #[serde(default)]
+    pub removed: Vec<Point>,
+}
+
+impl MarkerList {
+    /// The listed markers, detected then boxed: the order their indices count in.
+    pub fn listed(&self) -> impl Iterator<Item = Point> + '_ {
+        self.detected.iter().chain(&self.boxed).copied()
+    }
+
+    /// How many markers are listed (`detected` plus `boxed`).
+    pub fn len(&self) -> usize {
+        self.detected.len() + self.boxed.len()
+    }
+
+    /// True if no marker is listed (removed positions do not count).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl Dataset {
@@ -538,6 +576,7 @@ impl Figure {
             metric: None,
             tolerance: None,
             zones: Vec::new(),
+            markers: None,
         });
         Ok(self.datasets.len() - 1)
     }
@@ -830,6 +869,56 @@ mod tests {
                 height: 40.0,
             },
         }
+    }
+
+    #[test]
+    fn a_dataset_saved_without_a_marker_list_has_none_and_stores_none() {
+        let old = r#"{"name": "OH", "points": [], "colour": [1, 2, 3], "zones": []}"#;
+        let d: Dataset = serde_json::from_str(old).unwrap();
+        assert_eq!(d.markers, None);
+        assert!(!serde_json::to_string(&d).unwrap().contains("markers"));
+
+        // A Figure from before the list loads too.
+        let figure = r#"{"datasets": [{"name": "OH", "points": []}]}"#;
+        let p: Figure = serde_json::from_str(figure).unwrap();
+        assert_eq!(p.datasets[0].markers, None);
+    }
+
+    #[test]
+    fn a_marker_list_round_trips_with_its_documented_json() {
+        let mut p = Figure::new("fig");
+        let a = p.add_dataset("OH").unwrap();
+        let pt = |px, py| Point { px, py };
+        let list = MarkerList {
+            detected: vec![pt(1.5, 2.5), pt(3.0, 4.0)],
+            boxed: vec![pt(5.0, 6.0)],
+            removed: vec![pt(7.0, 8.0)],
+        };
+        p.datasets[a].markers = Some(list.clone());
+        let json = serde_json::to_value(&p.datasets[a]).unwrap();
+        assert_eq!(
+            json["markers"],
+            serde_json::json!({
+                "detected": [{"px": 1.5, "py": 2.5}, {"px": 3.0, "py": 4.0}],
+                "boxed": [{"px": 5.0, "py": 6.0}],
+                "removed": [{"px": 7.0, "py": 8.0}],
+            })
+        );
+        let back: Figure = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(
+            list.listed().collect::<Vec<_>>(),
+            vec![pt(1.5, 2.5), pt(3.0, 4.0), pt(5.0, 6.0)],
+            "detected, then boxed"
+        );
+        assert_eq!(list.len(), 3);
+
+        // A list with nothing listed is still a list (Snap then has no marker to go to).
+        p.datasets[a].markers = Some(MarkerList::default());
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains(r#""markers":{"detected":[],"boxed":[],"removed":[]}"#));
+        let back: Figure = serde_json::from_str(&text).unwrap();
+        assert!(back.datasets[a].markers.as_ref().unwrap().is_empty());
     }
 
     #[test]

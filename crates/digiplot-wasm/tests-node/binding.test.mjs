@@ -514,7 +514,7 @@ test("shortcut help and modes", () => {
   editor.openImage("m.png", png(30, 30), 0);
   assert.equal(editor.setMode("nonsense"), false);
   assert.equal(editor.status().error, true);
-  for (const m of ["crop", "calibrate", "pick", "zone", "navigate"]) {
+  for (const m of ["crop", "calibrate", "pick", "zone", "marker", "navigate"]) {
     assert.ok(editor.setMode(m));
     assert.equal(editor.mode(), m);
   }
@@ -662,5 +662,218 @@ test("setSnapOptions: Markers only, Lines only on an empty circle, Grid for Poin
   assert.equal(grid?.kind, "horizontal");
   editor.setSnapOptions(false, false, false);
   assert.equal(hover(editor, 30, 40.4), null);
+  editor.free();
+});
+
+/** A 200 x 200 white image with an open red ring (radius 10, 2 px wide) at each of `centres`. */
+function ringsImage(centres) {
+  return pixelPng(200, 200, (x, y) =>
+    centres.some(([cx, cy]) => Math.abs(Math.hypot(x - cx, y - cy) - 10) <= 1) ? [255, 0, 0] : [255, 255, 255],
+  );
+}
+
+const RINGS = [
+  [40, 40],
+  [100, 80],
+  [160, 150],
+];
+
+/** The binding's Editor with the rings image and (unless `dataset` is false) an active red Dataset. */
+function ringsEditor(dataset = true) {
+  const editor = new Editor();
+  editor.setViewport(800, 800);
+  editor.openImage("rings.png", ringsImage(RINGS), 0);
+  if (dataset) {
+    assert.ok(editor.addDataset("red"));
+    assert.ok(editor.setColourHex("#ff0000"));
+  }
+  return editor;
+}
+
+const markerAt = (m, [cx, cy]) => Math.abs(m.x - (cx + 0.5)) < 1 && Math.abs(m.y - (cy + 0.5)) < 1;
+
+test("Marker list: Detect, rows, selection that pans, Add as Points, Remove, all undoable", () => {
+  let editor = new Editor();
+  editor.setViewport(800, 800);
+  assert.equal(editor.markers(), null, "no tab open");
+  assert.equal(editor.detectMarkers(), false);
+  editor.free();
+
+  // No Dataset yet: the panel says so and every Operation is refused on the status line.
+  editor = ringsEditor(false);
+  let panel = editor.markers();
+  assert.equal(panel.hasDataset, false);
+  assert.equal(panel.title, "Markers (no Dataset yet)");
+  assert.equal(panel.addText, "Add as Points");
+  assert.equal(panel.view, false);
+  for (const refused of [() => editor.detectMarkers(), () => editor.markersToPoints(), () => editor.removeMarkers()]) {
+    assert.equal(refused(), false);
+    assert.equal(editor.status().error, true);
+  }
+  assert.equal(editor.addMarker(10, 10, 20, 20), false);
+  editor.free();
+
+  editor = ringsEditor();
+  panel = editor.markers();
+  assert.equal(panel.hasDataset, true);
+  assert.equal(panel.title, "Markers of red (0)");
+  assert.deepEqual([panel.canAdd, panel.canRemove, panel.rows.length], [false, false, 0]);
+  assert.equal(editor.scene().markers.length, 0);
+
+  // Detect lists the three rings, top to bottom, in one undo step, with no value until the
+  // Calibration is complete.
+  assert.ok(editor.detectMarkers(), editor.status().text);
+  panel = editor.markers();
+  assert.equal(panel.title, "Markers of red (3)");
+  assert.equal(panel.addText, "Add all 3 as Points");
+  assert.deepEqual(panel.rows.map((r) => r.kind), ["detected", "detected", "detected"]);
+  assert.deepEqual(panel.rows.map((r) => [r.x, r.y]), [["—", "—"], ["—", "—"], ["—", "—"]]);
+  const drawn = editor.scene().markers;
+  assert.equal(drawn.length, 3);
+  assert.ok(drawn.every((m) => m.colour === "#ff0000" && m.active && !m.selected));
+  RINGS.forEach((c, i) => assert.ok(markerAt(drawn[i], c), `marker ${i} at ${drawn[i].x}, ${drawn[i].y}`));
+  assert.ok(editor.undo());
+  assert.equal(editor.markers().rows.length, 0);
+  assert.ok(editor.redo());
+  assert.equal(editor.markers().rows.length, 3);
+
+  // A row click selects it and pans the view so the marker is at the canvas centre, zoom unchanged.
+  const zoom = editor.scene().view.zoom;
+  assert.ok(editor.selectMarker(2, false));
+  const [sx, sy] = screen(editor, drawn[2].x, drawn[2].y);
+  assert.ok(close(sx, 400, 1e-6) && close(sy, 400, 1e-6), `centred at ${sx}, ${sy}`);
+  assert.equal(editor.scene().view.zoom, zoom);
+  assert.deepEqual(editor.markers().rows.map((r) => r.selected), [false, false, true]);
+  assert.deepEqual(editor.scene().markers.map((m) => m.selected), [false, false, true]);
+  assert.equal(editor.markers().addText, "Add 1 selected as Points");
+  assert.equal(editor.markers().canRemove, true);
+  // Ctrl+click adds a row (and pans to it) and takes a selected one out.
+  assert.ok(editor.selectMarker(0, true));
+  assert.deepEqual(editor.markers().rows.map((r) => r.selected), [true, false, true]);
+  assert.ok(editor.selectMarker(2, true));
+  assert.deepEqual(editor.markers().rows.map((r) => r.selected), [true, false, false]);
+  assert.equal(editor.selectMarker(99, false), false, "no such row");
+
+  // Add as Points: the selected row, then every marker, each one undo step.
+  assert.ok(editor.markersToPoints());
+  assert.equal(editor.scene().points.length, 1);
+  assert.ok(markerAt(editor.scene().points[0], RINGS[0]));
+  assert.ok(editor.selectMarker(0, true)); // out of the selection: none selected
+  assert.equal(editor.markers().addText, "Add all 3 as Points");
+  assert.ok(editor.markersToPoints());
+  assert.equal(editor.scene().points.length, 3, "the marker that has its Point is skipped");
+  assert.ok(editor.undo());
+  assert.equal(editor.scene().points.length, 1);
+  assert.ok(editor.undo());
+  assert.equal(editor.scene().points.length, 0);
+
+  // Remove: nothing selected is refused with a hint; two selected go, last first, one undo step
+  // each; a re-Detect does not bring a removed one back.
+  editor.selectMarker(0, false);
+  editor.selectMarker(0, true);
+  assert.equal(editor.removeMarkers(), false);
+  assert.equal(editor.status().error, true);
+  editor.selectMarker(0, false);
+  editor.selectMarker(2, true);
+  assert.ok(editor.removeMarkers());
+  assert.equal(editor.markers().rows.length, 1);
+  assert.ok(markerAt(editor.scene().markers[0], RINGS[1]));
+  assert.equal(editor.markers().canRemove, false, "the selection went with them");
+  assert.ok(editor.detectMarkers());
+  assert.equal(editor.markers().rows.length, 1, "removed detections stay removed");
+  // The re-Detect changed nothing, so it is no undo step: two undos bring both rings back.
+  assert.ok(editor.undo());
+  assert.equal(editor.markers().rows.length, 2);
+  assert.ok(editor.undo());
+  assert.equal(editor.markers().rows.length, 3);
+  assert.deepEqual(editor.markers().rows.map((r) => r.selected), [false, false, false], "undo drops the selection");
+  editor.free();
+});
+
+test("Markers view and Marker mode: a box adds a boxed marker, a click selects a listed one", () => {
+  const editor = ringsEditor();
+  assert.equal(editor.markers().view, false);
+  editor.setMarkersView(true);
+  assert.equal(editor.markers().view, true);
+  editor.setMarkersView(false);
+  assert.equal(editor.markers().view, false);
+  // Marker mode shows the Markers table and has a hint of its own.
+  assert.ok(editor.setMode("marker"));
+  assert.equal(editor.mode(), "marker");
+  assert.equal(editor.markers().view, true);
+  assert.ok(editor.modeHint("marker").startsWith("Marker:"));
+  assert.ok(editor.detectMarkers());
+  assert.equal(editor.markers().rows.length, 3);
+
+  const drag = (from, to) => {
+    const [fx, fy] = screen(editor, ...from);
+    const [tx, ty] = screen(editor, ...to);
+    editor.pointerMove(fx, fy, false);
+    editor.pointerDown(0, fx, fy, false);
+    editor.pointerMove(tx, ty, false);
+    return () => editor.pointerUp(0, tx, ty, false);
+  };
+
+  // A box round a listed ring selects it and adds nothing.
+  let release = drag([85, 65], [115, 95]);
+  const shown = editor.scene().markerDrag;
+  assert.ok(shown && close(shown.x, 85, 1e-6) && close(shown.width, 30, 1e-6), "the box is shown while dragging");
+  release();
+  assert.equal(editor.scene().markerDrag, null);
+  assert.equal(editor.markers().rows.length, 3);
+  assert.deepEqual(editor.markers().rows.map((r) => r.selected), [false, true, false]);
+
+  // Remove that ring, then box it again: it comes back as a boxed marker (the last row), selected,
+  // in one undo step.
+  assert.ok(editor.removeMarkers());
+  assert.equal(editor.markers().rows.length, 2);
+  release = drag([85, 65], [115, 95]);
+  release();
+  let rows = editor.markers().rows;
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map((r) => r.kind), ["detected", "detected", "boxed"]);
+  assert.deepEqual(rows.map((r) => r.selected), [false, false, true]);
+  assert.ok(markerAt(editor.scene().markers[2], RINGS[1]));
+  assert.ok(editor.undo());
+  assert.equal(editor.markers().rows.length, 2);
+  assert.ok(editor.redo());
+  assert.equal(editor.markers().rows.length, 3);
+
+  // A click on a listed marker selects its row.
+  editor.selectMarker(0, false);
+  click(editor, 160.5, 150.5);
+  rows = editor.markers().rows;
+  assert.deepEqual(rows.map((r) => r.selected), [false, true, false]);
+  assert.ok(editor.status().text.startsWith("Selected marker 2 of red"), editor.status().text);
+  click(editor, 40.5, 40.5);
+  assert.deepEqual(editor.markers().rows.map((r) => r.selected), [true, false, false]);
+
+  // A box with no area is refused; a drag cancelled applies nothing.
+  const before = editor.markers().rows.length;
+  assert.equal(editor.addMarker(5, 5, 0, 4), false);
+  assert.equal(editor.status().error, true);
+  drag([10, 10], [30, 30]);
+  editor.pointerCancel();
+  assert.equal(editor.markers().rows.length, before);
+  editor.free();
+});
+
+test("Pick snaps onto a listed marker of the Dataset's Marker list", () => {
+  const editor = ringsEditor();
+  assert.ok(editor.detectMarkers());
+  assert.ok(editor.setMode("pick"));
+  const [x, y] = screen(editor, 101.5, 79);
+  editor.pointerMove(x, y, false);
+  const preview = editor.scene().snapPreview;
+  assert.equal(preview?.kind, "marker");
+  assert.ok(Math.abs(preview.x - 100.5) < 1 && Math.abs(preview.y - 80.5) < 1, `${preview.x}, ${preview.y}`);
+  editor.pointerDown(0, x, y, false);
+  editor.pointerUp(0, x, y, false);
+  const points = editor.scene().points;
+  assert.equal(points.length, 1);
+  assert.ok(markerAt(points[0], RINGS[1]), `${points[0].x}, ${points[0].y}`);
+  // Alt places freely.
+  editor.pointerMove(x, y, true);
+  assert.equal(editor.scene().snapPreview, null);
   editor.free();
 });

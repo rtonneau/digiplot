@@ -13,9 +13,9 @@
 
 use crate::{
     Calibration, CalibrationPoint, CalibrationSlot, ColourMetric, Dataset, DatasetRef, Figure,
-    History, Metadata, OpError, OpOutcome, Operation, Point, ProjectError, RgbaImage, SnapKind,
-    SnapOptions, TraceKind, ZoneMode, ZoneShape, ZoneStamp, apply, export_order, format_value,
-    snap_to_line,
+    History, MarkerList, Metadata, OpError, OpOutcome, Operation, Point, ProjectError, RgbaImage,
+    SnapKind, SnapOptions, TraceKind, ZoneMode, ZoneShape, ZoneStamp, apply, export_order,
+    format_value, snap_to_line,
 };
 // The text rules of the fields live in core (an agent's Operations use them too).
 pub use crate::{MetaField, UNSET, field_text, format_hex, parse_hex, parse_value, set_field};
@@ -54,6 +54,9 @@ pub enum Mode {
     Pick,
     /// Left drag paints the active Dataset's Trace zone with the [`Brush`].
     Zone,
+    /// Left drag draws a box that adds a Marker to the active Dataset's Marker list; a click on a
+    /// listed marker selects it.
+    Marker,
 }
 
 /// The Trace zone brush: what a stroke does (include, exclude, or erase either) and its radius
@@ -146,6 +149,33 @@ pub fn clear_zone_stamps(
             dataset: DatasetRef::Index(dataset),
         },
     )
+}
+
+/// Remove every Point of a Dataset of the Figure at index `figure` through the shared Operation:
+/// one undo step. Refused when the Dataset has no Points.
+pub fn clear_points(
+    history: &mut History,
+    figure: usize,
+    dataset: usize,
+) -> Result<OpOutcome, OpError> {
+    apply(
+        history,
+        figure,
+        Operation::ClearPoints {
+            dataset: DatasetRef::Index(dataset),
+        },
+    )
+}
+
+/// The "Clear points" button under the Points table: the confirmation text and whether the
+/// button is enabled (a Dataset with no Points has nothing to clear).
+pub fn clear_points_prompt(dataset_name: &str, points: usize) -> (String, bool) {
+    let question = if points == 1 {
+        format!("Delete the 1 Point of {dataset_name}?")
+    } else {
+        format!("Delete all {points} Points of {dataset_name}?")
+    };
+    (question, points > 0)
 }
 
 /// The Calibration points in the order they are set.
@@ -560,7 +590,32 @@ pub fn snap_point(
     unchanged
 }
 
+/// The listed marker of `list` nearest to `at` within `radius` image pixels of its centre, if
+/// any; of markers equally near, the lower position (smaller y, then x), so the result is
+/// deterministic. Removed positions are not listed, so they are never found.
+fn nearest_listed_marker(list: &MarkerList, at: (f64, f64), radius: f64) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, (f64, f64))> = None;
+    for m in list.listed() {
+        let d = distance(at, (m.px, m.py));
+        if d > radius {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((bd, (bx, by))) => d < *bd || (d == *bd && (m.py, m.px) < (*by, *bx)),
+        };
+        if better {
+            best = Some((d, (m.px, m.py)));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
 /// [`snap_point`] with the colour, metric and tolerance of `dataset`; no Dataset means no snap.
+/// When the Dataset has a Marker list (ADR 0013), the Markers step snaps onto the nearest listed
+/// marker within [`SNAP_RADIUS`] screen pixels of the position (a removed one is not listed, a
+/// boxed one is) and never detects live; without a list it detects live as [`snap_point`] does.
+/// Lines and Grid are the same either way.
 pub fn snap_dataset_point(
     image: &RgbaImage,
     at: (f64, f64),
@@ -577,6 +632,23 @@ pub fn snap_dataset_point(
             kind: PointSnapKind::None,
         };
     };
+    let mut options = options;
+    if let Some(list) = d.markers.as_ref().filter(|_| options.markers) {
+        if on
+            && !alt
+            && zoom.is_finite()
+            && zoom > 0.0
+            && let Some((x, y)) = nearest_listed_marker(list, at, SNAP_RADIUS / zoom)
+        {
+            return PointSnap {
+                x,
+                y,
+                kind: PointSnapKind::MarkerSymbol,
+            };
+        }
+        // The list decides the Markers step: no live detection behind it.
+        options.markers = false;
+    }
     snap_point(
         image,
         at,
@@ -673,7 +745,10 @@ pub fn moving_point_snapped(
 }
 
 /// The hint under the canvas in Pick mode.
-pub const PICK_HINT: &str = "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Clicks and drags snap (Snap on the View toolbar) to what the Snap options allow: Markers (the centre of a Marker symbol of the Dataset colour), Lines (the centre line of its curve) and Grid (lines and crossings), tried in that order; hold Alt to place freely. Ctrl+Z / Ctrl+Y undo, redo.";
+pub const PICK_HINT: &str = "Pick: a click adds a Point to the active Dataset, a drag on a Point moves it, a right click or Delete removes it. Clicks and drags snap (Snap on the View toolbar) to what the Snap options allow: Markers (the centre of a Marker symbol of the Dataset colour, or a marker of its Marker list when it has one), Lines (the centre line of its curve) and Grid (lines and crossings), tried in that order; hold Alt to place freely. Ctrl+Z / Ctrl+Y undo, redo.";
+
+/// The hint under the canvas in Marker mode.
+pub const MARKER_HINT: &str = "Marker: drag a box around a Marker symbol of the active Dataset to add it to its Marker list, click a listed marker to select it. Snap's Markers option snaps onto the Marker list when the Dataset has one, and detects live otherwise.";
 
 /// The Trace control's kind choices, in the order of the window's list.
 pub fn trace_kind(index: i32) -> TraceKind {
@@ -1073,6 +1148,35 @@ pub fn hit_cross(
     best.map(|(slot, _)| slot)
 }
 
+/// The listed marker of the Dataset `dataset` under the screen position `at`, within
+/// [`HIT_RADIUS`] times `scale`: its index in [`MarkerList::listed`]. The nearest wins; of markers
+/// equally near, the later one. Marker mode's hit test.
+pub fn hit_marker(
+    figure: &Figure,
+    view: &View,
+    at: (f64, f64),
+    dataset: usize,
+    scale: f64,
+) -> Option<usize> {
+    let list = figure.datasets.get(dataset)?.markers.as_ref()?;
+    let mut best: Option<(usize, f64)> = None;
+    for (i, m) in list.listed().enumerate() {
+        let dist = distance(view.image_to_screen(m.px, m.py), at);
+        if dist <= HIT_RADIUS * scale && best.is_none_or(|(_, b)| dist <= b) {
+            best = Some((i, dist));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// The box of a Marker drag between two image positions: the top-left corner and the size, or
+/// `None` when it has no positive width and height (the Operation refuses such a box).
+fn marker_box(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+    let (width, height) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
+    (width > 0.0 && height > 0.0).then_some((x, y, width, height))
+}
+
 /// The pointer drag in progress on the canvas.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Drag {
@@ -1110,6 +1214,18 @@ pub enum Drag {
         start: (f64, f64),
         grab: (f64, f64),
         current: (f64, f64),
+        moved: bool,
+    },
+    /// Drawing a Marker box on the Dataset `dataset` from `from` to `current` (image pixels, so a
+    /// wheel zoom during the drag keeps both corners on the image). `start` is the screen
+    /// position of the press and `hit` the listed marker (its index in [`MarkerList::listed`])
+    /// pressed on, if any: a release that never `moved` selects it, a drag adds a Marker by box.
+    MarkerBox {
+        dataset: usize,
+        start: (f64, f64),
+        from: (f64, f64),
+        current: (f64, f64),
+        hit: Option<usize>,
         moved: bool,
     },
     /// Painting a Trace zone stroke on the Dataset `dataset`: the image positions the pointer
@@ -1167,6 +1283,21 @@ pub enum Action {
     Paint {
         dataset: usize,
         stamp: ZoneStamp,
+    },
+    /// A finished Marker box (Marker mode): add a Marker to the Dataset's Marker list by the
+    /// box of top-left corner (`x`, `y`) and size (`width`, `height`), in image pixels.
+    AddMarker {
+        dataset: usize,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    /// A click on a listed marker (Marker mode): select it; `marker` is its index in
+    /// [`MarkerList::listed`].
+    SelectMarker {
+        dataset: usize,
+        marker: usize,
     },
 }
 
@@ -1265,6 +1396,20 @@ impl Drag {
                 }
                 None => (Drag::None, Action::NoDataset),
             },
+            Mode::Marker => match scene.active.filter(|a| *a < scene.figure.datasets.len()) {
+                Some(dataset) => (
+                    Drag::MarkerBox {
+                        dataset,
+                        start: at,
+                        from: image_at,
+                        current: image_at,
+                        hit: hit_marker(scene.figure, view, at, dataset, scene.marker_scale),
+                        moved: false,
+                    },
+                    Action::None,
+                ),
+                None => (Drag::None, Action::NoDataset),
+            },
             Mode::Calibrate if scene.placing => (Drag::Click { start: at }, Action::None),
             Mode::Calibrate => {
                 match hit_cross(&scene.figure.calibration, view, at, scene.marker_scale) {
@@ -1330,6 +1475,16 @@ impl Drag {
                 extend_stroke(points, view, at);
                 false
             }
+            Drag::MarkerBox {
+                start,
+                current,
+                moved,
+                ..
+            } => {
+                *moved = *moved || !is_click(*start, at);
+                *current = image_at;
+                false
+            }
             Drag::MovePoint {
                 start,
                 grab,
@@ -1377,6 +1532,33 @@ impl Drag {
                     Action::Paint {
                         dataset,
                         stamp: stroke_stamp(brush, points),
+                    }
+                }
+            }
+            Drag::MarkerBox {
+                dataset,
+                start,
+                from,
+                hit,
+                moved,
+                ..
+            } => {
+                if moved || !is_click(start, at) {
+                    let to = view.screen_to_image(at.0, at.1);
+                    match marker_box(from, to) {
+                        Some((x, y, width, height)) => Action::AddMarker {
+                            dataset,
+                            x,
+                            y,
+                            width,
+                            height,
+                        },
+                        None => Action::None,
+                    }
+                } else {
+                    match hit {
+                        Some(marker) => Action::SelectMarker { dataset, marker },
+                        None => Action::None,
                     }
                 }
             }
@@ -1463,6 +1645,21 @@ impl Drag {
 
     pub fn is_panning(&self) -> bool {
         matches!(self, Drag::Pan { moved: true, .. })
+    }
+
+    /// The Marker box being drawn: its Dataset and the two corners (image pixels), once the
+    /// pointer has moved.
+    pub fn marker_box(&self) -> Option<(usize, [(f64, f64); 2])> {
+        match *self {
+            Drag::MarkerBox {
+                dataset,
+                from,
+                current,
+                moved: true,
+                ..
+            } => Some((dataset, [from, current])),
+            _ => None,
+        }
     }
 
     /// The Dataset being painted and the stroke so far as a stamp, once it has a point.
@@ -2482,6 +2679,39 @@ mod tests {
         assert!(h.project().figures[0].datasets[0].zones.is_empty());
         assert!(h.undo());
         assert_eq!(h.project().figures[0].datasets[0].zones.len(), 4);
+    }
+
+    #[test]
+    fn clear_points_helper_clears_in_one_undo_step() {
+        let mut h = History::new(Project::new("fig"));
+        h.edit_figure(0, |p| {
+            let d = p.add_dataset("OH")?;
+            p.add_point(d, 1.0, 2.0)?;
+            p.add_point(d, 3.0, 4.0)
+        })
+        .unwrap();
+        let o = clear_points(&mut h, 0, 0).unwrap();
+        assert!(o.message.contains("2 points"), "{o:?}");
+        assert!(h.project().figures[0].datasets[0].points.is_empty());
+        // Nothing left: refused, and no undo step is added.
+        let before = h.clone();
+        assert!(clear_points(&mut h, 0, 0).is_err());
+        assert_eq!(h, before);
+        assert!(h.undo());
+        assert_eq!(h.project().figures[0].datasets[0].points.len(), 2);
+    }
+
+    #[test]
+    fn clear_points_prompt_text_and_enabled_state() {
+        assert_eq!(
+            clear_points_prompt("MC", 12),
+            ("Delete all 12 Points of MC?".to_string(), true)
+        );
+        assert_eq!(
+            clear_points_prompt("MC", 1),
+            ("Delete the 1 Point of MC?".to_string(), true)
+        );
+        assert!(!clear_points_prompt("MC", 0).1);
     }
 
     #[test]
@@ -4591,6 +4821,385 @@ mod tests {
                 "{}",
                 h.action
             );
+        }
+    }
+
+    // --- Marker list: snap and Marker mode (ticket 04, ADR 0013) ---
+
+    fn listed(detected: &[(f64, f64)], boxed: &[(f64, f64)], removed: &[(f64, f64)]) -> MarkerList {
+        let pts = |v: &[(f64, f64)]| v.iter().map(|&(px, py)| Point { px, py }).collect();
+        MarkerList {
+            detected: pts(detected),
+            boxed: pts(boxed),
+            removed: pts(removed),
+        }
+    }
+
+    /// A red-coloured Dataset with the Marker `list`.
+    fn dataset_with_list(list: Option<MarkerList>) -> Figure {
+        let mut fig = figure_with(RED);
+        fig.datasets[0].markers = list;
+        fig
+    }
+
+    fn snap_list(fig: &Figure, at: (f64, f64), options: SnapOptions, zoom: f64) -> PointSnap {
+        snap_dataset_point(
+            &options_image(),
+            at,
+            fig.datasets.first(),
+            zoom,
+            options,
+            true,
+            false,
+        )
+    }
+
+    #[test]
+    fn snap_goes_onto_a_boxed_marker_of_the_list() {
+        // (220, 20) is blank white image: only the list knows a marker there.
+        let fig = dataset_with_list(Some(listed(&[], &[(220.0, 20.0)], &[])));
+        let s = snap_list(&fig, (224.0, 23.0), MARKERS_ONLY, 1.0);
+        assert_eq!(
+            (s.x, s.y, s.kind),
+            (220.0, 20.0, PointSnapKind::MarkerSymbol)
+        );
+        // The radius is in screen pixels: 12 image pixels away is out of reach at zoom 1, in at 0.5.
+        let far = (232.0, 20.0);
+        assert!(!snap_list(&fig, far, MARKERS_ONLY, 1.0).snapped());
+        assert!(snap_list(&fig, far, MARKERS_ONLY, 0.5).snapped());
+        // Detected markers are listed too, and the nearer of two wins.
+        let fig = dataset_with_list(Some(listed(&[(100.0, 20.0)], &[(106.0, 20.0)], &[])));
+        let s = snap_list(&fig, (104.0, 20.0), MARKERS_ONLY, 1.0);
+        assert_eq!((s.x, s.y), (106.0, 20.0));
+        let s = snap_list(&fig, (101.0, 20.0), MARKERS_ONLY, 1.0);
+        assert_eq!((s.x, s.y), (100.0, 20.0));
+    }
+
+    #[test]
+    fn snap_ignores_a_removed_marker_and_does_not_detect_live() {
+        // The red symbol at (50.5, 50.5) is in `removed`: it is not a target, and with a list
+        // the image is not searched, so nothing is found there.
+        let fig = dataset_with_list(Some(listed(&[(220.0, 20.0)], &[], &[(50.5, 50.5)])));
+        let near_symbol = (53.0, 48.0);
+        let s = snap_list(&fig, near_symbol, MARKERS_ONLY, 1.0);
+        assert_eq!((s.x, s.y, s.kind), (53.0, 48.0, PointSnapKind::None));
+        // An empty list is still a list: no live detection either.
+        let empty = dataset_with_list(Some(MarkerList::default()));
+        assert!(!snap_list(&empty, near_symbol, MARKERS_ONLY, 1.0).snapped());
+    }
+
+    #[test]
+    fn snap_without_a_list_still_detects_live() {
+        let fig = dataset_with_list(None);
+        let s = snap_list(&fig, (53.0, 48.0), MARKERS_ONLY, 1.0);
+        assert_eq!(s.kind, PointSnapKind::MarkerSymbol);
+        assert!(
+            (s.x - 50.5).abs() < 0.01 && (s.y - 50.5).abs() < 0.01,
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn a_list_is_read_only_with_the_markers_option_on() {
+        let fig = dataset_with_list(Some(listed(&[], &[(220.0, 20.0)], &[])));
+        let at = (224.0, 23.0);
+        assert!(!snap_list(&fig, at, LINES_ONLY, 1.0).snapped());
+        assert!(!snap_list(&fig, at, GRID_ONLY, 1.0).snapped());
+        // Snap off, Alt held or no zoom: the position is as it is.
+        let go = |on, alt, zoom| {
+            snap_dataset_point(
+                &options_image(),
+                at,
+                fig.datasets.first(),
+                zoom,
+                MARKERS_ONLY,
+                on,
+                alt,
+            )
+        };
+        for s in [
+            go(false, false, 1.0),
+            go(true, true, 1.0),
+            go(true, false, 0.0),
+        ] {
+            assert_eq!((s.x, s.y, s.kind), (at.0, at.1, PointSnapKind::None));
+        }
+    }
+
+    #[test]
+    fn lines_and_grid_are_unchanged_by_a_list() {
+        let list = Some(listed(&[], &[(220.0, 20.0)], &[]));
+        let fig = dataset_with_list(list);
+        let bare = dataset_with_list(None);
+        let curve = (100.0, 124.0);
+        let gridline = (153.0, 100.0);
+        // The curve and the Grid line are found with the list, as without it.
+        for (options, at) in [
+            (LINES_ONLY, curve),
+            (GRID_ONLY, gridline),
+            (GRID_ONLY, curve),
+        ] {
+            let with = snap_list(&fig, at, options, 1.0);
+            assert!(with.snapped(), "{with:?}");
+            assert_eq!(with, snap_list(&bare, at, options, 1.0));
+        }
+        // With all three on, the list still comes first, then Lines, then Grid.
+        assert_eq!(
+            snap_list(&fig, (224.0, 23.0), ALL_OPTIONS, 1.0).kind,
+            PointSnapKind::MarkerSymbol
+        );
+        assert_eq!(
+            snap_list(&fig, curve, ALL_OPTIONS, 1.0).kind,
+            PointSnapKind::Curve
+        );
+        assert_eq!(
+            snap_list(&fig, gridline, ALL_OPTIONS, 1.0).kind,
+            PointSnapKind::Vertical
+        );
+        // A removed symbol is no marker, and no curve either: Lines skips its pixels as before.
+        let removed = dataset_with_list(Some(listed(&[], &[], &[(50.5, 50.5)])));
+        assert!(!snap_list(&removed, (53.0, 48.0), ALL_OPTIONS, 1.0).snapped());
+    }
+
+    #[test]
+    fn a_click_and_a_move_snap_onto_the_list_too() {
+        let fig = dataset_with_list(Some(listed(&[], &[(220.0, 20.0)], &[])));
+        let img = options_image();
+        let click = snap_point_action(
+            Action::AddPoint { at: (224.0, 23.0) },
+            &img,
+            &fig,
+            Some(0),
+            1.0,
+            MARKERS_ONLY,
+            true,
+            false,
+        );
+        assert_eq!(click, Action::AddPoint { at: (220.0, 20.0) });
+        let preview = point_snap_preview(
+            Mode::Pick,
+            true,
+            &img,
+            (224.0, 23.0),
+            fig.datasets.first(),
+            1.0,
+            MARKERS_ONLY,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!((preview.x, preview.y), (220.0, 20.0));
+        let moved = snap_point_action(
+            Action::MovePoint {
+                dataset: 0,
+                point: 0,
+                to: (224.0, 23.0),
+            },
+            &img,
+            &fig,
+            Some(0),
+            1.0,
+            MARKERS_ONLY,
+            true,
+            false,
+        );
+        assert_eq!(
+            moved,
+            Action::MovePoint {
+                dataset: 0,
+                point: 0,
+                to: (220.0, 20.0)
+            }
+        );
+    }
+
+    /// The Figure of the other tests, its first Dataset with a Marker list: detected (300, 200),
+    /// boxed (200, 300) (indices 0 and 1).
+    fn figure_with_markers() -> Figure {
+        let mut p = figure();
+        p.datasets[0].markers = Some(listed(&[(300.0, 200.0)], &[(200.0, 300.0)], &[]));
+        p
+    }
+
+    /// A Marker-mode drag from image position `from` to `to`: the press, a move, the release.
+    fn marker_drag(
+        p: &Figure,
+        v: &mut View,
+        active: Option<usize>,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> (Drag, Action) {
+        let (a, b) = (screen(v, from.0, from.1), screen(v, to.0, to.1));
+        let s = Scene {
+            active,
+            ..scene(Mode::Marker, v, p)
+        };
+        let (mut d, press) = Drag::press(&s, false, BUTTON_LEFT, a);
+        assert_eq!(press, Action::None);
+        d.moved(v, b);
+        let s = Scene {
+            active,
+            ..scene(Mode::Marker, v, p)
+        };
+        d.release(&s, BUTTON_LEFT, b)
+    }
+
+    #[test]
+    fn dragging_a_box_in_marker_mode_adds_a_marker() {
+        let p = figure_with_markers();
+        let mut v = view();
+        // Dragged from the top-left to the bottom-right corner, then the other way: the same box.
+        for (from, to) in [
+            ((400.0, 100.0), (430.0, 120.0)),
+            ((430.0, 120.0), (400.0, 100.0)),
+            ((400.0, 120.0), (430.0, 100.0)),
+        ] {
+            let (d, action) = marker_drag(&p, &mut v, Some(0), from, to);
+            assert_eq!(d, Drag::None);
+            let Action::AddMarker {
+                dataset,
+                x,
+                y,
+                width,
+                height,
+            } = action
+            else {
+                panic!("{action:?}");
+            };
+            assert_eq!(dataset, 0);
+            for (got, want) in [(x, 400.0), (y, 100.0), (width, 30.0), (height, 20.0)] {
+                assert!((got - want).abs() < 1e-9, "{got} != {want}");
+            }
+        }
+        // The box goes to the active Dataset.
+        let (_, action) = marker_drag(&p, &mut v, Some(1), (400.0, 100.0), (430.0, 120.0));
+        assert!(
+            matches!(action, Action::AddMarker { dataset: 1, .. }),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_a_listed_marker_still_draws_a_box() {
+        let p = figure_with_markers();
+        let mut v = view();
+        let (_, action) = marker_drag(&p, &mut v, Some(0), (300.0, 200.0), (330.0, 230.0));
+        assert!(matches!(action, Action::AddMarker { .. }), "{action:?}");
+    }
+
+    #[test]
+    fn a_box_without_width_or_height_adds_nothing() {
+        let p = figure_with_markers();
+        let mut v = view();
+        // Moved far on the screen, but with no height: the Operation would refuse it.
+        let (d, action) = marker_drag(&p, &mut v, Some(0), (400.0, 100.0), (430.0, 100.0));
+        assert_eq!((d, action), (Drag::None, Action::None));
+    }
+
+    #[test]
+    fn the_box_being_drawn_is_shown_once_the_pointer_moved() {
+        let p = figure_with_markers();
+        let mut v = view();
+        let s = scene(Mode::Marker, &v, &p);
+        let (mut d, _) = Drag::press(&s, false, BUTTON_LEFT, screen(&v, 400.0, 100.0));
+        assert_eq!(d.marker_box(), None);
+        let b = screen(&v, 430.0, 120.0);
+        d.moved(&mut v, b);
+        let (dataset, [from, to]) = d.marker_box().unwrap();
+        assert_eq!(dataset, 0);
+        assert_eq!(from, (400.0, 100.0));
+        assert!((to.0 - 430.0).abs() < 1e-9 && (to.1 - 120.0).abs() < 1e-9);
+        // Another mode shows none.
+        let (d, _) = Drag::press(&scene(Mode::Pick, &v, &p), false, BUTTON_LEFT, (5.0, 5.0));
+        assert_eq!(d.marker_box(), None);
+    }
+
+    #[test]
+    fn clicking_a_listed_marker_in_marker_mode_selects_it() {
+        let p = figure_with_markers();
+        let v = view();
+        let s = scene(Mode::Marker, &v, &p);
+        for (marker, at) in [(0, (300.0, 200.0)), (1, (200.0, 300.0))] {
+            let on = screen(&v, at.0, at.1);
+            let (d, press) = Drag::press(&s, false, BUTTON_LEFT, on);
+            assert_eq!(press, Action::None);
+            // A small wobble under the click slop is still a click.
+            let (d, action) = d.release(&s, BUTTON_LEFT, (on.0 + 2.0, on.1 + 1.0));
+            assert_eq!(d, Drag::None);
+            assert_eq!(action, Action::SelectMarker { dataset: 0, marker });
+        }
+    }
+
+    #[test]
+    fn a_click_off_the_markers_selects_and_adds_nothing() {
+        let p = figure_with_markers();
+        let v = view();
+        // A removed position is not listed: it is not hit.
+        let mut removed = figure_with_markers();
+        removed.datasets[0].markers = Some(listed(&[], &[], &[(300.0, 200.0)]));
+        for fig in [&p, &removed] {
+            let s = scene(Mode::Marker, &v, fig);
+            let empty = screen(&v, 400.0, 100.0);
+            let (d, _) = Drag::press(&s, false, BUTTON_LEFT, empty);
+            let (_, action) = d.release(&s, BUTTON_LEFT, empty);
+            assert_eq!(action, Action::None);
+        }
+        let on_removed = screen(&v, 300.0, 200.0);
+        let s2 = scene(Mode::Marker, &v, &removed);
+        let (d, _) = Drag::press(&s2, false, BUTTON_LEFT, on_removed);
+        assert_eq!(d.release(&s2, BUTTON_LEFT, on_removed).1, Action::None);
+        // Only the active Dataset's list is hit.
+        let other = Scene {
+            active: Some(1),
+            ..scene(Mode::Marker, &v, &p)
+        };
+        let on = screen(&v, 300.0, 200.0);
+        let (d, _) = Drag::press(&other, false, BUTTON_LEFT, on);
+        assert_eq!(d.release(&other, BUTTON_LEFT, on).1, Action::None);
+    }
+
+    #[test]
+    fn marker_mode_needs_an_active_dataset() {
+        let p = figure_with_markers();
+        let v = view();
+        for active in [None, Some(9)] {
+            let s = Scene {
+                active,
+                ..scene(Mode::Marker, &v, &p)
+            };
+            let (d, action) = Drag::press(&s, false, BUTTON_LEFT, (50.0, 50.0));
+            assert_eq!((d, action), (Drag::None, Action::NoDataset));
+        }
+    }
+
+    #[test]
+    fn marker_mode_ignores_other_buttons_and_pans_on_request() {
+        let p = figure_with_markers();
+        let v = view();
+        let s = scene(Mode::Marker, &v, &p);
+        let at = screen(&v, 300.0, 200.0);
+        let (d, action) = Drag::press(&s, false, BUTTON_RIGHT, at);
+        assert!(matches!(d, Drag::Pan { .. }));
+        assert_eq!(action, Action::None);
+        let (d, action) = Drag::press(&s, true, BUTTON_LEFT, at);
+        assert!(matches!(d, Drag::Pan { .. }));
+        assert_eq!(action, Action::None);
+        // A right release does not end a Marker drag.
+        let (d, _) = Drag::press(&s, false, BUTTON_LEFT, at);
+        let (d, action) = d.release(&s, BUTTON_RIGHT, at);
+        assert!(matches!(d, Drag::MarkerBox { .. }));
+        assert_eq!(action, Action::None);
+    }
+
+    #[test]
+    fn the_marker_hints_say_what_a_drag_and_a_click_do() {
+        assert!(MARKER_HINT.contains("drag a box"), "{MARKER_HINT}");
+        assert!(
+            MARKER_HINT.contains("click a listed marker"),
+            "{MARKER_HINT}"
+        );
+        for hint in [MARKER_HINT, PICK_HINT] {
+            assert!(hint.contains("Marker list"), "{hint}");
         }
     }
 }
