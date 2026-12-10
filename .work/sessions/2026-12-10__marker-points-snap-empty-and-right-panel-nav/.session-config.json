@@ -109,9 +109,33 @@
         "ticket": "02-web-side-bar",
         "commit": "144b3dc"
       }
+    },
+    {
+      "at": "2026-12-10T11:58:11.667Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-web-eyedropper.md",
+        "03-implement/03-web-eyedropper/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-web-eyedropper"
+      }
+    },
+    {
+      "at": "2026-12-10T12:02:47.368Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/03-web-eyedropper/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-web-eyedropper",
+        "commit": "72e5b42"
+      }
     }
   ],
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/pick-colour-match-web-side-bar",
     "base_branch": "feat/vercel-analytics",
