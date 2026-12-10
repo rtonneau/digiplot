@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { openPanel } from "./side";
 
 // The golden fixture `format-1` of digiplot-core: its image, its Calibration pixels and values and
 // its Points (project.json), and the WebPlotDigitizer JSON the Export must give for them.
@@ -32,7 +33,7 @@ const scene = (page: Page): Promise<Scene> => page.evaluate(() => window.__digip
 // the engine does with fractional coordinates.
 const ZOOM = 4;
 const FIT_MARGIN = 12; // View::fit: free space on each side, screen pixels
-const SIDE_WIDTH = 300; // the side panel, see style.css
+const SIDE_WIDTH = 364; // the side panel and the side bar, see style.css
 
 /**
  * Resize the window and wait until the canvas follows. The canvas takes its size from a
@@ -100,6 +101,7 @@ async function calibrate(page: Page): Promise<void> {
   }
   await page.getByTestId("cal-apply").click();
   await expect(page.getByTestId("cal-status")).toHaveText("Complete.");
+  await openPanel(page, "datasets");
 }
 
 // Snap is off here (calibrate() turns it off): the Dataset has no colour, so a snapped click would be refused.
@@ -122,6 +124,7 @@ test("calibrate, pick and download the WPD JSON byte for byte", async ({ page })
   await page.getByTestId("dataset-colour").press("Enter");
   await expect(page.getByTestId("dataset").first()).toContainText(d.name);
 
+  await openPanel(page, "export");
   const downloading = page.waitForEvent("download");
   await page.getByTestId("export-json").click();
   const download = await downloading;
@@ -277,6 +280,7 @@ test("the Loupe at 2x, 4x and 8x, and the help panel", async ({ page }) => {
 
 test("the Snap options: toolbar and Settings stay in sync, greyed out while Snap is off", async ({ page }) => {
   await open(page);
+  await openPanel(page, "datasets");
   const snap = page.getByTestId("snap");
   await snap.check();
   await expect(page.getByTestId("snap-grid")).toBeChecked();

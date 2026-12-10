@@ -70,3 +70,9 @@ canvas { position: absolute; inset: 0; touch-action: none; }
 .settings-dialog, .about-dialog { max-width: 28em; }
 .setting-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
 .about-dialog ul { padding-left: 1.2em; }
+.side-bar { width: 64px; flex: none; display: flex; flex-direction: column; background: var(--bar); border-left: 1px solid var(--line); box-sizing: border-box; }
+.side-bar[hidden], .side-group[hidden] { display: none; }
+.side-item { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px; font: inherit; font-size: 0.8em; background: none; border: none; border-left: 3px solid transparent; color: inherit; cursor: pointer; }
+.side-item.active { border-left-color: var(--accent); background: rgba(31, 111, 139, 0.15); }
+.side-glyph { font-size: 1.6em; line-height: 1; }
+.snap-options label { display: block; }

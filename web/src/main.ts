@@ -11,6 +11,7 @@ import { FiguresPanel } from "./figures";
 import { LOUPE_FACTORS } from "./loupe";
 import { MetadataPanel } from "./metadata";
 import { PointsTable } from "./points-table";
+import { SideBar } from "./side-bar";
 import { isProjectFile, openProjectFile, saveProjectFile } from "./project-file";
 import { applyTheme, createSettingsDialog, loadSettings, saveSettings, type Settings } from "./settings";
 import { createHelpPanel, handleKey, isTypingTarget } from "./shortcuts";
@@ -68,10 +69,6 @@ async function start(): Promise<void> {
   const canvasEl = document.createElement("canvas");
   canvasEl.dataset.testid = "canvas";
   stage.append(canvasEl);
-  const side = document.createElement("aside");
-  side.className = "side";
-  side.dataset.testid = "side";
-  workspace.append(stage, side);
   const hintLine = document.createElement("div");
   hintLine.className = "hint-line";
   hintLine.dataset.testid = "hint";
@@ -113,16 +110,19 @@ async function start(): Promise<void> {
     view.zoneShape = shape;
     view.invalidate();
   });
-  side.append(
-    calibrationPanel.element,
-    datasetsPanel.element,
-    autotracePanel.element,
-    zonesPanel.element,
-    figuresPanel.element,
-    metadataPanel.element,
-    exportPanel.element,
-    pointsTable.element,
-  );
+  // The Markers and Lines Snap boxes sit in the Datasets group; buildOptions fills this section.
+  const snapSection = document.createElement("section");
+  snapSection.className = "panel snap-options";
+  snapSection.dataset.testid = "snap-options";
+  const sideBar = new SideBar({
+    project: [figuresPanel.element, metadataPanel.sharedElement],
+    calibration: [calibrationPanel.element],
+    datasets: [datasetsPanel.element, snapSection, autotracePanel.element, zonesPanel.element, pointsTable.element],
+    metadata: [metadataPanel.element],
+    export: [exportPanel.element],
+  });
+  const side = sideBar.panel;
+  workspace.append(stage, side, sideBar.element);
   const help = createHelpPanel(editor);
   const about = createAboutDialog();
   const settingsDialog = createSettingsDialog((next) => {
@@ -197,13 +197,14 @@ async function start(): Promise<void> {
     canvasEl.style.visibility = startShown ? "hidden" : "visible";
     const open = tabs.length > 0 && !startShown;
     renderToolbar(open);
-    side.hidden = !open;
+    sideBar.setVisible(open);
     options.hidden = !open;
     hintLine.hidden = !open;
+    if (!open) sideBar.setMode("");
     if (open) {
       const mode = editor.mode();
-      calibrationPanel.element.hidden = mode !== "calibrate";
-      if (mode === "calibrate") calibrationPanel.update();
+      sideBar.setMode(mode);
+      calibrationPanel.update();
       datasetsPanel.update();
       autotracePanel.update();
       zonesPanel.update();
@@ -264,7 +265,7 @@ async function start(): Promise<void> {
       snapLines: ["Lines", "snap-lines", "Pick: snap to the centre line of a curve of the Dataset colour"],
       snapMarkers: ["Markers", "snap-markers", "Pick: snap to the centre of a Marker symbol of the Dataset colour"],
     };
-    const optionNodes: HTMLElement[] = [];
+    const optionNodes: Record<string, HTMLElement> = {};
     for (const [key, box] of Object.entries(snapOptionBoxes) as [keyof typeof snapOptionBoxes, HTMLInputElement][]) {
       const [text, testid, title] = optionLabels[key];
       box.type = "checkbox";
@@ -278,7 +279,7 @@ async function start(): Promise<void> {
       const label = document.createElement("label");
       label.title = title;
       label.append(box, " " + text);
-      optionNodes.push(label);
+      optionNodes[key] = label;
     }
     syncSnapBoxes();
 
@@ -307,7 +308,11 @@ async function start(): Promise<void> {
     const helpButton = button("Help", "List the keyboard and mouse shortcuts", () => help.toggle(), "help");
     const settingsButton = button("Settings…", "Theme, marker size, CSV layout and the Snap options", () => settingsDialog.open(settings), "settings");
     const aboutButton = button("About", "The version and the licences", () => about.open(), "about");
-    options.append(snap, ...optionNodes, loupeSelect, always, helpButton, settingsButton, aboutButton, readout);
+    // Grid stays on the toolbar; Markers and Lines move to the Datasets group, same nodes.
+    const snapTitle = document.createElement("h3");
+    snapTitle.textContent = "Snap";
+    snapSection.append(snapTitle, optionNodes.snapMarkers, optionNodes.snapLines);
+    options.append(snap, optionNodes.snapGrid, loupeSelect, always, helpButton, settingsButton, aboutButton, readout);
   }
 
   function showReadout(): void {

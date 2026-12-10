@@ -9,7 +9,10 @@ export const FIGURE_FIELDS = ["paper", "source", "type", "x", "x-unit", "y-unit"
 type Scope = "figure" | "shared";
 
 export class MetadataPanel {
+  /** The Figure's own metadata (the Metadata item). */
   readonly element = document.createElement("section");
+  /** The Shared metadata (the Project item). */
+  readonly sharedElement = document.createElement("section");
   private readonly figureBox = document.createElement("div");
   private readonly sharedBox = document.createElement("div");
   private signature = "";
@@ -24,13 +27,17 @@ export class MetadataPanel {
     el.dataset.testid = "metadata-panel";
     const title = document.createElement("h3");
     title.textContent = "Metadata";
+    const shared = this.sharedElement;
+    shared.className = "panel shared-metadata-panel";
+    shared.dataset.testid = "shared-metadata-panel";
     const sharedTitle = document.createElement("h3");
     sharedTitle.textContent = "Shared metadata";
     const hint = document.createElement("p");
     hint.className = "place";
     hint.textContent =
       "New Figures start with these values; changing one offers to update the Figures that still hold the old value.";
-    el.append(title, this.figureBox, sharedTitle, hint, this.sharedBox);
+    el.append(title, this.figureBox);
+    shared.append(sharedTitle, hint, this.sharedBox);
   }
 
   private fields(scope: Scope): MetaFieldInfo[] {
