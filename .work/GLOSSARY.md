@@ -56,8 +56,12 @@ The four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of th
 _Avoid_: calibration wizard, calibration sequence
 
 **Snap**:
-Moving a Calibration click (or a dragged Calibration cross) onto the centre of the nearest horizontal or vertical line in the image (tick, gridline, axis or frame line), or onto the crossing of two such lines when one is near; in Pick mode, moving a click (or a dragged Point) onto the centre of the nearest Marker symbol of the active Dataset colour, else onto the nearest point of the centre of a curve stroke of that colour; on by default, one View toolbar toggle for both, Alt held places freely.
+Moving a Calibration click (or a dragged Calibration cross), or in Pick mode a click (or a dragged Point), onto a target in the image chosen by the enabled Snap options; the main switch on the View toolbar, on by default, Alt held places freely.
 _Avoid_: magnet, auto-place, tick snap (the narrower axis-only snap it replaces)
+
+**Snap option**:
+One of the three targets the Snap may use, each turned on separately under it: Grid (horizontal and vertical lines of any colour and their crossings: Calibration and Points, default on), Lines (centre line of a curve stroke of the active Dataset colour, skipping Marker symbol outlines: Points only, default off), Markers (centre of a Marker symbol of the Dataset colour: Points only, default on); for a Point, Markers is tried first, then Lines, then Grid.
+_Avoid_: snap mode, snap target, snap filter
 
 **Marker symbol**:
 One small shape drawn in the figure to mark a data value (a dot, circle, square, triangle, filled or open), possibly crossed by a connecting line or error bars; what a Point is placed on, never the Point itself.

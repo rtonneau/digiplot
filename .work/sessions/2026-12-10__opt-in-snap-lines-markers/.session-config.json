@@ -1,0 +1,72 @@
+{
+  "session_id": "2026-12-10__opt-in-snap-lines-markers",
+  "feature_name": "opt-in-snap-lines-markers",
+  "scratch_dir": ".scratch/tests/2026-12-10__opt-in-snap-lines-markers",
+  "created_at": "2026-12-10T07:38:15.103Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T07:38:15.103Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T07:47:11.117Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-10T07:47:41.209Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T07:47:51.497Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T07:48:26.567Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/snap-options-grid-lines-markers",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-10T07:48:26.594Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-snap-options.md",
+        "02-plan/tickets/02-desktop-snap-options.md",
+        "02-plan/tickets/03-web-snap-options.md"
+      ],
+      "detail": {
+        "tickets": 3
+      }
+    }
+  ],
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/snap-options-grid-lines-markers",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-10T07:48:26.567Z",
+    "pr_url": null
+  }
+}
