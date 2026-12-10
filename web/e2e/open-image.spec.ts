@@ -43,6 +43,7 @@ test("shows the Start page with its actions and no Recent Projects", async ({ pa
   await expect(page.getByRole("button", { name: "Open Project file…" })).toBeVisible();
   await expect(page.getByTestId("drop-zone")).toBeVisible();
   await expect(page.getByText(/recent/i)).toHaveCount(0);
+  await expect(page.getByTestId("build-date")).toHaveText(/^built 20\d\d-\d\d-\d\d \d\d:\d\d UTC$/);
 });
 
 test("upload opens the image on the canvas; wheel zooms; crop sets the Crop region", async ({ page }) => {

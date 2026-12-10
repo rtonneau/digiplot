@@ -243,7 +243,7 @@ test("Settings persist across a reload, and About shows the version and the lice
   await expect(page.getByTestId("snap")).toHaveAttribute("aria-pressed", "false");
 
   await page.getByTestId("about").click();
-  await expect(page.getByTestId("about-version")).toContainText(/digiplot \d+\.\d+\.\d+/);
+  await expect(page.getByTestId("about-version")).toContainText(/digiplot \d+\.\d+\.\d+ · built 20\d\d-\d\d-\d\d \d\d:\d\d UTC/);
   for (const id of ["about-licences-rust", "about-licences-npm"]) {
     const href = await page.getByTestId(id).getAttribute("href");
     const res = await page.request.get(new URL(href!, page.url()).toString());

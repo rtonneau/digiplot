@@ -1,5 +1,6 @@
 // The About dialog: the version of the build and the generated licence lists (`npm run licences`).
 import { version } from "../pkg/digiplot_wasm.js";
+import { buildText } from "./build-info";
 
 /** Where the generated lists are served from (web/public). */
 export const LICENCE_FILES = [
@@ -15,7 +16,7 @@ export function createAboutDialog(): { element: HTMLDialogElement; open(): void 
   title.textContent = "About digiplot";
   const text = document.createElement("p");
   text.dataset.testid = "about-version";
-  text.textContent = `digiplot ${version()}`;
+  text.textContent = `digiplot ${version()} · ${buildText()}`;
   const blurb = document.createElement("p");
   blurb.textContent =
     "Digitise the curves of a plot image: calibrate the axes, pick points, export them. Licensed MIT OR Apache-2.0.";
