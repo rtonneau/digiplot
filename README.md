@@ -72,21 +72,22 @@ notices, in Teams), use `scripts/package-windows.ps1`: [docs/release.md](docs/re
   **y log10** for log axes.
   **Snap**: with the **Grid** option on, a Calibration click or a drag of a cross snaps to the
   horizontal and vertical lines of the plot (ticks, light-grey gridlines, axis and frame lines)
-  and to their crossings. A marker on the image and in the Loupe shows where the click will land
+  and to their crossings (Grid applies to Calibration only). A marker on the image and in the Loupe shows where the click will land
   (a ring on a crossing). The **Snap** toggle on the View toolbar is the main switch (on by
   default); hold **Alt** to place a point freely without turning it off. The **Grid**, **Lines**
   and **Markers** options next to it (also in Settings) choose what Snap pulls to; they are saved.
 - **Pick**: a click adds a Point to the active Dataset; drag a Point to move it; right-click it,
   or select it and press Delete, to remove it. The Datasets panel adds, renames, deletes and
   selects Datasets.
-  **Snap**: a click or a Point drag snaps, depending on the options. **Markers** (on by default):
+  **Snap**: with Snap on, a click snaps to what the options allow. **Markers** (on by default):
   the centre of the Marker symbol (dot, circle, square, triangle) of the Dataset colour under the
-  pointer. **Lines** (off by default): the centre line of the curve of that colour. **Grid**
-  (on by default): the horizontal and vertical lines of the plot and their crossings. With
-  several on, a Marker symbol wins over a curve, and a curve over the Grid. A marker on the image
-  and in the Loupe shows where the Point will land (a square frame on a symbol, a smaller plain
-  cross on a curve, a line or a ring on the Grid), and a dragged Point is shown there as well. The
-  **Snap** toggle is the main switch; hold **Alt** to place a Point freely.
+  pointer. **Lines** (off by default): the centre line of the curve of that colour. A Marker
+  symbol wins over a curve. **Grid** is for Calibration only and never moves a Point. A click
+  that finds nothing of the Dataset colour (an empty area, a colour too far) adds nothing, and the
+  status line says why. A marker on the image and in the Loupe shows where the Point will land (a
+  square frame on a symbol, a smaller plain cross on a curve). A dragged Point is never snapped:
+  it stays where it is dropped. The **Snap** toggle is the main switch; hold **Alt** to place a
+  Point freely.
 - **Trace**: fill the active Dataset from its colour, as a line or as markers.
 - **Ctrl+Z** / **Ctrl+Y** (or Ctrl+Shift+Z): undo and redo. **Ctrl+S** saves.
 - **Metadata**: the fields `literarthur digitise` asks for. **Copy command** puts the command in

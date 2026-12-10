@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { openPanel } from "./side";
 
 // The golden fixture `format-1` of digiplot-core: a red curve rising from (20, 160) to the right
 // edge of a 240x180 image, with the Calibration its Points were picked under.
@@ -71,9 +72,11 @@ async function calibrate(page: Page): Promise<void> {
   }
   await page.getByTestId("cal-apply").click();
   await expect(page.getByTestId("cal-status")).toHaveText("Complete.");
+  await openPanel(page, "datasets");
 }
 
 async function addRedDataset(page: Page): Promise<void> {
+  await openPanel(page, "datasets");
   await page.getByTestId("dataset-new-name").fill("red");
   await page.getByTestId("dataset-add").click();
   await expect(page.getByTestId("dataset").first()).toContainText("red");

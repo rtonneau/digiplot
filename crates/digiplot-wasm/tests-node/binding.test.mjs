@@ -357,6 +357,7 @@ test("a cancelled press applies nothing and the next press and undo work", () =>
   editor.setViewport(800, 600);
   editor.openImage("p.png", png(200, 100), 0);
   editor.setMode("pick");
+  editor.setSnap(false); // the Dataset has no colour: a snapped click would be refused
   click(editor, 50, 50);
   assert.equal(editor.scene().points.length, 1);
   const [sx, sy] = screen(editor, 50, 50);
@@ -551,7 +552,7 @@ function pixelPng(width, height, pixel) {
   ]);
 }
 
-test("Pick clicks and Point drags snap to a Marker symbol of the Dataset colour, Alt places freely", () => {
+test("Pick clicks snap to a Marker symbol of the Dataset colour or are refused, Alt places freely, drags never snap", () => {
   const editor = new Editor();
   editor.setViewport(800, 800);
   // 80 x 80 white, one red disk (radius 5) centred on pixel (40, 40), whose centre is (39.5, 39.5).
@@ -585,6 +586,15 @@ test("Pick clicks and Point drags snap to a Marker symbol of the Dataset colour,
   assert.equal(points.length, 1);
   assert.ok(Math.abs(points[0].x - 39.5) < 1 && Math.abs(points[0].y - 39.5) < 1, `snapped to ${points[0].x}, ${points[0].y}`);
 
+  // A click with nothing of the Dataset colour near is refused: no Point, an error status.
+  [x, y] = at(editor, 10, 10, false);
+  editor.pointerDown(0, x, y, false);
+  editor.pointerUp(0, x, y, false);
+  assert.equal(editor.scene().points.length, 1, "a refused click adds no Point");
+  let status = editor.status();
+  assert.equal(status.error, true);
+  assert.match(status.text, /or hold Alt to place freely.$/);
+
   // With Alt it does not: the Point is where the pointer was.
   [x, y] = at(editor, ...near, true);
   editor.pointerDown(0, x, y, false); // the last argument is pan, Alt is given to pointerMove and pointerUp
@@ -603,20 +613,21 @@ test("Pick clicks and Point drags snap to a Marker symbol of the Dataset colour,
   assert.ok(close(off.x, 41, 1e-6) && close(off.y, 42, 1e-6));
   editor.setSnap(true);
 
-  // Dragging the free Point near the symbol shows it, and drops it, on the centre.
+  // Dragging the free Point near the symbol never snaps: it is shown, and dropped, at the pointer.
   const [sx, sy] = screen(editor, near[0], near[1]);
   editor.pointerDown(0, sx, sy, false);
   const [tx, ty] = screen(editor, 36, 41);
   editor.pointerMove(tx, ty, false);
   const dragged = editor.scene().points.find((p) => p.index === 1);
-  assert.ok(Math.abs(dragged.x - 39.5) < 1 && Math.abs(dragged.y - 39.5) < 1, "shown snapped while dragging");
+  assert.ok(Math.abs(dragged.x - 36) < 0.5 && Math.abs(dragged.y - 41) < 0.5, "shown unsnapped while dragging");
+  assert.equal(editor.scene().snapPreview, null, "no snap preview during a drag");
   editor.pointerUp(0, tx, ty, false);
   const dropped = editor.scene().points.find((p) => p.index === 1);
-  assert.ok(Math.abs(dropped.x - 39.5) < 1 && Math.abs(dropped.y - 39.5) < 1);
+  assert.ok(Math.abs(dropped.x - 36) < 0.5 && Math.abs(dropped.y - 41) < 0.5, `dropped at ${dropped.x}, ${dropped.y}`);
   editor.free();
 });
 
-test("setSnapOptions: Markers only, Lines only on an empty circle, Grid for Points", () => {
+test("setSnapOptions: Markers only, Lines only on an empty circle, Grid never for Points", () => {
   const hover = (editor, ix, iy) => {
     const [x, y] = screen(editor, ix, iy);
     editor.pointerMove(x, y, false);
@@ -654,14 +665,65 @@ test("setSnapOptions: Markers only, Lines only on an empty circle, Grid for Poin
   assert.equal(hover(editor, 60, 40), null, "Markers does not take an empty circle");
   editor.free();
 
-  // A horizontal red line: Grid snaps a Point onto it, as a "horizontal" preview.
+  // A horizontal black line: Grid is for the Calibration only, so a Point never previews it.
   const line = pixelPng(80, 80, (x, y) => (Math.abs(y - 40) <= 0.5 ? [0, 0, 0] : [255, 255, 255]));
   editor = pickEditor("line.png", line);
   editor.setSnapOptions(true, false, false);
-  const grid = hover(editor, 30, 40.4);
-  assert.equal(grid?.kind, "horizontal");
-  editor.setSnapOptions(false, false, false);
   assert.equal(hover(editor, 30, 40.4), null);
+  editor.setSnapOptions(true, true, true);
+  assert.equal(hover(editor, 30, 40.4), null);
+  // A click there is refused (the line is not the Dataset colour), whatever the options.
+  const [lx, ly] = screen(editor, 30, 40.4);
+  editor.pointerDown(0, lx, ly, false);
+  editor.pointerUp(0, lx, ly, false);
+  assert.equal(editor.scene().points.length, 0);
+  assert.equal(editor.status().error, true);
+  // Markers and Lines both off: refused, with its own reason.
+  editor.setSnapOptions(true, false, false);
+  editor.pointerDown(0, lx, ly, false);
+  editor.pointerUp(0, lx, ly, false);
+  assert.equal(editor.scene().points.length, 0);
+  assert.match(editor.status().text, /Markers and Lines are both off/);
+  editor.free();
+});
+
+test("Eyedropper: arm, a click reads a pixel colour (one undo step), off-image keeps it armed, Esc cancels", () => {
+  const editor = new Editor();
+  editor.setViewport(800, 800);
+  const image = pixelPng(80, 80, (x, y) => (x < 40 ? [0, 128, 255] : [255, 255, 255]));
+  editor.openImage("eye.png", image, 0);
+  assert.equal(editor.eyedropperArmed(), false);
+  assert.equal(editor.armEyedropper(), false, "no active Dataset: not armed");
+  assert.ok(editor.addDataset("a"));
+  assert.ok(editor.setColourHex("#ff0000"));
+  assert.ok(editor.setMode("pick"));
+  assert.equal(editor.armEyedropper(), true);
+  assert.equal(editor.eyedropperArmed(), true);
+
+  // A click off the image keeps it armed and sets the error status.
+  editor.pointerDown(0, -50, -50, false);
+  editor.pointerUp(0, -50, -50, false);
+  assert.equal(editor.eyedropperArmed(), true);
+  assert.equal(editor.status().error, true);
+  assert.equal(editor.status().text, "Click on the image to read a colour. Esc cancels the eyedropper.");
+
+  // A click on a pixel sets the colour, adds no Point, disarms.
+  const [x, y] = screen(editor, 10, 10);
+  editor.pointerDown(0, x, y, false);
+  editor.pointerUp(0, x, y, false);
+  assert.equal(editor.eyedropperArmed(), false);
+  assert.equal(editor.scene().points.length, 0);
+  assert.equal(editor.datasets()[0].colour, "#0080ff");
+  assert.ok(editor.undo());
+  assert.equal(editor.datasets()[0].colour, "#ff0000");
+
+  // Esc, and cancelEyedropper, disarm; a click then places nothing of the eyedropper.
+  assert.equal(editor.armEyedropper(), true);
+  editor.keyDown("Escape", false, false);
+  assert.equal(editor.eyedropperArmed(), false);
+  assert.equal(editor.armEyedropper(), true);
+  editor.cancelEyedropper();
+  assert.equal(editor.eyedropperArmed(), false);
   editor.free();
 });
 

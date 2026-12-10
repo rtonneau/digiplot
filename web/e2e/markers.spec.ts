@@ -1,5 +1,6 @@
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { openPanel } from "./side";
 
 // 400 x 300, white, five open rings of #e6194b (radius 12, 2 px wide) centred on pixels (80,70)
 // (180,110) (280,150) (130,220) (330,230): the marker centres are those plus 0.5.
@@ -20,6 +21,7 @@ async function open(page: Page): Promise<void> {
   await page.getByTestId("image-input").setInputFiles(IMAGE);
   await expect(page.getByTestId("tab")).toHaveCount(1);
   await expect.poll(async () => (await scene(page))?.view.zoom ?? 0).toBeGreaterThan(0);
+  await openPanel(page, "datasets");
   await page.getByTestId("dataset-new-name").fill("OH");
   await page.getByTestId("dataset-add").click();
   await expect(page.getByTestId("dataset").first()).toContainText("OH");

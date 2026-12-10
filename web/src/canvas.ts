@@ -98,7 +98,7 @@ export class CanvasView {
   private pointerDown(e: PointerEvent): void {
     const [x, y] = this.at(e);
     this.canvas.setPointerCapture(e.pointerId);
-    if (e.button === 0 && !this.spaceHeld && this.zoneShape !== "brush" && this.editor.mode() === "zone") {
+    if (e.button === 0 && !this.spaceHeld && this.zoneShape !== "brush" && this.editor.mode() === "zone" && !this.editor.eyedropperArmed()) {
       this.shapeDrag = { x0: x, y0: y, x1: x, y1: y };
       this.invalidate();
       return;

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { inflateRawSync } from "node:zlib";
+import { openPanel } from "./side";
 import { expect, test, type Page } from "@playwright/test";
 
 const IMAGE = "e2e/fixtures/curve.png";
@@ -59,6 +60,7 @@ async function click(page: Page, ix: number, iy: number): Promise<void> {
 async function calibrateAndPick(page: Page, shift: number): Promise<void> {
   await page.getByTestId("snap").uncheck();
   await page.getByTestId("mode-calibrate").click();
+  await openPanel(page, "calibration");
   await page.getByTestId("cal-shared").check();
   await click(page, 40, 200);
   await click(page, 240, 200);
@@ -103,9 +105,11 @@ async function twoFigures(page: Page): Promise<void> {
   await expect(page.getByTestId("tab")).toHaveCount(1);
   await expect.poll(async () => (await page.evaluate(() => window.__digiplot.scene()))?.view.zoom ?? 0).toBeGreaterThan(0);
   await calibrateAndPick(page, 0);
+  await openPanel(page, "metadata");
   await page.getByTestId("meta-figure-paper").fill("smith2020");
   await page.getByTestId("meta-figure-paper").press("Enter");
 
+  await openPanel(page, "project");
   await page.getByTestId("figure-input").setInputFiles({
     name: "second.png",
     mimeType: "image/png",
@@ -118,6 +122,7 @@ async function twoFigures(page: Page): Promise<void> {
 
 test("a two-Figure Project saves to a Project file and reopens with the same scene and exports", async ({ page }) => {
   await twoFigures(page);
+  await openPanel(page, "project");
   expect((await figures(page)).length).toBe(2);
   await expect(page.getByTestId("tab").first()).toContainText("*");
 
@@ -156,11 +161,13 @@ test("a two-Figure Project saves to a Project file and reopens with the same sce
 
 test("Export all downloads one zip with the JSON, CSV and Overlay of every Figure", async ({ page }) => {
   await twoFigures(page);
+  await openPanel(page, "project");
   const first = await (async () => {
     await page.getByTestId("figure").nth(0).click();
     return (await snapshot(page)) as { exports: { name: string; bytes: number[] }[] };
   })();
 
+  await openPanel(page, "export");
   const downloading = page.waitForEvent("download");
   await page.getByTestId("export-all").click();
   const download = await downloading;
@@ -182,6 +189,7 @@ test("Export all downloads one zip with the JSON, CSV and Overlay of every Figur
 
 test("Export JSON, CSV and Overlay download the shown Figure under its export name", async ({ page }) => {
   await twoFigures(page);
+  await openPanel(page, "export");
   for (const [id, suffix] of [["export-json", ".json"], ["export-csv", ".csv"], ["export-overlay", ".overlay.png"]]) {
     const downloading = page.waitForEvent("download");
     await page.getByTestId(id).click();
@@ -192,6 +200,7 @@ test("Export JSON, CSV and Overlay download the shown Figure under its export na
 
 test("the Figure tree: switch, rename, remove with the core question, and the Shared metadata offer", async ({ page }) => {
   await twoFigures(page);
+  await openPanel(page, "project");
   await page.getByTestId("figure").nth(0).click();
   await page.getByTestId("figure-name").fill("first curve");
   await page.getByTestId("figure-name").press("Enter");

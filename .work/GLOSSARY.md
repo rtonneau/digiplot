@@ -56,11 +56,11 @@ The four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of th
 _Avoid_: calibration wizard, calibration sequence
 
 **Snap**:
-Moving a Calibration click (or a dragged Calibration cross), or in Pick mode a click (or a dragged Point), onto a target in the image chosen by the enabled Snap options; the main switch on the View toolbar, on by default, Alt held places freely.
+Moving a Calibration click (or a dragged Calibration cross), or in Pick mode a click, onto a target in the image chosen by the enabled Snap options; the main switch on the View toolbar, on by default, Alt held places freely. With Snap on, a Pick click that finds no Marker symbol or curve of the Dataset colour adds nothing; a dragged Point is never snapped, it stays where it is dropped.
 _Avoid_: magnet, auto-place, tick snap (the narrower axis-only snap it replaces)
 
 **Snap option**:
-One of the three targets the Snap may use, each turned on separately under it: Grid (horizontal and vertical lines of any colour and their crossings: Calibration and Points, default on), Lines (centre line of a curve stroke of the active Dataset colour, skipping Marker symbol outlines: Points only, default off), Markers (centre of a Marker symbol of the Dataset colour, taken from the Dataset's Marker list when it has one: Points only, default on); for a Point, Markers is tried first, then Lines, then Grid.
+One of the three targets the Snap may use, each turned on separately under it: Grid (horizontal and vertical lines of any colour and their crossings: Calibration only, default on), Lines (centre line of a curve stroke of the active Dataset colour, skipping Marker symbol outlines: Points only, default off), Markers (centre of a Marker symbol of the Dataset colour, taken from the Dataset's Marker list when it has one: Points only, default on); for a Point, Markers is tried first, then Lines.
 _Avoid_: snap mode, snap target, snap filter
 
 **Marker symbol**:

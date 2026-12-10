@@ -1,6 +1,7 @@
 import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+import { openPanel } from "./side";
 
 // Auto-trace on the generated 4000x3000 plot, timed through the page: the worker round trip, from
 // the click to the Points applied, with the image copy into the worker. The native time of the same
@@ -44,6 +45,7 @@ test("Auto-trace of a 4000x3000 plot in the worker stays within 3x of native", a
   }
   await page.getByTestId("cal-apply").click();
   await expect(page.getByTestId("cal-status")).toHaveText("Complete.");
+  await openPanel(page, "datasets");
 
   // The curve to trace: a Dataset in the baseline's red.
   await page.getByTestId("dataset-new-name").fill("red");

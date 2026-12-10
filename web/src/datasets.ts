@@ -31,6 +31,7 @@ export class DatasetsPanel {
   private readonly newName = document.createElement("input");
   private readonly hex = document.createElement("input");
   private readonly swatches = document.createElement("div");
+  private readonly eyedropper = document.createElement("button");
   private presetsKey = "";
 
   constructor(
@@ -93,11 +94,16 @@ export class DatasetsPanel {
       if (e.key === "Enter") recolour();
       if (e.key === "Escape") this.hex.blur();
     });
+    this.eyedropper.type = "button";
+    this.eyedropper.textContent = "Eyedropper";
+    this.eyedropper.dataset.testid = "dataset-eyedropper";
+    this.eyedropper.title = "Click a pixel of the image to use its colour for the active Dataset. Esc cancels.";
+    this.eyedropper.addEventListener("click", () => this.act(() => this.editor.armEyedropper()));
     this.swatches.className = "swatches";
 
     const fields = document.createElement("div");
     fields.className = "row";
-    fields.append(this.name, this.hex);
+    fields.append(this.name, this.hex, this.eyedropper);
     el.append(title, this.list, buttons, fields, this.swatches);
   }
 
@@ -149,6 +155,11 @@ export class DatasetsPanel {
     if (document.activeElement !== this.hex) this.hex.value = active?.colour ?? "";
     this.name.disabled = !active;
     this.hex.disabled = !active;
+    const armed = this.editor.eyedropperArmed();
+    this.eyedropper.textContent = armed ? "Cancel pick" : "Eyedropper";
+    this.eyedropper.classList.toggle("active", armed);
+    this.eyedropper.setAttribute("aria-pressed", String(armed));
+    this.eyedropper.disabled = !active;
     this.renderSwatches();
   }
 }

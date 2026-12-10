@@ -1,0 +1,179 @@
+{
+  "session_id": "2026-12-10__marker-points-snap-empty-and-right-panel-nav",
+  "feature_name": "marker-points-snap-empty-and-right-panel-nav",
+  "scratch_dir": ".scratch/tests/2026-12-10__marker-points-snap-empty-and-right-panel-nav",
+  "created_at": "2026-12-10T11:27:44.297Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T11:27:44.297Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T11:44:08.109Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T11:44:08.326Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T11:45:12.439Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-10T11:45:12.874Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/pick-colour-match-web-side-bar",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-10T11:45:12.910Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-pick-colour-match.md",
+        "02-plan/tickets/02-web-side-bar.md",
+        "02-plan/tickets/03-web-eyedropper.md"
+      ],
+      "detail": {
+        "tickets": 3
+      }
+    },
+    {
+      "at": "2026-12-10T11:45:16.797Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-pick-colour-match.md",
+        "03-implement/01-core-pick-colour-match/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-pick-colour-match"
+      }
+    },
+    {
+      "at": "2026-12-10T11:53:25.282Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-pick-colour-match/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-pick-colour-match",
+        "commit": "6dc2401"
+      }
+    },
+    {
+      "at": "2026-12-10T11:53:29.686Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-web-side-bar.md",
+        "03-implement/02-web-side-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-web-side-bar"
+      }
+    },
+    {
+      "at": "2026-12-10T11:58:10.116Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-web-side-bar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-web-side-bar",
+        "commit": "144b3dc"
+      }
+    },
+    {
+      "at": "2026-12-10T11:58:11.667Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-web-eyedropper.md",
+        "03-implement/03-web-eyedropper/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-web-eyedropper"
+      }
+    },
+    {
+      "at": "2026-12-10T12:02:47.368Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/03-web-eyedropper/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-web-eyedropper",
+        "commit": "72e5b42"
+      }
+    },
+    {
+      "at": "2026-12-10T12:02:55.759Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-10T12:04:05.162Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/19"
+      }
+    },
+    {
+      "at": "2026-12-10T12:02:56.304Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "current_phase": "finished",
+  "git": {
+    "branch": "feat/pick-colour-match-web-side-bar",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-10T11:45:12.874Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/19"
+  },
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-10__marker-points-snap-empty-and-right-panel-nav.md",
+    "written_at": "2026-12-10T12:02:55.745Z"
+  },
+  "finished_at": "2026-12-10T12:02:56.304Z"
+}
