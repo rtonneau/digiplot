@@ -259,18 +259,22 @@ fn digitises_a_synthetic_plot_over_stdio() {
         [
             "add_dataset",
             "add_figure",
+            "add_marker",
             "add_points",
             "add_zone",
             "auto_trace",
             "clear_points",
             "clear_zones",
             "detect_axes",
+            "detect_markers",
             "export",
             "export_all",
             "export_csv",
             "image_colours",
             "list_figures",
+            "list_markers",
             "list_tabs",
+            "markers_to_points",
             "move_point",
             "new_project",
             "open_project",
@@ -278,6 +282,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
             "recolour_dataset",
             "redo",
             "remove_dataset",
+            "remove_marker",
             "remove_point",
             "rename_dataset",
             "save",
@@ -749,6 +754,148 @@ fn digitises_a_synthetic_plot_over_stdio() {
         Some(13)
     );
 
+    c.shutdown();
+}
+
+/// A plot with the axes of [`write_plot`] and three red 10 px squares at (100, 100), (200, 150)
+/// and (300, 100) (top-left corners).
+fn write_marker_plot(path: &Path) {
+    write_plot(path);
+    let mut img = image::open(path).expect("read the plot").to_rgba8();
+    // Drop the red line, keep the axes.
+    for p in img.pixels_mut() {
+        if p.0[..3] == RED {
+            *p = Rgba([255, 255, 255, 255]);
+        }
+    }
+    for (cx, cy) in [(100, 100), (200, 150), (300, 100)] {
+        for y in cy..cy + 10 {
+            for x in cx..cx + 10 {
+                img.put_pixel(x, y, Rgba([RED[0], RED[1], RED[2], 255]));
+            }
+        }
+    }
+    img.save(path).expect("write the marker plot PNG");
+}
+
+#[test]
+fn headless_marker_list_detects_boxes_removes_and_turns_into_points() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let image = dir.path().join("markers.png");
+    write_marker_plot(&image);
+    let mut c = Client::start();
+    c.handshake();
+    c.call(
+        "new_project",
+        json!({"image": image.to_str().unwrap(), "parent": dir.path().to_str().unwrap()}),
+    )
+    .json();
+    c.call("add_dataset", json!({"name": "OH", "colour": "#e6194b"}))
+        .json();
+
+    // Before any detect the list is empty.
+    let o = c.call("list_markers", json!({"dataset": "OH"})).json();
+    assert_eq!(o["markers"].as_array().unwrap().len(), 0, "{o}");
+    assert_eq!(o["calibrated"], false);
+
+    // detect_markers finds the three squares, ordered top to bottom then left to right.
+    c.call("detect_markers", json!({"dataset": 0})).json();
+    let o = c.call("list_markers", json!({"dataset": "OH"})).json();
+    let m = o["markers"].as_array().unwrap();
+    assert_eq!(m.len(), 3, "{o}");
+    for (i, (px, py)) in [(105.0, 105.0), (305.0, 105.0), (205.0, 155.0)]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(m[i]["index"], i, "{o}");
+        assert_eq!(m[i]["kind"], "detected");
+        assert!((m[i]["px"].as_f64().unwrap() - px).abs() < 1.0, "{o}");
+        assert!((m[i]["py"].as_f64().unwrap() - py).abs() < 1.0, "{o}");
+        assert!(m[i].get("x").is_none(), "no value before the Calibration");
+    }
+
+    // Calibrated: the markers carry data values.
+    c.call(
+        "set_calibration",
+        json!({
+            "x1": {"px": 50, "py": 250, "value": 0},
+            "x2": {"px": 350, "py": 250, "value": 30},
+            "y1": {"px": 50, "py": 250, "value": 0},
+            "y2": {"px": 50, "py": 50, "value": 100},
+            "x_scale": "linear"
+        }),
+    )
+    .json();
+    let o = c.call("list_markers", json!({"dataset": "OH"})).json();
+    assert_eq!(o["calibrated"], true);
+    let (ex, ey) = data(
+        o["markers"][0]["px"].as_f64().unwrap(),
+        o["markers"][0]["py"].as_f64().unwrap(),
+    );
+    assert!(
+        (o["markers"][0]["x"].as_f64().unwrap() - ex).abs() < 1e-9,
+        "{o}"
+    );
+    assert!(
+        (o["markers"][0]["y"].as_f64().unwrap() - ey).abs() < 1e-9,
+        "{o}"
+    );
+
+    // A box round a symbol the detector missed adds a boxed marker; a box over a listed one
+    // selects it instead.
+    let o = c
+        .call(
+            "add_marker",
+            json!({"dataset": "OH", "x": 140, "y": 200, "width": 30, "height": 20}),
+        )
+        .json();
+    assert_eq!(o["new_marker"], 3, "{o}");
+    let o = c
+        .call(
+            "add_marker",
+            json!({"dataset": "OH", "x": 95, "y": 95, "width": 20, "height": 20}),
+        )
+        .json();
+    assert_eq!(o["selected_marker"], 0, "{o}");
+    assert_eq!(o["changed"], false);
+    let o = c.call("list_markers", json!({"dataset": "OH"})).json();
+    assert_eq!(o["markers"].as_array().unwrap().len(), 4);
+    assert_eq!(o["markers"][3]["kind"], "boxed");
+
+    // remove_marker drops one; a re-detect does not bring it back.
+    c.call("remove_marker", json!({"dataset": "OH", "index": 1}))
+        .json();
+    c.call("detect_markers", json!({"dataset": "OH"})).json();
+    let o = c.call("list_markers", json!({"dataset": "OH"})).json();
+    assert_eq!(o["markers"].as_array().unwrap().len(), 3, "{o}");
+    let err = c.call("remove_marker", json!({"dataset": "OH", "index": 9}));
+    assert!(err.is_error, "{}", err.text());
+
+    // markers_to_points: some by index, then all (the repeated one is skipped).
+    let o = c
+        .call(
+            "markers_to_points",
+            json!({"dataset": "OH", "indices": [2, 0]}),
+        )
+        .json();
+    assert_eq!(o["new_points"], json!([0, 1]), "{o}");
+    let o = c.call("markers_to_points", json!({"dataset": "OH"})).json();
+    assert_eq!(o["new_points"], json!([2]), "{o}");
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(
+        state["datasets"][0]["points"].as_array().unwrap().len(),
+        3,
+        "{state}"
+    );
+    c.call("undo", json!({})).json();
+    let state = c.call("project_state", json!({})).json();
+    assert_eq!(
+        state["datasets"][0]["points"].as_array().unwrap().len(),
+        2,
+        "{state}"
+    );
+    let err = c.call("list_markers", json!({"dataset": "nope"}));
+    assert!(err.error().contains("OH"), "{}", err.text());
     c.shutdown();
 }
 
