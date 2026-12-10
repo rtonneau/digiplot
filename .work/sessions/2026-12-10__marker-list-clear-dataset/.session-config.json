@@ -65,6 +65,30 @@
       "detail": {
         "tickets": 7
       }
+    },
+    {
+      "at": "2026-12-10T08:49:12.228Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-shared-marker-detector.md",
+        "03-implement/01-shared-marker-detector/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-shared-marker-detector"
+      }
+    },
+    {
+      "at": "2026-12-10T09:06:27.492Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-shared-marker-detector/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-shared-marker-detector",
+        "commit": "25685b5"
+      }
     }
   ],
   "current_phase": "ship",
@@ -73,5 +97,6 @@
     "base_branch": "main",
     "branch_created_at": "2026-12-10T08:49:05.523Z",
     "pr_url": null
-  }
+  },
+  "ship_mode": "delegate"
 }
