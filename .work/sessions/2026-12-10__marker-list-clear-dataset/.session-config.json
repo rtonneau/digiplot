@@ -137,6 +137,30 @@
         "ticket": "03-marker-list-model-ops",
         "commit": "5745ec3"
       }
+    },
+    {
+      "at": "2026-12-10T09:37:28.590Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-marker-snap-and-mode.md",
+        "03-implement/04-marker-snap-and-mode/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-marker-snap-and-mode"
+      }
+    },
+    {
+      "at": "2026-12-10T09:47:19.393Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-marker-snap-and-mode/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-marker-snap-and-mode",
+        "commit": "27caa92"
+      }
     }
   ],
   "current_phase": "ship",
