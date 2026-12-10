@@ -129,6 +129,7 @@ pub struct Editor {
     /// The tab a trace job was made in, until its result is applied or dropped.
     trace_tab: Option<u64>,
     snap: bool,
+    snap_options: SnapOptions,
     marker_scale: f64,
     loupe_factor: u8,
     loupe_always: bool,
@@ -543,7 +544,7 @@ impl Editor {
             reads,
             at,
             s.view.zoom(),
-            SnapOptions::default(),
+            self.snap_options,
             self.snap,
             alt,
         )
@@ -563,7 +564,7 @@ impl Editor {
             s.figure(),
             tab.selection.active,
             s.view.zoom(),
-            SnapOptions::default(),
+            self.snap_options,
             self.snap,
             self.hover_alt,
         )
@@ -1006,6 +1007,7 @@ impl Editor {
             brush: Brush::default(),
             trace_tab: None,
             snap: true,
+            snap_options: SnapOptions::default(),
             marker_scale: 1.0,
             loupe_factor: editor::view::DEFAULT_LOUPE_FACTOR,
             loupe_always: false,
@@ -1125,6 +1127,17 @@ impl Editor {
     #[wasm_bindgen(js_name = setSnap)]
     pub fn set_snap(&mut self, on: bool) {
         self.snap = on;
+    }
+
+    /// The Snap options: Grid (lines and crossings), Lines (the centre line of a curve) and
+    /// Markers (the centre of a Marker symbol). They apply while Snap is on.
+    #[wasm_bindgen(js_name = setSnapOptions)]
+    pub fn set_snap_options(&mut self, grid: bool, lines: bool, markers: bool) {
+        self.snap_options = SnapOptions {
+            grid,
+            lines,
+            markers,
+        };
     }
 
     /// Marker size factor (the hit radius grows with the drawn markers).
@@ -2319,7 +2332,7 @@ impl Editor {
                 &s.image,
                 figure,
                 view.zoom(),
-                SnapOptions::default(),
+                self.snap_options,
                 self.snap,
                 self.hover_alt,
             )
@@ -2440,7 +2453,7 @@ impl Editor {
                             at,
                             active,
                             view.zoom(),
-                            SnapOptions::default(),
+                            self.snap_options,
                             self.snap,
                             self.hover_alt,
                         )
@@ -2471,7 +2484,7 @@ impl Editor {
                     tab.mode,
                     slot,
                     true,
-                    SnapOptions::default(),
+                    self.snap_options,
                     self.snap,
                     self.hover_alt,
                     |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),

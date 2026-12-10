@@ -11,6 +11,10 @@ export interface Settings {
   /** CSV layout: 0 long (`dataset,x,y`), 1 side by side (WPD). */
   csvLayout: 0 | 1;
   snap: boolean;
+  /** Snap options: Grid (lines and crossings), Lines (centre line of a curve), Markers (Marker symbol centres). */
+  snapGrid: boolean;
+  snapLines: boolean;
+  snapMarkers: boolean;
 }
 
 export const STORAGE_KEY = "digiplot.settings";
@@ -27,6 +31,9 @@ export const DEFAULT_SETTINGS: Settings = {
   markerSize: 1,
   csvLayout: 0,
   snap: true,
+  snapGrid: true,
+  snapLines: false,
+  snapMarkers: true,
 };
 
 /** The least of the storage `loadSettings` and `saveSettings` use (a `Storage`, or a stand-in). */
@@ -46,6 +53,9 @@ export function parseSettings(raw: unknown): Settings {
   }
   if (r.csvLayout === 0 || r.csvLayout === 1) out.csvLayout = r.csvLayout;
   if (typeof r.snap === "boolean") out.snap = r.snap;
+  if (typeof r.snapGrid === "boolean") out.snapGrid = r.snapGrid;
+  if (typeof r.snapLines === "boolean") out.snapLines = r.snapLines;
+  if (typeof r.snapMarkers === "boolean") out.snapMarkers = r.snapMarkers;
   return out;
 }
 
@@ -137,6 +147,17 @@ export function createSettingsDialog(onChange: (next: Settings) => void): Settin
   snap.dataset.testid = "setting-snap";
   snap.addEventListener("change", () => change({ snap: snap.checked }));
 
+  const option = (testid: string, key: "snapGrid" | "snapLines" | "snapMarkers"): HTMLInputElement => {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.testid = testid;
+    box.addEventListener("change", () => change({ [key]: box.checked }));
+    return box;
+  };
+  const snapGrid = option("setting-snap-grid", "snapGrid");
+  const snapLines = option("setting-snap-lines", "snapLines");
+  const snapMarkers = option("setting-snap-markers", "snapMarkers");
+
   const close = document.createElement("button");
   close.type = "button";
   close.textContent = "Close";
@@ -145,7 +166,17 @@ export function createSettingsDialog(onChange: (next: Settings) => void): Settin
 
   const markerRow = row("Marker size", marker);
   markerRow.append(markerValue);
-  dialog.append(title, row("Theme", theme), markerRow, row("CSV layout", layout), row("Snap", snap), close);
+  dialog.append(
+    title,
+    row("Theme", theme),
+    markerRow,
+    row("CSV layout", layout),
+    row("Snap", snap),
+    row("Snap to Grid", snapGrid),
+    row("Snap to Lines", snapLines),
+    row("Snap to Markers", snapMarkers),
+    close,
+  );
 
   return {
     element: dialog,
@@ -156,6 +187,9 @@ export function createSettingsDialog(onChange: (next: Settings) => void): Settin
       showMarker();
       layout.value = String(settings.csvLayout);
       snap.checked = settings.snap;
+      snapGrid.checked = settings.snapGrid;
+      snapLines.checked = settings.snapLines;
+      snapMarkers.checked = settings.snapMarkers;
       dialog.showModal();
     },
   };

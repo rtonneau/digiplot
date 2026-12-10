@@ -615,3 +615,52 @@ test("Pick clicks and Point drags snap to a Marker symbol of the Dataset colour,
   assert.ok(Math.abs(dropped.x - 39.5) < 1 && Math.abs(dropped.y - 39.5) < 1);
   editor.free();
 });
+
+test("setSnapOptions: Markers only, Lines only on an empty circle, Grid for Points", () => {
+  const hover = (editor, ix, iy) => {
+    const [x, y] = screen(editor, ix, iy);
+    editor.pointerMove(x, y, false);
+    return editor.scene().snapPreview;
+  };
+  const pickEditor = (name, image) => {
+    const editor = new Editor();
+    editor.setViewport(800, 800);
+    editor.openImage(name, image, 0);
+    assert.ok(editor.addDataset("red"));
+    assert.ok(editor.setColourHex("#ff0000"));
+    assert.ok(editor.setMode("pick"));
+    return editor;
+  };
+
+  // A red disk: Markers snaps to its centre, Lines and Grid alone do not.
+  const disk = pixelPng(80, 80, (x, y) => ((x - 39.5) ** 2 + (y - 39.5) ** 2 <= 25 ? [255, 0, 0] : [255, 255, 255]));
+  let editor = pickEditor("disk.png", disk);
+  editor.setSnapOptions(false, false, true);
+  assert.equal(hover(editor, 43, 38)?.kind, "marker");
+  editor.setSnapOptions(false, false, false);
+  assert.equal(hover(editor, 43, 38), null, "no option, no preview");
+  editor.free();
+
+  // An empty red circle (a ring of radius 20): Lines snaps to its centre line, Markers does not.
+  const ring = pixelPng(80, 80, (x, y) => {
+    const r = Math.hypot(x - 39.5, y - 39.5);
+    return Math.abs(r - 20) <= 1 ? [255, 0, 0] : [255, 255, 255];
+  });
+  editor = pickEditor("ring.png", ring);
+  editor.setSnapOptions(false, true, false);
+  const onRing = hover(editor, 60, 40);
+  assert.equal(onRing?.kind, "curve");
+  editor.setSnapOptions(false, false, true);
+  assert.equal(hover(editor, 60, 40), null, "Markers does not take an empty circle");
+  editor.free();
+
+  // A horizontal red line: Grid snaps a Point onto it, as a "horizontal" preview.
+  const line = pixelPng(80, 80, (x, y) => (Math.abs(y - 40) <= 0.5 ? [0, 0, 0] : [255, 255, 255]));
+  editor = pickEditor("line.png", line);
+  editor.setSnapOptions(true, false, false);
+  const grid = hover(editor, 30, 40.4);
+  assert.equal(grid?.kind, "horizontal");
+  editor.setSnapOptions(false, false, false);
+  assert.equal(hover(editor, 30, 40.4), null);
+  editor.free();
+});

@@ -44,6 +44,7 @@ async function start(): Promise<void> {
   const applySettings = () => {
     applyTheme(settings.theme);
     editor.setSnap(settings.snap);
+    editor.setSnapOptions(settings.snapGrid, settings.snapLines, settings.snapMarkers);
     editor.setMarkerScale(settings.markerSize);
     editor.setCsvLayout(settings.csvLayout);
   };
@@ -127,11 +128,24 @@ async function start(): Promise<void> {
     settings = next;
     saveSettings(settings);
     applySettings();
-    snapBox.checked = settings.snap;
+    syncSnapBoxes();
     view.invalidate();
   });
   app.append(help.element, about.element, settingsDialog.element);
   const snapBox = document.createElement("input");
+  const snapOptionBoxes = {
+    snapGrid: document.createElement("input"),
+    snapLines: document.createElement("input"),
+    snapMarkers: document.createElement("input"),
+  };
+  /** The toolbar checkboxes show the stored settings; the options are greyed out while Snap is off. */
+  function syncSnapBoxes(): void {
+    snapBox.checked = settings.snap;
+    for (const [key, box] of Object.entries(snapOptionBoxes) as [keyof typeof snapOptionBoxes, HTMLInputElement][]) {
+      box.checked = settings[key];
+      box.disabled = !settings.snap;
+    }
+  }
   const readout = document.createElement("span");
   readout.className = "readout";
   readout.dataset.testid = "readout";
@@ -238,10 +252,34 @@ async function start(): Promise<void> {
       settings = { ...settings, snap: snapBox.checked };
       saveSettings(settings);
       editor.setSnap(settings.snap);
+      syncSnapBoxes();
       view.invalidate();
     });
     snap.append(snapBox, " Snap");
-    snap.title = "Calibration clicks and cross drags snap to lines and crossings, Pick clicks and Point drags to the Marker symbols and curves of the Dataset colour; hold Alt to place freely";
+    snap.title = "Calibration clicks and cross drags snap to lines and crossings; Pick clicks and Point drags snap to what the options allow: Markers (centre of a Marker symbol of the Dataset colour), Lines (centre line of its curve), Grid (lines and crossings); hold Alt to place freely";
+
+    const optionLabels: Record<keyof typeof snapOptionBoxes, [string, string, string]> = {
+      snapGrid: ["Grid", "snap-grid", "Snap to the lines and crossings of the plot (Calibration and Pick)"],
+      snapLines: ["Lines", "snap-lines", "Pick: snap to the centre line of a curve of the Dataset colour"],
+      snapMarkers: ["Markers", "snap-markers", "Pick: snap to the centre of a Marker symbol of the Dataset colour"],
+    };
+    const optionNodes: HTMLElement[] = [];
+    for (const [key, box] of Object.entries(snapOptionBoxes) as [keyof typeof snapOptionBoxes, HTMLInputElement][]) {
+      const [text, testid, title] = optionLabels[key];
+      box.type = "checkbox";
+      box.dataset.testid = testid;
+      box.addEventListener("change", () => {
+        settings = { ...settings, [key]: box.checked };
+        saveSettings(settings);
+        editor.setSnapOptions(settings.snapGrid, settings.snapLines, settings.snapMarkers);
+        view.invalidate();
+      });
+      const label = document.createElement("label");
+      label.title = title;
+      label.append(box, " " + text);
+      optionNodes.push(label);
+    }
+    syncSnapBoxes();
 
     const loupeSelect = document.createElement("select");
     loupeSelect.dataset.testid = "loupe-factor";
@@ -266,9 +304,9 @@ async function start(): Promise<void> {
     alwaysBox.addEventListener("change", setLoupe);
 
     const helpButton = button("Help", "List the keyboard and mouse shortcuts", () => help.toggle(), "help");
-    const settingsButton = button("Settings…", "Theme, marker size, CSV layout and Snap", () => settingsDialog.open(settings), "settings");
+    const settingsButton = button("Settings…", "Theme, marker size, CSV layout and the Snap options", () => settingsDialog.open(settings), "settings");
     const aboutButton = button("About", "The version and the licences", () => about.open(), "about");
-    options.append(snap, loupeSelect, always, helpButton, settingsButton, aboutButton, readout);
+    options.append(snap, ...optionNodes, loupeSelect, always, helpButton, settingsButton, aboutButton, readout);
   }
 
   function showReadout(): void {

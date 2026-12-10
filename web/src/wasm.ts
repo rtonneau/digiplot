@@ -40,7 +40,7 @@ export interface Scene {
   }[];
   crop: Rect | null;
   cropDrag: Rect | null;
-  /** Calibration: "vertical", "horizontal" or "crossing". Pick: "marker" (a Marker symbol centre) or "curve". */
+  /** Calibration: "vertical", "horizontal" or "crossing". Pick: those too (Grid), "marker" (a Marker symbol centre) or "curve". */
   snapPreview: { x: number; y: number; kind: "vertical" | "horizontal" | "crossing" | "marker" | "curve" } | null;
   /** The pointer over the canvas (screen pixels) and the brush radius (image pixels). */
   pointer: [number, number] | null;
