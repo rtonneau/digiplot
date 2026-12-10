@@ -184,15 +184,39 @@
         "ticket": "05-desktop-icon-toolbar",
         "commit": "d89de9b"
       }
+    },
+    {
+      "at": "2026-12-10T14:38:45.136Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-web-build-date.md",
+        "03-implement/06-web-build-date/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-web-build-date"
+      }
+    },
+    {
+      "at": "2026-12-10T14:40:18.484Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/06-web-build-date/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-web-build-date",
+        "commit": "c5c780d"
+      }
     }
   ],
   "start_commit": "c95c7805f21597c37a0e92834cb4e240dcddc778",
-  "current_phase": "ship",
+  "current_phase": "finish-pending",
   "git": {
     "branch": "feat/icon-toolbar-figure-panel",
     "base_branch": "main",
     "branch_created_at": "2026-12-10T13:50:31.144Z",
     "pr_url": null
   },
-  "ship_mode": "delegate"
+  "ship_mode": "inline"
 }
