@@ -113,6 +113,30 @@
         "ticket": "02-clear-points",
         "commit": "21f91fa"
       }
+    },
+    {
+      "at": "2026-12-10T09:21:51.569Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-marker-list-model-ops.md",
+        "03-implement/03-marker-list-model-ops/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-marker-list-model-ops"
+      }
+    },
+    {
+      "at": "2026-12-10T09:37:03.910Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-marker-list-model-ops/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-marker-list-model-ops",
+        "commit": "5745ec3"
+      }
     }
   ],
   "current_phase": "ship",
