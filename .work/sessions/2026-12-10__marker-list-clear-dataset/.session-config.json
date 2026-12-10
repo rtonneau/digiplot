@@ -161,6 +161,30 @@
         "ticket": "04-marker-snap-and-mode",
         "commit": "27caa92"
       }
+    },
+    {
+      "at": "2026-12-10T09:47:27.656Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-marker-list-mcp.md",
+        "03-implement/05-marker-list-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-marker-list-mcp"
+      }
+    },
+    {
+      "at": "2026-12-10T09:58:06.276Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-marker-list-mcp/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-marker-list-mcp",
+        "commit": "acd25e6"
+      }
     }
   ],
   "current_phase": "ship",
