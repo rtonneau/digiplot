@@ -363,8 +363,9 @@ component ImageCanvas inherits Rectangle {
     in property <float> loupe-iy;
 
     callback resized();
-    // `pan`: the drag pans whatever the mode. `button`: 0 left, 1 middle, 2 right.
-    callback drag-start(pan: bool, button: int, x: float, y: float);
+    // `pan`: the drag pans whatever the mode. `button`: 0 left, 1 middle, 2 right. `ctrl`, `shift`:
+    // the modifiers held at the press (they pick the brush of a Zone drag).
+    callback drag-start(pan: bool, button: int, x: float, y: float, ctrl: bool, shift: bool);
     callback drag-end(button: int, x: float, y: float, alt: bool);
     callback drag-cancel();
     // `alt`: Alt is held, which places freely (no Snap).
@@ -593,11 +594,11 @@ component ImageCanvas inherits Rectangle {
                 if e.kind == PointerEventKind.down {
                     keys.focus();
                     if e.button == PointerEventButton.left {
-                        root.drag-start(root.space-pan, 0, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-start(root.space-pan, 0, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.shift);
                     } else if e.button == PointerEventButton.middle {
-                        root.drag-start(true, 1, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-start(true, 1, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.shift);
                     } else if e.button == PointerEventButton.right {
-                        root.drag-start(true, 2, self.mouse-x / 1px, self.mouse-y / 1px);
+                        root.drag-start(true, 2, self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.control, e.modifiers.shift);
                     }
                 } else if e.kind == PointerEventKind.up {
                     if e.button == PointerEventButton.left {
@@ -1189,7 +1190,7 @@ export component AppWindow inherits Window {
     callback marker-select(index: int, ctrl: bool);
     callback fit-view();
     callback canvas-resized();
-    callback canvas-drag-start(pan: bool, button: int, x: float, y: float);
+    callback canvas-drag-start(pan: bool, button: int, x: float, y: float, ctrl: bool, shift: bool);
     callback canvas-drag-end(button: int, x: float, y: float, alt: bool);
     callback canvas-drag-cancel();
     callback report-bug();
@@ -1693,7 +1694,7 @@ export component AppWindow inherits Window {
                         loupe-ix: root.loupe-ix;
                         loupe-iy: root.loupe-iy;
                         resized => { root.canvas-resized(); }
-                        drag-start(pan, button, x, y) => { root.canvas-drag-start(pan, button, x, y); }
+                        drag-start(pan, button, x, y, ctrl, shift) => { root.canvas-drag-start(pan, button, x, y, ctrl, shift); }
                         drag-end(button, x, y, alt) => { root.canvas-drag-end(button, x, y, alt); }
                         drag-cancel => { root.canvas-drag-cancel(); }
                         moved(x, y, alt) => { root.canvas-moved(x, y, alt); }
@@ -2069,6 +2070,7 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                                 Hint { text: "Trace zone of the active Dataset (paint on the image)"; }
+                                                Hint { text: "Drag: chosen brush · Ctrl: exclude · Shift: erase"; }
                                                 HorizontalLayout {
                                                     spacing: 4px;
                                                     Button {

@@ -165,6 +165,46 @@ test("zones limit Auto-trace to the include zone; each zone and the trace are on
   expect(await zones(page)).toBe(2);
 });
 
+test("in Zone mode Ctrl + drag paints exclude and Shift + drag erases, for that drag only", async ({ page }) => {
+  await open(page);
+  await calibrate(page);
+  await addRedDataset(page);
+  await page.getByTestId("zone-include").click();
+  await expect(page.getByTestId("zone-hint")).toHaveText("Drag: chosen brush · Ctrl: exclude · Shift: erase");
+  await page.getByTestId("zone-radius").fill("20");
+  const blank = await shown(page, 100, 45);
+
+  // Ctrl: an exclude stamp (red overlay) although the chosen brush is Include.
+  await page.keyboard.down("Control");
+  await drag(page, [100, 30], [100, 60]);
+  await page.keyboard.up("Control");
+  expect(await zones(page)).toBe(1);
+  await expect.poll(async () => (await shown(page, 100, 45))[0] - (await shown(page, 100, 45))[1]).toBeGreaterThan(0);
+
+  // Shift: an erase stamp takes the overlay away; Shift wins over Ctrl.
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Shift");
+  await drag(page, [100, 30], [100, 60]);
+  await page.keyboard.up("Shift");
+  await page.keyboard.up("Control");
+  expect(await zones(page)).toBe(2);
+  await expect.poll(() => shown(page, 100, 45)).toEqual(blank);
+
+  // The rectangle takes the override too, captured at the press.
+  await page.getByTestId("zone-shape-rect").click();
+  await page.keyboard.down("Control");
+  await drag(page, [150, 20], [200, 60]);
+  await page.keyboard.up("Control");
+  expect(await zones(page)).toBe(3);
+  await expect.poll(async () => (await shown(page, 175, 40))[0] - (await shown(page, 175, 40))[1]).toBeGreaterThan(0);
+
+  // The panel's brush did not change: a plain drag still includes (green overlay).
+  await expect(page.getByTestId("zone-include")).toHaveClass(/active/);
+  await drag(page, [40, 100], [90, 140]);
+  expect(await zones(page)).toBe(4);
+  await expect.poll(async () => (await shown(page, 65, 120))[1] - (await shown(page, 65, 120))[0]).toBeGreaterThan(0);
+});
+
 test("without zones the trace covers the whole curve; Clear zones is one undo step", async ({ page }) => {
   await open(page);
   await calibrate(page);

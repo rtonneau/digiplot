@@ -860,23 +860,42 @@ impl App {
         }
     }
 
-    fn drag_start(&mut self, ui: &AppWindow, pan: bool, button: i32, at: (f64, f64)) {
+    fn drag_start(
+        &mut self,
+        ui: &AppWindow,
+        pan: bool,
+        button: i32,
+        at: (f64, f64),
+        ctrl: bool,
+        shift: bool,
+    ) {
+        let action = self.begin_drag(pan, button, at, ctrl, shift);
+        self.apply(ui, action);
+    }
+
+    /// The press of a drag, without the window: starts `tab.drag` and returns what to do at once.
+    /// `ctrl`, `shift`: the modifiers held at the press, which pick the brush of a Zone drag.
+    fn begin_drag(
+        &mut self,
+        pan: bool,
+        button: i32,
+        at: (f64, f64),
+        ctrl: bool,
+        shift: bool,
+    ) -> Action {
         if self.tab().drag != Drag::None {
-            return;
+            return Action::None;
         }
         self.end_nudge_run();
         if self.tab().eyedropper && !pan && button == state::BUTTON_LEFT {
             self.sample_colour(at);
-            return;
+            return Action::None;
         }
-        let (placing, marker_scale, brush) = (
-            self.placing(),
-            self.settings.marker_size.scale(),
-            self.brush,
-        );
+        let (placing, marker_scale) = (self.placing(), self.settings.marker_size.scale());
+        let brush = self.brush.for_drag(ctrl, shift);
         let tab = self.tabs.active_mut();
         let Some(s) = tab.session.as_ref() else {
-            return;
+            return Action::None;
         };
         let scene = Scene {
             mode: tab.mode,
@@ -889,7 +908,7 @@ impl App {
         };
         let (drag, action) = Drag::press(&scene, pan, button, at);
         tab.drag = drag;
-        self.apply(ui, action);
+        action
     }
 
     fn pointer_moved(&mut self, at: (f64, f64), alt: bool) {
@@ -4911,8 +4930,10 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         })
     });
     let c = ctx.clone();
-    ui.on_canvas_drag_start(move |pan, button, x, y| {
-        c.update(move |ui, app| app.drag_start(ui, pan, button, (f64::from(x), f64::from(y))))
+    ui.on_canvas_drag_start(move |pan, button, x, y, ctrl, shift| {
+        c.update(move |ui, app| {
+            app.drag_start(ui, pan, button, (f64::from(x), f64::from(y)), ctrl, shift)
+        })
     });
     let c = ctx.clone();
     ui.on_report_bug(move || {
@@ -5489,6 +5510,31 @@ mod tests {
         app.cursor = Some((22.0, 19.0));
         app.tab_mut().mode = state::Mode::Navigate;
         assert!(app.point_snap_now().preview.is_none());
+    }
+
+    #[test]
+    fn ctrl_and_shift_at_the_drag_start_pick_the_zone_brush_for_that_drag_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.tab_mut().mode = state::Mode::Zone;
+        // The chosen brush is Include; (ctrl, shift) -> the mode of the stamp the stroke adds.
+        let cases = [
+            (false, false, ZoneMode::Include),
+            (true, false, ZoneMode::Exclude),
+            (false, true, ZoneMode::Erase),
+            (true, true, ZoneMode::Erase),
+        ];
+        for (i, (ctrl, shift, mode)) in cases.into_iter().enumerate() {
+            let action = app.begin_drag(false, state::BUTTON_LEFT, (10.0, 10.0), ctrl, shift);
+            assert_eq!(action, Action::None);
+            let (dataset, stamp) = app.tab().drag.painting().expect("a stroke is under way");
+            app.tab_mut().drag = Drag::None;
+            app.paint_zone(dataset, stamp);
+            let zones = &app.session().unwrap().project().figures[0].datasets[dataset].zones;
+            assert_eq!(zones.len(), i + 1);
+            assert_eq!(zones[i].mode, mode, "ctrl {ctrl} shift {shift}");
+            assert_eq!(app.brush.mode, ZoneMode::Include, "the panel's brush stays");
+        }
     }
 
     fn image_file(path: &Path, width: u32, height: u32) {
