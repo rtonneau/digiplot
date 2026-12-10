@@ -961,9 +961,9 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-loupe-always;
     in-out property <bool> settings-reopen-tabs;
     in property <string> default-folder;
-    // The side panel shown: 0 Project, 1 Calibration, 2 Datasets, 3 Metadata, 4 Export; -1 for
+    // The side panel shown: 0 Project, 1 Figure, 2 Calibration, 3 Datasets, 4 Metadata, 5 Export; -1 for
     // none (collapsed). Kept per window.
-    in property <int> side-panel: 1;
+    in property <int> side-panel: 2;
     in property <int> marker-size: 1;
     // The colour scheme: 0 the OS's, 1 light, 2 dark.
     in property <int> theme: 0;
@@ -1603,12 +1603,6 @@ export component AppWindow inherits Window {
                         clicked => { root.set-mode(Mode.navigate); canvas.take-focus(); }
                     }
                     Button {
-                        text: "Crop";
-                        primary: root.mode == Mode.crop;
-                        enabled: root.has-project;
-                        clicked => { root.set-mode(Mode.crop); canvas.take-focus(); }
-                    }
-                    Button {
                         text: "Calibrate";
                         primary: root.mode == Mode.calibrate;
                         enabled: root.has-project;
@@ -1631,17 +1625,6 @@ export component AppWindow inherits Window {
                         primary: root.mode == Mode.marker;
                         enabled: root.has-project;
                         clicked => { root.set-mode(Mode.marker); canvas.take-focus(); }
-                    }
-                    Rectangle { width: 8px; }
-                    Button {
-                        text: "Clear crop";
-                        enabled: root.has-project && root.has-crop;
-                        clicked => { root.clear-crop(); canvas.take-focus(); }
-                    }
-                    Button {
-                        text: "Fit";
-                        enabled: root.has-project;
-                        clicked => { root.fit-view(); canvas.take-focus(); }
                     }
                     Rectangle { width: 8px; }
                     Text {
@@ -1846,6 +1829,38 @@ export component AppWindow inherits Window {
                                     VerticalBox {
                                         alignment: start;
                                         GroupBox {
+                                            title: "Figure";
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    Button {
+                                                        text: "Crop";
+                                                        primary: root.mode == Mode.crop;
+                                                        enabled: root.has-project;
+                                                        clicked => { root.set-mode(Mode.crop); canvas.take-focus(); }
+                                                    }
+                                                    Button {
+                                                        text: "Clear crop";
+                                                        enabled: root.has-project && root.has-crop;
+                                                        clicked => { root.clear-crop(); canvas.take-focus(); }
+                                                    }
+                                                    Button {
+                                                        text: "Fit";
+                                                        enabled: root.has-project;
+                                                        clicked => { root.fit-view(); canvas.take-focus(); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    visible: root.side-panel == 2;
+                                    width: 310px;
+                                    VerticalBox {
+                                        alignment: start;
+                                        GroupBox {
                                             title: "Calibration";
                                             vertical-stretch: 0;
                                             enabled: root.has-project;
@@ -1944,7 +1959,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Rectangle {
-                                    visible: root.side-panel == 2;
+                                    visible: root.side-panel == 3;
                                     width: 310px;
                                     VerticalBox {
                                         GroupBox {
@@ -2367,7 +2382,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Rectangle {
-                                    visible: root.side-panel == 3;
+                                    visible: root.side-panel == 4;
                                     width: 310px;
                                     VerticalBox {
                                         alignment: start;
@@ -2439,7 +2454,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 Rectangle {
-                                    visible: root.side-panel == 4;
+                                    visible: root.side-panel == 5;
                                     width: 310px;
                                     VerticalBox {
                                         alignment: start;
@@ -2527,7 +2542,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Side toolbar: Project, Calibration, Datasets, Metadata, Export. Clicking the
+                    // Side toolbar: Project, Figure, Calibration, Datasets, Metadata, Export. Clicking the
                     // active item collapses the panel (the Rust side decides, see state.rs).
                     Rectangle {
                         width: 64px;
@@ -2542,32 +2557,39 @@ export component AppWindow inherits Window {
                                 clicked => { root.side-panel-click(0); root.focus-canvas(); }
                             }
                             SideItem {
+                                glyph: "⛶";
+                                name: "Figure";
+                                tip: "Figure: Crop, Clear crop, Fit";
+                                active: root.side-panel == 1;
+                                clicked => { root.side-panel-click(1); root.focus-canvas(); }
+                            }
+                            SideItem {
                                 glyph: "✛";
                                 name: "Calibration";
                                 tip: "Calibration: axes, values, log scales";
-                                active: root.side-panel == 1;
-                                clicked => { root.side-panel-click(1); root.focus-canvas(); }
+                                active: root.side-panel == 2;
+                                clicked => { root.side-panel-click(2); root.focus-canvas(); }
                             }
                             SideItem {
                                 glyph: "◉";
                                 name: "Datasets";
                                 tip: "Datasets: Points, Auto-trace, zones";
-                                active: root.side-panel == 2;
-                                clicked => { root.side-panel-click(2); root.focus-canvas(); }
+                                active: root.side-panel == 3;
+                                clicked => { root.side-panel-click(3); root.focus-canvas(); }
                             }
                             SideItem {
                                 glyph: "ⓘ";
                                 name: "Metadata";
                                 tip: "Metadata: paper, Figure, units";
-                                active: root.side-panel == 3;
-                                clicked => { root.side-panel-click(3); root.focus-canvas(); }
+                                active: root.side-panel == 4;
+                                clicked => { root.side-panel-click(4); root.focus-canvas(); }
                             }
                             SideItem {
                                 glyph: "⇩";
                                 name: "Export";
                                 tip: "Export: JSON, CSV, Overlay, all Figures";
-                                active: root.side-panel == 4;
-                                clicked => { root.side-panel-click(4); root.focus-canvas(); }
+                                active: root.side-panel == 5;
+                                clicked => { root.side-panel-click(5); root.focus-canvas(); }
                             }
                         }
                     }

@@ -144,6 +144,7 @@ test("a two-Figure Project saves to a Project file and reopens with the same sce
   }
 
   // Reopen in another Tab.
+  await openPanel(page, "project");
   await page.getByTestId("open-project").click();
   await page.getByTestId("project-input").setInputFiles(await download.path());
   await expect(page.getByTestId("tab")).toHaveCount(2);

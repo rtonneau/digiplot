@@ -7,6 +7,7 @@ import { CalibrationPanel } from "./calibration";
 import { CanvasView } from "./canvas";
 import { DatasetsPanel } from "./datasets";
 import { ExportPanel, message } from "./export";
+import { FigurePanel } from "./figure-panel";
 import { FiguresPanel } from "./figures";
 import { LOUPE_FACTORS } from "./loupe";
 import { MetadataPanel } from "./metadata";
@@ -20,9 +21,9 @@ import { BeforeUnloadGuard, closeTabConfirmed, hasUnsaved, renderTabs } from "./
 import { createEditor, type Editor, type ProjectInfo, type TabInfo } from "./wasm";
 import { ZonesPanel } from "./zones";
 
+// Crop is a button of the Figure panel.
 const MODES: [string, string][] = [
   ["navigate", "Navigate"],
-  ["crop", "Crop"],
   ["calibrate", "Calibrate"],
   ["pick", "Pick"],
   ["zone", "Zone"],
@@ -95,6 +96,7 @@ async function start(): Promise<void> {
   const datasetsPanel = new DatasetsPanel(editor, refresh);
   const pointsTable = new PointsTable(editor, refresh);
   const figuresPanel = new FiguresPanel(editor, refresh, (files) => void addFiles(files));
+  const figurePanel = new FigurePanel(editor, refresh);
   const metadataPanel = new MetadataPanel(editor, refresh);
   const exportPanel = new ExportPanel(editor, refresh);
   // While a trace runs in the worker the page is frozen (no input reaches the Project), so the
@@ -115,8 +117,15 @@ async function start(): Promise<void> {
   const snapSection = document.createElement("section");
   snapSection.className = "panel snap-options";
   snapSection.dataset.testid = "snap-options";
+  // The Project file picker's button sits in the Project group (the Start page has its own).
+  const projectFileSection = document.createElement("section");
+  projectFileSection.className = "panel";
+  projectFileSection.append(
+    button("Open Project file…", "Open a Project file (.digiplot.zip) in a new tab", () => projectInput.click(), "open-project"),
+  );
   const sideBar = new SideBar({
-    project: [figuresPanel.element, metadataPanel.sharedElement],
+    project: [figuresPanel.element, metadataPanel.sharedElement, projectFileSection],
+    figure: [figurePanel.element],
     calibration: [calibrationPanel.element],
     datasets: [datasetsPanel.element, snapSection, autotracePanel.element, zonesPanel.element, pointsTable.element],
     metadata: [metadataPanel.element],
@@ -210,6 +219,7 @@ async function start(): Promise<void> {
       autotracePanel.update();
       zonesPanel.update();
       figuresPanel.update();
+      figurePanel.update();
       metadataPanel.update();
       pointsTable.update();
       hintLine.textContent = editor.modeHint(mode);
@@ -238,11 +248,7 @@ async function start(): Promise<void> {
     for (const [id, label] of MODES) {
       add(button(label, `${label} mode`, () => act(() => editor.setMode(id)), `mode-${id}`), enabled, mode === id);
     }
-    add(button("Clear crop", "Clear the Crop region", () => act(() => editor.clearCrop())));
-    add(button("Fit", "Fit the shown region to the canvas", () => act(() => editor.fit())));
     add(button("Save", "Download the Project as a Project file (.digiplot.zip)", save, "save"));
-    // The Start page has its own Open Project file button.
-    if (enabled) add(button("Open Project file…", "Open a Project file (.digiplot.zip) in a new tab", () => projectInput.click(), "open-project"));
   }
 
   /** The View options that are not part of a Project: Snap, Loupe, Help, and the pointer readout. */

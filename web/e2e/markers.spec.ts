@@ -94,7 +94,9 @@ test("Detect lists the open rings; a row pans to its marker; Marker mode boxes o
 
   // Marker mode: drag a box round the ring at (80, 70): it is listed again, as a boxed marker, and
   // selected. (Fit first: the row click panned the view.)
-  await page.getByRole("button", { name: "Fit", exact: true }).click();
+  await openPanel(page, "figure");
+  await page.getByTestId("fit").click();
+  await openPanel(page, "datasets");
   await page.getByTestId("mode-marker").click();
   await expect(page.getByTestId("hint")).toContainText("Marker:");
   await drag(page, [55, 45], [105, 95]);

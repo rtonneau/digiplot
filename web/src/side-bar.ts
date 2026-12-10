@@ -1,11 +1,12 @@
-// The side bar: five items, one panel group shown at a time. The rules mirror the desktop's
+// The side bar: six items, one panel group shown at a time. The rules mirror the desktop's
 // (`SidePanel`, `STARTUP` and `side_panel_after_click` of digiplot-core).
 
-export type SidePanelId = "project" | "calibration" | "datasets" | "metadata" | "export";
+export type SidePanelId = "project" | "figure" | "calibration" | "datasets" | "metadata" | "export";
 
 /** The items, in the desktop's order, with its glyphs and tooltips. */
 export const SIDE_ITEMS: { id: SidePanelId; glyph: string; name: string; tip: string }[] = [
   { id: "project", glyph: "▣", name: "Project", tip: "Project: folder and Figures" },
+  { id: "figure", glyph: "⛶", name: "Figure", tip: "Figure: Crop, Clear crop, Fit" },
   { id: "calibration", glyph: "✛", name: "Calibration", tip: "Calibration: axes, values, log scales" },
   { id: "datasets", glyph: "◉", name: "Datasets", tip: "Datasets: Points, Auto-trace, zones" },
   { id: "metadata", glyph: "ⓘ", name: "Metadata", tip: "Metadata: paper, Figure, units" },
@@ -20,9 +21,11 @@ export function afterClick(shown: SidePanelId | null, clicked: SidePanelId): Sid
   return shown === clicked ? null : clicked;
 }
 
-/** The panel shown once the mode is `mode`: entering Calibrate mode opens Calibration. */
+/** The panel shown once the mode is `mode`: entering Crop mode opens Figure, Calibrate mode Calibration. */
 export function afterMode(shown: SidePanelId | null, previous: string, mode: string): SidePanelId | null {
-  return mode === "calibrate" && previous !== "calibrate" ? "calibration" : shown;
+  if (mode === previous) return shown;
+  if (mode === "crop") return "figure";
+  return mode === "calibrate" ? "calibration" : shown;
 }
 
 export class SideBar {

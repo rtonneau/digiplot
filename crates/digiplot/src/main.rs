@@ -381,8 +381,10 @@ impl App {
     }
 
     /// A click on an item of the side toolbar: open its panel, or collapse the one shown.
-    fn side_panel_click(&mut self, panel: SidePanel) {
-        self.side_panel = state::side_panel_after_click(self.side_panel, panel);
+    fn side_panel_click(&mut self, index: i32) {
+        if let Some(panel) = SidePanel::from_index(index) {
+            self.side_panel = state::side_panel_after_click(self.side_panel, panel);
+        }
     }
 
     /// Export panel: the column layout of Export CSV. Saved.
@@ -707,6 +709,7 @@ impl App {
         }
         // Only entering or leaving Crop mode changes the region shown; keep the zoom otherwise.
         let reframe = (mode == state::Mode::Crop) != (self.tab().mode == state::Mode::Crop);
+        self.side_panel = state::side_panel_after_mode(self.side_panel, self.tab().mode, mode);
         // Leaving Calibrate mode drops a run; entering it starts one if there is no Calibration.
         let tab = self.tabs.active_mut();
         tab.mode = mode;
@@ -5006,11 +5009,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         }
     });
     let c = ctx.clone();
-    ui.on_side_panel_click(move |index| {
-        if let Some(panel) = SidePanel::from_index(index) {
-            c.update(move |_, app| app.side_panel_click(panel));
-        }
-    });
+    ui.on_side_panel_click(move |index| c.update(move |_, app| app.side_panel_click(index)));
     let c = ctx.clone();
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
     let c = ctx.clone();
@@ -5272,6 +5271,58 @@ fn open_url(url: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use digiplot_core::ProjectError;
+
+    /// The side toolbar's items send their index (app.slint), and the window shows the panel
+    /// whose index `side_panel_index` returns: a click on each index shows that very panel, a
+    /// second one collapses it. A shift of the indexes in only one of the two would fail here.
+    #[test]
+    fn a_click_on_each_side_index_shows_that_panel() {
+        let mut app = App::new(Settings::default(), None);
+        let order = [
+            (SidePanel::Project, "Project"),
+            (SidePanel::Figure, "Figure"),
+            (SidePanel::Calibration, "Calibration"),
+            (SidePanel::Datasets, "Datasets"),
+            (SidePanel::Metadata, "Metadata"),
+            (SidePanel::Export, "Export"),
+        ];
+        // Each SideItem of the window sends its panel's index and is active on it.
+        let slint = include_str!("../ui/app.slint");
+        for (panel, name) in order {
+            let item = &slint[slint.find(&format!("name: \"{name}\";")).unwrap()..];
+            let item = &item[..item.find("focus-canvas").unwrap()];
+            let n = panel.index();
+            assert!(
+                item.contains(&format!("active: root.side-panel == {n};")),
+                "{name}"
+            );
+            assert!(
+                item.contains(&format!("root.side-panel-click({n});")),
+                "{name}"
+            );
+            assert!(
+                slint.contains(&format!("visible: root.side-panel == {n};")),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            state::side_panel_index(app.side_panel),
+            2,
+            "startup is Calibration"
+        );
+        for (index, (panel, _)) in order.into_iter().enumerate() {
+            let index = index as i32;
+            app.side_panel_click(index);
+            assert_eq!(app.side_panel, Some(panel));
+            assert_eq!(state::side_panel_index(app.side_panel), index);
+            app.side_panel_click(index);
+            assert_eq!(app.side_panel, None);
+            assert_eq!(state::side_panel_index(app.side_panel), -1);
+        }
+        // An index no item has changes nothing.
+        app.side_panel_click(6);
+        assert_eq!(app.side_panel, None);
+    }
 
     #[test]
     fn an_import_reports_its_failures_once() {

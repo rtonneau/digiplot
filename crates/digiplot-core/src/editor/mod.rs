@@ -1956,6 +1956,7 @@ pub fn status_figure(project: &crate::Project, active_figure: usize) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePanel {
     Project,
+    Figure,
     Calibration,
     Datasets,
     Metadata,
@@ -1970,20 +1971,22 @@ impl SidePanel {
     pub fn index(self) -> i32 {
         match self {
             Self::Project => 0,
-            Self::Calibration => 1,
-            Self::Datasets => 2,
-            Self::Metadata => 3,
-            Self::Export => 4,
+            Self::Figure => 1,
+            Self::Calibration => 2,
+            Self::Datasets => 3,
+            Self::Metadata => 4,
+            Self::Export => 5,
         }
     }
 
     pub fn from_index(index: i32) -> Option<Self> {
         match index {
             0 => Some(Self::Project),
-            1 => Some(Self::Calibration),
-            2 => Some(Self::Datasets),
-            3 => Some(Self::Metadata),
-            4 => Some(Self::Export),
+            1 => Some(Self::Figure),
+            2 => Some(Self::Calibration),
+            3 => Some(Self::Datasets),
+            4 => Some(Self::Metadata),
+            5 => Some(Self::Export),
             _ => None,
         }
     }
@@ -1996,6 +1999,21 @@ pub fn side_panel_after_click(shown: Option<SidePanel>, clicked: SidePanel) -> O
         None
     } else {
         Some(clicked)
+    }
+}
+
+/// The panel shown once the mode is `mode`: entering Crop mode opens Figure (Crop is its button)
+/// and entering Calibrate mode opens Calibration; any other change leaves the panel as it is.
+pub fn side_panel_after_mode(
+    shown: Option<SidePanel>,
+    previous: Mode,
+    mode: Mode,
+) -> Option<SidePanel> {
+    match mode {
+        _ if mode == previous => shown,
+        Mode::Crop => Some(SidePanel::Figure),
+        Mode::Calibrate => Some(SidePanel::Calibration),
+        _ => shown,
     }
 }
 
@@ -3986,7 +4004,24 @@ mod tests {
     #[test]
     fn side_panel_starts_on_calibration() {
         assert_eq!(SidePanel::STARTUP, SidePanel::Calibration);
-        assert_eq!(side_panel_index(Some(SidePanel::STARTUP)), 1);
+        assert_eq!(side_panel_index(Some(SidePanel::STARTUP)), 2);
+    }
+
+    #[test]
+    fn side_panel_follows_crop_and_calibrate_modes() {
+        let shown = Some(SidePanel::Datasets);
+        assert_eq!(
+            side_panel_after_mode(shown, Mode::Navigate, Mode::Crop),
+            Some(SidePanel::Figure)
+        );
+        assert_eq!(
+            side_panel_after_mode(None, Mode::Pick, Mode::Calibrate),
+            Some(SidePanel::Calibration)
+        );
+        // Staying in the mode, or entering another one, leaves the panel as the user set it.
+        assert_eq!(side_panel_after_mode(shown, Mode::Crop, Mode::Crop), shown);
+        assert_eq!(side_panel_after_mode(None, Mode::Crop, Mode::Crop), None);
+        assert_eq!(side_panel_after_mode(shown, Mode::Crop, Mode::Pick), shown);
     }
 
     #[test]
@@ -4027,7 +4062,7 @@ mod tests {
         }
         assert_eq!(side_panel_index(None), -1);
         assert_eq!(SidePanel::from_index(-1), None);
-        assert_eq!(SidePanel::from_index(5), None);
+        assert_eq!(SidePanel::from_index(6), None);
     }
 
     /// A Project "paper" of two Figures: "fig-a" (one Dataset of 2 Points, one of none) and
@@ -4229,8 +4264,9 @@ mod tests {
         assert_eq!(status_figure(&project, 7), "");
     }
 
-    const ALL_PANELS: [SidePanel; 5] = [
+    const ALL_PANELS: [SidePanel; 6] = [
         SidePanel::Project,
+        SidePanel::Figure,
         SidePanel::Calibration,
         SidePanel::Datasets,
         SidePanel::Metadata,
