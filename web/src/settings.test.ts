@@ -31,7 +31,7 @@ describe("settings", () => {
 
   it("persist: what is saved is what the next page load reads", () => {
     const store = memory();
-    const chosen = { theme: "dark", markerSize: 2, csvLayout: 1, snap: false } as const;
+    const chosen = { theme: "dark", markerSize: 2, csvLayout: 1, snap: false, snapGrid: false, snapLines: true, snapMarkers: false } as const;
     expect(saveSettings(chosen, store)).toBe(true);
     expect(JSON.parse(store.data[STORAGE_KEY])).toEqual(chosen);
     expect(loadSettings(store)).toEqual(chosen);
@@ -40,9 +40,10 @@ describe("settings", () => {
   it("persist in localStorage by default, under one key", () => {
     const store = memory();
     vi.stubGlobal("localStorage", store);
-    saveSettings({ theme: "light", markerSize: 1.5, csvLayout: 1, snap: false });
+    const chosen = { theme: "light", markerSize: 1.5, csvLayout: 1, snap: false, snapGrid: true, snapLines: true, snapMarkers: true } as const;
+    saveSettings(chosen);
     expect(Object.keys(store.data)).toEqual([STORAGE_KEY]);
-    expect(loadSettings()).toEqual({ theme: "light", markerSize: 1.5, csvLayout: 1, snap: false });
+    expect(loadSettings()).toEqual(chosen);
   });
 
   it("fall back per value on stored text that is not valid", () => {
@@ -50,6 +51,13 @@ describe("settings", () => {
     expect(parseSettings({ theme: "pink", markerSize: "big", csvLayout: 7, snap: "yes" })).toEqual(DEFAULT_SETTINGS);
     expect(parseSettings({ theme: "dark", snap: false })).toEqual({ ...DEFAULT_SETTINGS, theme: "dark", snap: false });
     expect(parseSettings(null)).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it("default the Snap options for settings stored before they existed, and keep Snap", () => {
+    const old = parseSettings({ theme: "dark", markerSize: 2, csvLayout: 1, snap: false });
+    expect(old).toEqual({ ...DEFAULT_SETTINGS, theme: "dark", markerSize: 2, csvLayout: 1, snap: false });
+    expect([old.snapGrid, old.snapLines, old.snapMarkers]).toEqual([true, false, true]);
+    expect(parseSettings({ snapLines: true, snapGrid: "no" })).toEqual({ ...DEFAULT_SETTINGS, snapLines: true });
   });
 
   it("keep the marker size within its range", () => {

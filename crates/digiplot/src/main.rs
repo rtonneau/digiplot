@@ -36,10 +36,10 @@ use digiplot_core::control::{Hello, Reply, Request};
 use digiplot_core::{
     AxisScale, CalibrationPoint, CalibrationSlot, CropRegion, DatasetRef, Dropped, ExportFormats,
     Figure, IoError, Operation, PointSnapKind, Project, ProjectError, ProjectFile, RgbaImage,
-    SnapKind, add_figure, apply, apply_shared_field, apply_with_image, classify_dropped,
-    digitise_command, export_all, export_csv, export_file_name, export_name, export_to,
-    format_value, overlay_file_name, pasted_name, plan_export_to, remove_figure, rename_figure,
-    save_export, save_overlay, set_shared_field,
+    SnapKind, SnapOptions, add_figure, apply, apply_shared_field, apply_with_image,
+    classify_dropped, digitise_command, export_all, export_csv, export_file_name, export_name,
+    export_to, format_value, overlay_file_name, pasted_name, plan_export_to, remove_figure,
+    rename_figure, save_export, save_overlay, set_shared_field,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -346,6 +346,27 @@ impl App {
         self.save_settings();
     }
 
+    /// View toolbar or Settings: one Snap option (0 Grid, 1 Lines, 2 Markers) on or off. Saved,
+    /// and applied now.
+    fn set_snap_option(&mut self, option: i32, on: bool) {
+        match option {
+            0 => self.settings.snap_grid = on,
+            1 => self.settings.snap_lines = on,
+            2 => self.settings.snap_markers = on,
+            _ => return,
+        }
+        self.save_settings();
+    }
+
+    /// The Snap options from the settings, for every snap call.
+    fn snap_options(&self) -> SnapOptions {
+        SnapOptions {
+            grid: self.settings.snap_grid,
+            lines: self.settings.snap_lines,
+            markers: self.settings.snap_markers,
+        }
+    }
+
     /// Settings dialog: reopen the last tabs at the next start. Saved. The tabs are tracked
     /// whatever it is, so turning it on keeps the ones open now.
     fn set_reopen_tabs(&mut self, on: bool) {
@@ -527,7 +548,15 @@ impl App {
         };
         let rotation = s.figure().calibration.rotation_correction;
         let reads = state::calibration_reads(slot, shared, rotation);
-        state::snap_calibration(&s.image, reads, at, s.view.zoom(), self.settings.snap, alt)
+        state::snap_calibration(
+            &s.image,
+            reads,
+            at,
+            s.view.zoom(),
+            self.snap_options(),
+            self.settings.snap,
+            alt,
+        )
     }
 
     /// The Snap preview now: where the next Calibration click, or the cross being dragged, would
@@ -556,6 +585,7 @@ impl App {
             tab.mode,
             slot,
             true,
+            self.snap_options(),
             self.settings.snap,
             self.hover_alt,
             |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),
@@ -575,6 +605,7 @@ impl App {
             s.figure(),
             self.tab().selection.active,
             s.view.zoom(),
+            self.snap_options(),
             self.settings.snap,
             self.alt,
         )
@@ -597,9 +628,16 @@ impl App {
         }
         let zoom = s.view.zoom();
         let on = self.settings.snap;
-        if let Some((hit, snap)) =
-            state::moving_point_snapped(&tab.drag, &s.image, s.figure(), zoom, on, self.hover_alt)
-        {
+        let options = self.snap_options();
+        if let Some((hit, snap)) = state::moving_point_snapped(
+            &tab.drag,
+            &s.image,
+            s.figure(),
+            zoom,
+            options,
+            on,
+            self.hover_alt,
+        ) {
             return PointSnapNow {
                 moving: Some((hit, (snap.x, snap.y))),
                 preview: Some(snap).filter(|s| s.snapped()),
@@ -621,6 +659,7 @@ impl App {
                     at,
                     active,
                     zoom,
+                    options,
                     on,
                     self.hover_alt,
                 )
@@ -2401,12 +2440,16 @@ fn hint(app: &App) -> &'static str {
     }
 }
 
-/// The Slint `snap-point-kind` of a Point snap: 1 a Marker symbol centre, 2 a curve, else 0.
+/// The Slint `snap-point-kind` of a Point snap: 1 a Marker symbol centre, 2 a curve, 3 a vertical
+/// Grid line, 4 a horizontal one, 5 a crossing, else 0.
 fn point_snap_kind(kind: PointSnapKind) -> i32 {
     match kind {
         PointSnapKind::None => 0,
         PointSnapKind::MarkerSymbol => 1,
         PointSnapKind::Curve => 2,
+        PointSnapKind::Vertical => 3,
+        PointSnapKind::Horizontal => 4,
+        PointSnapKind::Crossing => 5,
     }
 }
 
@@ -2812,6 +2855,9 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_loupe_factor(i32::from(app.loupe_factor));
     ui.set_loupe_always(app.loupe_always);
     ui.set_snap(app.settings.snap);
+    ui.set_snap_grid(app.settings.snap_grid);
+    ui.set_snap_lines(app.settings.snap_lines);
+    ui.set_snap_markers(app.settings.snap_markers);
     ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
     ui.set_settings_loupe_always(app.settings.loupe_always);
     ui.set_settings_reopen_tabs(app.settings.reopen_tabs);
@@ -4635,6 +4681,10 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
     let c = ctx.clone();
     ui.on_snap_set(move |on| c.update(move |_, app| app.set_snap(on)));
+    let c = ctx.clone();
+    ui.on_snap_option_set(move |option, on| {
+        c.update(move |_, app| app.set_snap_option(option, on))
+    });
 
     let c = ctx.clone();
     ui.on_cal_apply(move |x1, x2, y1, y2| {
@@ -5083,15 +5133,15 @@ mod tests {
         let preview = now.preview.expect("a preview near the symbol");
         assert_eq!(preview.kind, PointSnapKind::MarkerSymbol);
         assert_eq!(point_snap_kind(preview.kind), 1);
-        // On a curve: the other kind, drawn differently.
+        // On the line: Lines is off by default, so it is the Grid (a horizontal line) that snaps.
         app.cursor = Some((5.0, 37.0));
-        let curve = app
+        let line = app
             .point_snap_now()
             .preview
             .expect("a preview near the line");
-        assert_eq!(curve.kind, PointSnapKind::Curve);
-        assert_eq!(point_snap_kind(curve.kind), 2);
-        assert!((curve.y - 35.0).abs() < 1.0, "centre line, got {}", curve.y);
+        assert_eq!(line.kind, PointSnapKind::Horizontal);
+        assert_eq!(point_snap_kind(line.kind), 4);
+        assert!((line.y - 35.0).abs() < 1.0, "centre line, got {}", line.y);
         app.cursor = Some((22.0, 19.0));
         // Alt, or Snap off: no preview.
         app.hover_alt = true;

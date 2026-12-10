@@ -30,10 +30,10 @@ use digiplot_core::editor::{
 use digiplot_core::{
     CalibrationPoint, CalibrationSlot, ColourMetric, CropRegion, CsvLayout, DatasetRef, Figure,
     MetaField, Operation, PointSnapKind, Project, ProjectBytes, ProjectError, SHARED_FIELDS,
-    SnapKind, add_figure, apply, apply_shared_field, apply_with_image, export_all_bytes,
-    export_all_zip, export_all_zip_name, export_figure_bytes, export_name, field_text, format_hex,
-    format_value, pasted_name, rasterise_zones, remove_figure, rename_figure, set_field,
-    set_shared_field,
+    SnapKind, SnapOptions, add_figure, apply, apply_shared_field, apply_with_image,
+    export_all_bytes, export_all_zip, export_all_zip_name, export_figure_bytes, export_name,
+    field_text, format_hex, format_value, pasted_name, rasterise_zones, remove_figure,
+    rename_figure, set_field, set_shared_field,
 };
 use digiplot_core::{
     TraceIdentity, TraceJob, TraceOutput, ZoneShape, ZoneStamp, apply_traced_points,
@@ -129,6 +129,7 @@ pub struct Editor {
     /// The tab a trace job was made in, until its result is applied or dropped.
     trace_tab: Option<u64>,
     snap: bool,
+    snap_options: SnapOptions,
     marker_scale: f64,
     loupe_factor: u8,
     loupe_always: bool,
@@ -538,7 +539,15 @@ impl Editor {
         let s = &tab.session;
         let rotation = s.figure().calibration.rotation_correction;
         let reads = editor::calibration_reads(slot, shared, rotation);
-        editor::snap_calibration(&s.image, reads, at, s.view.zoom(), self.snap, alt)
+        editor::snap_calibration(
+            &s.image,
+            reads,
+            at,
+            s.view.zoom(),
+            self.snap_options,
+            self.snap,
+            alt,
+        )
     }
 
     /// A Pick click or Point drag released at its position, resolved through the Point snap (see
@@ -555,6 +564,7 @@ impl Editor {
             s.figure(),
             tab.selection.active,
             s.view.zoom(),
+            self.snap_options,
             self.snap,
             self.hover_alt,
         )
@@ -997,6 +1007,7 @@ impl Editor {
             brush: Brush::default(),
             trace_tab: None,
             snap: true,
+            snap_options: SnapOptions::default(),
             marker_scale: 1.0,
             loupe_factor: editor::view::DEFAULT_LOUPE_FACTOR,
             loupe_always: false,
@@ -1116,6 +1127,17 @@ impl Editor {
     #[wasm_bindgen(js_name = setSnap)]
     pub fn set_snap(&mut self, on: bool) {
         self.snap = on;
+    }
+
+    /// The Snap options: Grid (lines and crossings), Lines (the centre line of a curve) and
+    /// Markers (the centre of a Marker symbol). They apply while Snap is on.
+    #[wasm_bindgen(js_name = setSnapOptions)]
+    pub fn set_snap_options(&mut self, grid: bool, lines: bool, markers: bool) {
+        self.snap_options = SnapOptions {
+            grid,
+            lines,
+            markers,
+        };
     }
 
     /// Marker size factor (the hit radius grows with the drawn markers).
@@ -2310,6 +2332,7 @@ impl Editor {
                 &s.image,
                 figure,
                 view.zoom(),
+                self.snap_options,
                 self.snap,
                 self.hover_alt,
             )
@@ -2403,7 +2426,10 @@ impl Editor {
         // Where the next Calibration click, or the cross being dragged, would land.
         let point_kind = |kind: PointSnapKind| match kind {
             PointSnapKind::MarkerSymbol => "marker",
-            _ => "curve",
+            PointSnapKind::Vertical => "vertical",
+            PointSnapKind::Horizontal => "horizontal",
+            PointSnapKind::Crossing => "crossing",
+            PointSnapKind::Curve | PointSnapKind::None => "curve",
         };
         let snap_preview = if tab.eyedropper {
             None
@@ -2427,6 +2453,7 @@ impl Editor {
                             at,
                             active,
                             view.zoom(),
+                            self.snap_options,
                             self.snap,
                             self.hover_alt,
                         )
@@ -2453,9 +2480,15 @@ impl Editor {
                 }
             };
             at.and_then(|at| {
-                editor::snap_preview(tab.mode, slot, true, self.snap, self.hover_alt, |slot| {
-                    self.snapped_calibration(slot, shared, at, self.hover_alt)
-                })
+                editor::snap_preview(
+                    tab.mode,
+                    slot,
+                    true,
+                    self.snap_options,
+                    self.snap,
+                    self.hover_alt,
+                    |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),
+                )
             })
             .map(|s| SnapOut {
                 x: s.at.0,

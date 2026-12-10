@@ -198,11 +198,15 @@ component SnapMark inherits Rectangle {
     // On a crossing of two lines, not on a single one.
     in property <bool> crossing;
     // Pick mode, a Point's snap: 0 not a Point snap, 1 the centre of a Marker symbol (a square
-    // frame round the cross), 2 a curve (a smaller, plain cross).
+    // frame round the cross), 2 a curve (a smaller, plain cross), 3 a vertical grid line (a
+    // vertical line only), 4 a horizontal grid line (a horizontal line only), 5 a crossing of grid
+    // lines (a cross with a ring, like a Calibration crossing).
     in property <int> point-kind: 0;
     // Marker size factor (Settings); 1 is the base size.
     in property <float> k: 1;
-    property <length> arm: (root.crossing ? 36px : root.point-kind == 2 ? 20px : 28px) * root.k;
+    // Crossing look: a Calibration crossing, or a Point snap on a crossing of grid lines.
+    property <bool> ring: root.crossing || root.point-kind == 5;
+    property <length> arm: (root.ring ? 36px : root.point-kind == 2 ? 20px : 28px) * root.k;
     width: root.arm;
     height: root.arm;
     if root.point-kind == 1: Rectangle {
@@ -217,36 +221,37 @@ component SnapMark inherits Rectangle {
         border-width: 2px * root.k;
         border-color: Brand.snap;
     }
-    if root.crossing: Rectangle {
+    if root.ring: Rectangle {
         width: 30px * root.k;
         height: 30px * root.k;
         border-radius: 15px * root.k;
         border-width: 4px * root.k;
         border-color: #ffffffb0;
     }
-    if root.crossing: Rectangle {
+    if root.ring: Rectangle {
         width: 28px * root.k;
         height: 28px * root.k;
         border-radius: 14px * root.k;
         border-width: 2px * root.k;
         border-color: Brand.snap;
     }
-    Rectangle {
+    // The arms: both for every kind but a grid line, which shows its own direction only.
+    if root.point-kind != 4: Rectangle {
         width: 4px * root.k;
         height: root.arm;
         background: #ffffffb0;
     }
-    Rectangle {
+    if root.point-kind != 3: Rectangle {
         width: root.arm;
         height: 4px * root.k;
         background: #ffffffb0;
     }
-    Rectangle {
+    if root.point-kind != 4: Rectangle {
         width: 2px * root.k;
         height: root.arm - 2px * root.k;
         background: Brand.snap;
     }
-    Rectangle {
+    if root.point-kind != 3: Rectangle {
         width: root.arm - 2px * root.k;
         height: 2px * root.k;
         background: Brand.snap;
@@ -947,6 +952,10 @@ export component AppWindow inherits Window {
     in-out property <bool> loupe-always;
     // Snap of Calibration clicks and moves (View toolbar), from the settings.
     in property <bool> snap;
+    // The Snap options (View toolbar and Settings): Grid, Lines, Markers.
+    in-out property <bool> snap-grid;
+    in-out property <bool> snap-lines;
+    in-out property <bool> snap-markers;
 
     // Calibration panel.
     in property <[SlotItem]> cal-slots;
@@ -1110,6 +1119,8 @@ export component AppWindow inherits Window {
     callback loupe-set-factor(factor: int);
     callback loupe-set-always(on: bool);
     callback snap-set(on: bool);
+    // option: 0 Grid, 1 Lines, 2 Markers.
+    callback snap-option-set(option: int, on: bool);
     callback side-panel-click(index: int);
 
     callback cal-apply(x1: string, x2: string, y1: string, y2: string);
@@ -1350,6 +1361,24 @@ export component AppWindow inherits Window {
                     text: "Snap";
                     on: root.snap;
                     toggled => { root.snap-set(!root.snap); root.focus-canvas(); }
+                }
+                CheckBox {
+                    text: "Grid";
+                    checked <=> root.snap-grid;
+                    enabled: root.snap;
+                    toggled => { root.snap-option-set(0, self.checked); root.focus-canvas(); }
+                }
+                CheckBox {
+                    text: "Lines";
+                    checked <=> root.snap-lines;
+                    enabled: root.snap;
+                    toggled => { root.snap-option-set(1, self.checked); root.focus-canvas(); }
+                }
+                CheckBox {
+                    text: "Markers";
+                    checked <=> root.snap-markers;
+                    enabled: root.snap;
+                    toggled => { root.snap-option-set(2, self.checked); root.focus-canvas(); }
                 }
             }
         }
@@ -2480,7 +2509,7 @@ export component AppWindow inherits Window {
         border-color: Brand.border;
         border-radius: 3px;
         snap-tip := Text {
-            text: "Snap Calibration clicks to lines and crossings, Pick Points to Marker symbols and curves; Alt places freely";
+            text: "Snap on or off; options: Grid (lines and crossings of the plot), Lines (curves of the Dataset colour), Markers (Marker symbols of the Dataset colour); Alt places freely";
             font-size: 11px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -2833,6 +2862,28 @@ export component AppWindow inherits Window {
                     text: "Always show by default";
                     checked <=> root.settings-loupe-always;
                     toggled => { root.set-default-loupe-always(self.checked); }
+                }
+                Text {
+                    text: "Snap options";
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    CheckBox {
+                        text: "Grid";
+                        checked <=> root.snap-grid;
+                        toggled => { root.snap-option-set(0, self.checked); }
+                    }
+                    CheckBox {
+                        text: "Lines";
+                        checked <=> root.snap-lines;
+                        toggled => { root.snap-option-set(1, self.checked); }
+                    }
+                    CheckBox {
+                        text: "Markers";
+                        checked <=> root.snap-markers;
+                        toggled => { root.snap-option-set(2, self.checked); }
+                    }
                 }
                 CheckBox {
                     text: "Reopen last tabs at start";

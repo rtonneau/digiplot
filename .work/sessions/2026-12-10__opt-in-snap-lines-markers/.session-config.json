@@ -1,0 +1,178 @@
+{
+  "session_id": "2026-12-10__opt-in-snap-lines-markers",
+  "feature_name": "opt-in-snap-lines-markers",
+  "scratch_dir": ".scratch/tests/2026-12-10__opt-in-snap-lines-markers",
+  "created_at": "2026-12-10T07:38:15.103Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T07:38:15.103Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T07:47:11.117Z",
+      "event": "auto_started",
+      "phase": "grill",
+      "detail": {
+        "target": "finish",
+        "steps": "write:grill → plan → write:plan → ship → finish"
+      }
+    },
+    {
+      "at": "2026-12-10T07:47:41.209Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T07:47:51.497Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T07:48:26.567Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/snap-options-grid-lines-markers",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-10T07:48:26.594Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-snap-options.md",
+        "02-plan/tickets/02-desktop-snap-options.md",
+        "02-plan/tickets/03-web-snap-options.md"
+      ],
+      "detail": {
+        "tickets": 3
+      }
+    },
+    {
+      "at": "2026-12-10T07:48:35.371Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-snap-options.md",
+        "03-implement/01-core-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-snap-options"
+      }
+    },
+    {
+      "at": "2026-12-10T08:01:41.019Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-snap-options",
+        "commit": "716ac2d"
+      }
+    },
+    {
+      "at": "2026-12-10T08:01:44.450Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-desktop-snap-options.md",
+        "03-implement/02-desktop-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-desktop-snap-options"
+      }
+    },
+    {
+      "at": "2026-12-10T08:05:59.835Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-desktop-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-desktop-snap-options",
+        "commit": "a28c400"
+      }
+    },
+    {
+      "at": "2026-12-10T08:06:02.406Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-web-snap-options.md",
+        "03-implement/03-web-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-web-snap-options"
+      }
+    },
+    {
+      "at": "2026-12-10T08:09:27.877Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/03-web-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-web-snap-options",
+        "commit": "76e0b18"
+      }
+    },
+    {
+      "at": "2026-12-10T08:09:37.616Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-10T08:09:46.071Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/16"
+      }
+    },
+    {
+      "at": "2026-12-10T08:09:40.312Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "current_phase": "finished",
+  "git": {
+    "branch": "feat/snap-options-grid-lines-markers",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-10T07:48:26.567Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/16"
+  },
+  "ship_mode": "delegate",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 3,
+    "path": ".work/changelog/2026-12-10__opt-in-snap-lines-markers.md",
+    "written_at": "2026-12-10T08:09:37.608Z"
+  },
+  "finished_at": "2026-12-10T08:09:40.312Z"
+}

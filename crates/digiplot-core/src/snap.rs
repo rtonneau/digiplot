@@ -73,6 +73,33 @@ pub const MAX_THICKNESS: usize = 6;
 /// take this many pixels.
 pub const CROSS_SLACK: f64 = 2.0;
 
+/// The Snap options: which targets the Snap may use, each turned on separately under the Snap
+/// setting. Grid is the horizontal and vertical lines and their crossings ([`snap_to_line`]:
+/// Calibration and Points); Lines is the centre line of a curve stroke of the Dataset colour and
+/// Markers the centre of a Marker symbol of that colour (both Points only, see
+/// [`crate::point_snap`]). For a Point, Markers is tried first, then Lines, then Grid.
+///
+/// The default is Grid on, Lines off, Markers on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapOptions {
+    /// Snap onto the lines of the image and their crossings.
+    pub grid: bool,
+    /// Snap onto the centre line of a curve stroke.
+    pub lines: bool,
+    /// Snap onto the centre of a Marker symbol.
+    pub markers: bool,
+}
+
+impl Default for SnapOptions {
+    fn default() -> Self {
+        SnapOptions {
+            grid: true,
+            lines: false,
+            markers: true,
+        }
+    }
+}
+
 /// What a position snapped to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapKind {

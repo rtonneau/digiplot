@@ -318,8 +318,21 @@ export class CanvasView {
         ctx.lineTo(x, y + 7);
         ctx.lineTo(x - 7, y);
         ctx.closePath();
+      } else if (s.kind === "vertical") {
+        // A grid line: only its own line.
+        ctx.moveTo(x, y - 9);
+        ctx.lineTo(x, y + 9);
+      } else if (s.kind === "horizontal") {
+        ctx.moveTo(x - 9, y);
+        ctx.lineTo(x + 9, y);
       } else {
-        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        // A grid crossing: a cross with a ring.
+        ctx.moveTo(x - 9, y);
+        ctx.lineTo(x + 9, y);
+        ctx.moveTo(x, y - 9);
+        ctx.lineTo(x, y + 9);
+        ctx.moveTo(x + 5, y);
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
       }
       ctx.stroke();
     }

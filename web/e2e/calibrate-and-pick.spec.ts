@@ -273,3 +273,24 @@ test("the Loupe at 2x, 4x and 8x, and the help panel", async ({ page }) => {
   expect(shown).toBe(core);
   await expect(page.getByTestId("help-table")).toContainText("Ctrl+Z");
 });
+
+test("the Snap options: toolbar and Settings stay in sync, greyed out while Snap is off", async ({ page }) => {
+  await open(page);
+  const snap = page.getByTestId("snap");
+  await snap.check();
+  await expect(page.getByTestId("snap-grid")).toBeChecked();
+  await expect(page.getByTestId("snap-lines")).not.toBeChecked();
+  await expect(page.getByTestId("snap-markers")).toBeChecked();
+  await page.getByTestId("snap-lines").check();
+  await page.getByTestId("snap-markers").uncheck();
+  await page.getByTestId("settings").click();
+  await expect(page.getByTestId("setting-snap-lines")).toBeChecked();
+  await expect(page.getByTestId("setting-snap-markers")).not.toBeChecked();
+  await page.getByTestId("setting-snap-grid").uncheck();
+  await page.getByTestId("settings-close").click();
+  await expect(page.getByTestId("snap-grid")).not.toBeChecked();
+  await snap.uncheck();
+  await expect(page.getByTestId("snap-lines")).toBeDisabled();
+  await snap.check();
+  await expect(page.getByTestId("snap-lines")).toBeEnabled();
+});
