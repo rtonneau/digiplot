@@ -88,6 +88,30 @@
         "ticket": "01-marker-box-needs-colour",
         "commit": "f2af969"
       }
+    },
+    {
+      "at": "2026-12-10T14:02:14.163Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-zone-drag-modifiers.md",
+        "03-implement/02-zone-drag-modifiers/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-zone-drag-modifiers"
+      }
+    },
+    {
+      "at": "2026-12-10T14:11:06.074Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-zone-drag-modifiers/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-zone-drag-modifiers",
+        "commit": "e3a15d6"
+      }
     }
   ],
   "start_commit": "c95c7805f21597c37a0e92834cb4e240dcddc778",
