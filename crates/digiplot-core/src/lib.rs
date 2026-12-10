@@ -31,6 +31,7 @@ pub mod editor;
 pub mod export;
 pub mod history;
 pub mod io;
+pub mod markers;
 pub mod metadata;
 pub mod ops;
 pub mod overlay;
@@ -71,6 +72,7 @@ pub use io::{
     FORMAT_VERSION, IoError, ProjectBytes, ProjectStamp, checked_image_bytes, decode_image_bytes,
     pasted_name,
 };
+pub use markers::{MAX_SYMBOL_SIZE, Marker, find_markers};
 pub use metadata::{
     MetaField, Metadata, RecordType, SHARED_FIELDS, Source, UNSET, XCondition, field_text,
     format_snap_x, parse_snap_x, parse_value, set_field,
@@ -87,7 +89,7 @@ pub use overlay::{
     PALETTE, dataset_colour, overlay_file_name, overlay_file_name_for, overlay_png_bytes,
     render_overlay,
 };
-pub use point_snap::{MAX_SYMBOL_SIZE, PointSnap, PointSnapKind, snap_point};
+pub use point_snap::{PointSnap, PointSnapKind, snap_point};
 pub use project::{
     CropRegion, Dataset, Figure, Point, Project, ProjectError, SharedMetadata, ZoneMode, ZoneShape,
     ZoneStamp,

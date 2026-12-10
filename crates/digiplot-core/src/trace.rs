@@ -2,8 +2,13 @@
 //!
 //! Two kinds. [`TraceKind::Line`] follows a curve of the target colour and samples it where the
 //! caller wants it: at the Figure's snap-x values when set, else at N points evenly spaced in
-//! data x (log-even on a log x axis). [`TraceKind::Markers`] returns the centroid of each blob of
-//! the target colour that is the size of a marker symbol.
+//! data x (log-even on a log x axis). [`TraceKind::Markers`] returns the centre of each Marker
+//! symbol of the target colour, found by the detector it shares with the Point snap
+//! ([`crate::markers`]): the matching pixels are closed (outline gaps of up to 2 pixels, such as
+//! the light stretches of an anti-aliased thin ring, are bridged), enclosed holes are filled so an
+//! open symbol is a solid body, strokes thinner than a symbol (the connecting line, error bars)
+//! are removed, and each remaining blob no larger than [`crate::MAX_SYMBOL_SIZE`] is a symbol. The
+//! symbols whose size is far from the median are reported as ignored.
 //!
 //! A pixel matches when its colour, over white (a transparent pixel is white), is within the
 //! tolerance of the target by a [`ColourMetric`]: CIELAB ΔE (sRGB read under D65, the CIE76
@@ -61,6 +66,7 @@ use serde::{Deserialize, Serialize};
 use crate::axes::detect_axes;
 use crate::calibration::{AxisScale, CalibrationError};
 use crate::colours::format_hex;
+use crate::markers::{Cuts, find_symbols};
 use crate::project::{CropRegion, Figure, Point, ZoneMode, ZoneShape, ZoneStamp};
 
 /// Default tolerance of [`ColourMetric::Rgb`]: Euclidean distance in RGB, 0 to about 441.
@@ -91,9 +97,7 @@ const MIN_PIECE_COLUMNS: usize = 8;
 const MIN_PIECE_SHARE: f64 = 0.2;
 /// An interpolation across at least this many missing columns is reported as across a gap.
 const NOTICEABLE_GAP: usize = 2;
-/// Fewest pixels of a blob that can be a marker.
-const MIN_BLOB_PIXELS: usize = 3;
-/// A marker blob has between 1/this and this times the median blob's pixels.
+/// A marker symbol has between 1/this and this times the median symbol's pixels.
 const BLOB_SIZE_SPREAD: usize = 3;
 
 /// How two colours are compared by Auto-trace (ADR 0007).
@@ -1426,40 +1430,19 @@ fn read_at(reads: &[Read], x: f64, log: bool, max_gap: usize) -> Option<(Point, 
 }
 
 fn trace_markers(grid: &Grid) -> Option<TraceResult> {
-    // 8-connected blobs of matching pixels: pixel count and the sums of the pixel centres.
-    let mut seen = vec![false; grid.matched.len()];
-    let mut blobs: Vec<(usize, f64, f64)> = Vec::new();
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    for row in 0..grid.h {
-        for col in 0..grid.w {
-            if !grid.at(col, row) || seen[row * grid.w + col] {
-                continue;
-            }
-            seen[row * grid.w + col] = true;
-            stack.push((col, row));
-            let (mut count, mut sx, mut sy) = (0usize, 0.0, 0.0);
-            while let Some((c, r)) = stack.pop() {
-                count += 1;
-                sx += (grid.x0 + c) as f64 + 0.5;
-                sy += (grid.y0 + r) as f64 + 0.5;
-                for dr in -1i64..=1 {
-                    for dc in -1i64..=1 {
-                        let (nc, nr) = (c as i64 + dc, r as i64 + dr);
-                        if nc < 0 || nr < 0 || nc >= grid.w as i64 || nr >= grid.h as i64 {
-                            continue;
-                        }
-                        let (nc, nr) = (nc as usize, nr as usize);
-                        if grid.at(nc, nr) && !seen[nr * grid.w + nc] {
-                            seen[nr * grid.w + nc] = true;
-                            stack.push((nc, nr));
-                        }
-                    }
-                }
-            }
-            blobs.push((count, sx / count as f64, sy / count as f64));
-        }
-    }
-    blobs.retain(|b| b.0 >= MIN_BLOB_PIXELS);
+    // The shared Marker detector (see `crate::markers`) on the whole search grid: the search
+    // area is not a cut through a symbol, so no side counts as cut.
+    let mask: Vec<bool> = grid.matched.iter().map(|&m| m == TARGET).collect();
+    let mut blobs: Vec<(usize, f64, f64)> = find_symbols(&mask, grid.w, grid.h, Cuts::default())
+        .into_iter()
+        .map(|s| {
+            (
+                s.pixels.len(),
+                s.centre.0 + grid.x0 as f64,
+                s.centre.1 + grid.y0 as f64,
+            )
+        })
+        .collect();
     if blobs.is_empty() {
         return None;
     }
@@ -2194,6 +2177,38 @@ mod tests {
         for (pt, cx) in r.points.iter().zip([200.0, 300.0, 400.0, 500.0]) {
             near(pt.px, cx, 0.3, "x");
             near(pt.py, 300.0, 0.3, "y");
+        }
+    }
+
+    #[test]
+    fn open_thin_anti_aliased_rings_are_found_as_markers_at_delta_e_15() {
+        use crate::markers::test_ring::{BLUE, thin_ring};
+        let mut img = blank();
+        let centres = [(250.5, 400.5), (330.5, 300.5), (410.5, 220.5)];
+        for (cx, cy) in centres {
+            thin_ring(&mut img, cx, cy);
+        }
+        // A line of the same colour between the first two: a stroke, not a symbol.
+        for x in 256..325 {
+            for y in 350..352 {
+                img.put_pixel(x, y, Rgba([BLUE[0], BLUE[1], BLUE[2], 255]));
+            }
+        }
+        let p = figure(AxisScale::Linear, &[]);
+        let r = auto_trace(
+            &img,
+            &p,
+            BLUE,
+            TraceKind::Markers,
+            (None, LineSampling::EvenInX),
+            ColourMetric::DeltaE,
+            15.0,
+        )
+        .unwrap();
+        assert_eq!(r.points.len(), 3, "{r:?}");
+        for (pt, (cx, cy)) in r.points.iter().zip(centres) {
+            near(pt.px, cx, 0.5, "ring x");
+            near(pt.py, cy, 0.5, "ring y");
         }
     }
 
