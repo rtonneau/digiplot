@@ -60,6 +60,30 @@
       "detail": {
         "tickets": 3
       }
+    },
+    {
+      "at": "2026-12-10T07:48:35.371Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-core-snap-options.md",
+        "03-implement/01-core-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-snap-options"
+      }
+    },
+    {
+      "at": "2026-12-10T08:01:41.019Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-core-snap-options/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-core-snap-options",
+        "commit": "716ac2d"
+      }
     }
   ],
   "current_phase": "ship",
@@ -68,5 +92,6 @@
     "base_branch": "main",
     "branch_created_at": "2026-12-10T07:48:26.567Z",
     "pr_url": null
-  }
+  },
+  "ship_mode": "delegate"
 }
