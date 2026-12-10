@@ -185,6 +185,30 @@
         "ticket": "05-marker-list-mcp",
         "commit": "acd25e6"
       }
+    },
+    {
+      "at": "2026-12-10T09:58:15.660Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-desktop-marker-list.md",
+        "03-implement/06-desktop-marker-list/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-desktop-marker-list"
+      }
+    },
+    {
+      "at": "2026-12-10T10:16:18.372Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/06-desktop-marker-list/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-desktop-marker-list",
+        "commit": "03d21c7"
+      }
     }
   ],
   "current_phase": "ship",
