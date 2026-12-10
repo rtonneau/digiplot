@@ -1,0 +1,17 @@
+{
+  "format_version": 2,
+  "name": "test_01",
+  "shared": {
+    "paper": null,
+    "source": null,
+    "record_type": null,
+    "x_condition": null,
+    "x_unit": null,
+    "y_unit": null
+  },
+  "figures": [
+    {
+      "slug": "test-01"
+    }
+  ]
+}
