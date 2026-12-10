@@ -5970,6 +5970,16 @@ mod tests {
         // A box with no area is refused on the status line, the list unchanged.
         app.add_marker_box(0, [5.0, 5.0, 0.0, 4.0]);
         assert!(app.status_error, "{}", app.status);
+        // A box over white: refused, with the reason, the list unchanged.
+        let lists = marker_lists(&app);
+        app.add_marker_box(0, [30.0, 2.0, 6.0, 6.0]);
+        assert!(app.status_error, "{}", app.status);
+        assert!(
+            app.status.contains("no pixel of the Dataset colour"),
+            "{}",
+            app.status
+        );
+        assert_eq!(marker_lists(&app), lists);
     }
 
     #[test]

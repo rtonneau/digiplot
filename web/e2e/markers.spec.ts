@@ -146,3 +146,18 @@ test("Pick snaps a click onto a listed marker", async ({ page }) => {
   expect(Math.abs(point.x - 180.5)).toBeLessThan(0.5);
   expect(Math.abs(point.y - 110.5)).toBeLessThan(0.5);
 });
+
+test("A box over white in Marker mode adds no marker and the status says why", async ({ page }) => {
+  await open(page);
+  await page.getByTestId("view-markers").click();
+  await page.getByTestId("marker-detect").click();
+  await expect(rows(page)).toHaveCount(5);
+  await page.getByTestId("mode-marker").click();
+
+  // An empty corner of the image, away from every ring.
+  await drag(page, [200, 20], [250, 60]);
+  await expect(page.getByTestId("status")).toHaveClass(/error/);
+  await expect(page.getByTestId("status")).toContainText("no pixel of the Dataset colour");
+  await expect(rows(page)).toHaveCount(5);
+  expect((await scene(page)).markers).toHaveLength(5);
+});

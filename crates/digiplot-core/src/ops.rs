@@ -409,8 +409,8 @@ pub enum Operation {
     },
     /// Add a boxed marker to a Dataset's Marker list (needs [`apply_with_image`]): `x`, `y` is
     /// the top-left corner of the box and `width`, `height` its size, in pixels. The marker goes
-    /// at the centroid of the Dataset-colour pixels in the box, holes filled, else at the box's
-    /// centre. If a listed marker already lies inside the box, nothing is added and the outcome's
+    /// at the centroid of the Dataset-colour pixels in the box, holes filled; a box with none is
+    /// refused ([`OpError::NoColourInBox`]). If a listed marker already lies inside the box, nothing is added and the outcome's
     /// `selected_marker` names it (the nearest to the box's centre if several). One undo step.
     AddMarker {
         dataset: DatasetRef,
@@ -498,6 +498,8 @@ pub enum OpError {
     },
     /// `add_marker` with a box that is not finite, or has no positive width and height.
     BadBox(String),
+    /// `add_marker` with a box that holds no pixel of the Dataset colour.
+    NoColourInBox,
     /// `set_metadata` with no fields.
     NoFields,
     /// `set_trace_settings` with neither metric nor tolerance.
@@ -577,6 +579,9 @@ impl fmt::Display for OpError {
                 ),
             },
             Self::BadBox(what) => write!(f, "add_marker: {what}"),
+            Self::NoColourInBox => {
+                f.write_str("add_marker: no pixel of the Dataset colour is in the box")
+            }
             Self::NoFields => f.write_str("set_metadata needs at least one field"),
             Self::NoTraceSettings => f.write_str(
                 "set_trace_settings needs a metric (`delta_e` or `rgb`), a tolerance, or both",
@@ -1224,21 +1229,17 @@ fn add_marker(
         metric,
         tolerance,
     );
-    let at = found.map_or(centre, |(px, py)| Point { px, py });
+    let (px, py) = found.ok_or(OpError::NoColourInBox)?;
+    let at = Point { px, py };
     let list = p.datasets[index]
         .markers
         .get_or_insert_with(MarkerList::default);
     list.boxed.push(at);
     let marker = list.len() - 1;
-    let how = if found.is_some() {
-        "at the centre of its colour pixels"
-    } else {
-        "at the centre of the box (no pixel of the dataset colour in it)"
-    };
     let mut outcome = on_dataset(
         index,
         format!(
-            "dataset {index} `{name}`: added boxed marker {marker} at ({}, {}), {how}",
+            "dataset {index} `{name}`: added boxed marker {marker} at ({}, {}), at the centre of its colour pixels",
             at.px, at.py
         ),
     );
@@ -3633,15 +3634,16 @@ mod tests {
             &mut h,
             json!({"op": "remove_marker", "dataset": 0, "index": 1}),
         );
-        // Box an empty spot: it has no pixel of the colour, so it lands at the box centre.
+        // Box a symbol the detector has not listed: it lands at the centre of its pixels.
+        let extra = square_markers(&[(150, 350), (200, 300), (250, 250), (100, 95)]);
         with_image(
             &mut h,
-            &img,
+            &extra,
             json!({"op": "add_marker", "dataset": 0, "x": 90, "y": 90, "width": 20, "height": 10}),
         );
         let before = list(&h);
         assert_eq!(at(&before.detected), vec![(250.5, 250.5), (150.5, 350.5)]);
-        assert_eq!(at(&before.boxed), vec![(100.0, 95.0)]);
+        assert_eq!(at(&before.boxed), vec![(100.5, 96.0)]);
         assert_eq!(at(&before.removed), vec![(200.5, 300.5)]);
 
         // The image gains a fourth symbol; a re-Detect is one undo step.
@@ -3751,21 +3753,28 @@ mod tests {
     }
 
     #[test]
-    fn add_marker_without_a_match_lands_on_the_box_centre() {
-        let img = square_markers(&[]);
+    fn add_marker_without_a_colour_pixel_in_the_box_is_refused() {
+        let img = square_markers(&THREE);
         let mut h = with_dataset();
-        let o = one_step_with_image(
-            &mut h,
-            &img,
+        with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
+        let before = h.clone();
+        let box_over_white = op(
             json!({"op": "add_marker", "dataset": 0, "x": 10, "y": 20, "width": 30, "height": 40}),
         );
-        assert!(o.message.contains("centre of the box"), "{}", o.message);
-        assert_eq!(at(&list(&h).boxed), vec![(25.0, 40.0)]);
+        let e = apply_with_image(&mut h, 0, box_over_white, Some(&img)).unwrap_err();
+        assert_eq!(e, OpError::NoColourInBox);
+        assert!(
+            e.to_string().contains("no pixel of the Dataset colour"),
+            "{e}"
+        );
+        assert_eq!(h, before, "no marker added, no undo step");
+        assert!(list(&h).boxed.is_empty());
     }
 
     #[test]
     fn add_marker_over_a_listed_marker_selects_it_and_adds_nothing() {
         let img = square_markers(&THREE);
+        let img4 = square_markers(&[(150, 350), (200, 300), (250, 250), (25, 25)]);
         let mut h = with_dataset();
         with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
         let steps = depth(&h);
@@ -3792,7 +3801,7 @@ mod tests {
         // A boxed marker is indexed after the detected ones, and is selected the same way.
         let o = with_image(
             &mut h,
-            &img,
+            &img4,
             json!({"op": "add_marker", "dataset": 0, "x": 20, "y": 20, "width": 10, "height": 10}),
         );
         assert_eq!(o.new_marker, Some(3));
@@ -3834,11 +3843,12 @@ mod tests {
     #[test]
     fn remove_marker_records_a_detected_position_but_not_a_boxed_one() {
         let img = square_markers(&THREE);
+        let img4 = square_markers(&[(150, 350), (200, 300), (250, 250), (25, 25)]);
         let mut h = with_dataset();
         with_image(&mut h, &img, json!({"op": "detect_markers", "dataset": 0}));
         with_image(
             &mut h,
-            &img,
+            &img4,
             json!({"op": "add_marker", "dataset": 0, "x": 20, "y": 20, "width": 10, "height": 10}),
         );
         assert_eq!(list(&h).len(), 4);
@@ -3851,7 +3861,7 @@ mod tests {
         let l = list(&h);
         assert_eq!(at(&l.detected), vec![(200.5, 300.5), (150.5, 350.5)]);
         assert_eq!(at(&l.removed), vec![(250.5, 250.5)]);
-        assert_eq!(at(&l.boxed), vec![(25.0, 25.0)]);
+        assert_eq!(at(&l.boxed), vec![(26.0, 26.0)]);
 
         // Index 2 is now the boxed marker: it is gone, and nothing more is recorded as removed.
         one_step(
