@@ -131,6 +131,15 @@ pub struct Settings {
     /// Snap: Calibration clicks and moves land on lines and crossings of the image (Alt places
     /// freely). On by default.
     pub snap: bool,
+    /// Snap option Grid: Calibration and Pick clicks land on the plot's lines and crossings. On by
+    /// default. Only counts while `snap` is on.
+    pub snap_grid: bool,
+    /// Snap option Lines: Pick clicks land on the centre line of a curve of the Dataset colour.
+    /// Off by default.
+    pub snap_lines: bool,
+    /// Snap option Markers: Pick clicks land on the centre of a Marker symbol of the Dataset
+    /// colour. On by default.
+    pub snap_markers: bool,
     /// The folder the Save dialog starts in when a Draft is first saved (none: the dialog's own
     /// start). New Projects are Drafts in the drafts directory, not created here (ADR 0009).
     pub default_folder: Option<PathBuf>,
@@ -168,6 +177,9 @@ impl Default for Settings {
             loupe_factor: DEFAULT_LOUPE_FACTOR,
             loupe_always: false,
             snap: true,
+            snap_grid: true,
+            snap_lines: false,
+            snap_markers: true,
             default_folder: None,
             marker_size: MarkerSize::default(),
             theme: ThemeSetting::default(),
@@ -342,6 +354,7 @@ mod tests {
         assert_eq!(s.loupe_factor, DEFAULT_LOUPE_FACTOR);
         assert!(!s.loupe_always);
         assert!(s.snap);
+        assert!(s.snap_grid && !s.snap_lines && s.snap_markers);
         assert_eq!(s.default_folder, None);
         assert_eq!(s.marker_size, MarkerSize::M);
         assert_eq!(s.csv_layout, CsvLayoutSetting::Long);
@@ -454,6 +467,9 @@ mod tests {
             loupe_factor: 8,
             loupe_always: true,
             snap: false,
+            snap_grid: false,
+            snap_lines: true,
+            snap_markers: false,
             default_folder: Some(p("data")),
             marker_size: MarkerSize::L,
             theme: ThemeSetting::Dark,
@@ -515,8 +531,27 @@ mod tests {
         assert_eq!(s.csv_layout, CsvLayoutSetting::Long);
         // A file from before Snap was kept loads with it on.
         assert!(s.snap);
+        // A file from before the Snap options loads with their defaults.
+        assert!(s.snap_grid && !s.snap_lines && s.snap_markers);
         // A file from before the tabs loads with none to reopen.
         assert!(s.open_tabs.is_empty() && s.active_tab.is_none());
+    }
+
+    #[test]
+    fn an_older_file_keeps_its_snap_and_gets_the_option_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE_NAME), r#"{"snap": false}"#).unwrap();
+        let s = Settings::load(dir.path());
+        assert!(!s.snap);
+        assert!(s.snap_grid && !s.snap_lines && s.snap_markers);
+        // The options save and reload on their own.
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"snap_grid": false, "snap_lines": true, "snap_markers": false}"#,
+        )
+        .unwrap();
+        let s = Settings::load(dir.path());
+        assert!(s.snap && !s.snap_grid && s.snap_lines && !s.snap_markers);
     }
 
     #[test]

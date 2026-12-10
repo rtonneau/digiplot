@@ -346,6 +346,27 @@ impl App {
         self.save_settings();
     }
 
+    /// View toolbar or Settings: one Snap option (0 Grid, 1 Lines, 2 Markers) on or off. Saved,
+    /// and applied now.
+    fn set_snap_option(&mut self, option: i32, on: bool) {
+        match option {
+            0 => self.settings.snap_grid = on,
+            1 => self.settings.snap_lines = on,
+            2 => self.settings.snap_markers = on,
+            _ => return,
+        }
+        self.save_settings();
+    }
+
+    /// The Snap options from the settings, for every snap call.
+    fn snap_options(&self) -> SnapOptions {
+        SnapOptions {
+            grid: self.settings.snap_grid,
+            lines: self.settings.snap_lines,
+            markers: self.settings.snap_markers,
+        }
+    }
+
     /// Settings dialog: reopen the last tabs at the next start. Saved. The tabs are tracked
     /// whatever it is, so turning it on keeps the ones open now.
     fn set_reopen_tabs(&mut self, on: bool) {
@@ -532,7 +553,7 @@ impl App {
             reads,
             at,
             s.view.zoom(),
-            SnapOptions::default(),
+            self.snap_options(),
             self.settings.snap,
             alt,
         )
@@ -564,7 +585,7 @@ impl App {
             tab.mode,
             slot,
             true,
-            SnapOptions::default(),
+            self.snap_options(),
             self.settings.snap,
             self.hover_alt,
             |slot| self.snapped_calibration(slot, shared, at, self.hover_alt),
@@ -584,7 +605,7 @@ impl App {
             s.figure(),
             self.tab().selection.active,
             s.view.zoom(),
-            SnapOptions::default(),
+            self.snap_options(),
             self.settings.snap,
             self.alt,
         )
@@ -607,7 +628,7 @@ impl App {
         }
         let zoom = s.view.zoom();
         let on = self.settings.snap;
-        let options = SnapOptions::default();
+        let options = self.snap_options();
         if let Some((hit, snap)) = state::moving_point_snapped(
             &tab.drag,
             &s.image,
@@ -2834,6 +2855,9 @@ fn push(ui: &AppWindow, app: &mut App) {
     ui.set_loupe_factor(i32::from(app.loupe_factor));
     ui.set_loupe_always(app.loupe_always);
     ui.set_snap(app.settings.snap);
+    ui.set_snap_grid(app.settings.snap_grid);
+    ui.set_snap_lines(app.settings.snap_lines);
+    ui.set_snap_markers(app.settings.snap_markers);
     ui.set_settings_loupe_factor(i32::from(app.settings.loupe_factor));
     ui.set_settings_loupe_always(app.settings.loupe_always);
     ui.set_settings_reopen_tabs(app.settings.reopen_tabs);
@@ -4657,6 +4681,10 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
     let c = ctx.clone();
     ui.on_snap_set(move |on| c.update(move |_, app| app.set_snap(on)));
+    let c = ctx.clone();
+    ui.on_snap_option_set(move |option, on| {
+        c.update(move |_, app| app.set_snap_option(option, on))
+    });
 
     let c = ctx.clone();
     ui.on_cal_apply(move |x1, x2, y1, y2| {
