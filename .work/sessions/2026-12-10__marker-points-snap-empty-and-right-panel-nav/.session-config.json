@@ -1,0 +1,73 @@
+{
+  "session_id": "2026-12-10__marker-points-snap-empty-and-right-panel-nav",
+  "feature_name": "marker-points-snap-empty-and-right-panel-nav",
+  "scratch_dir": ".scratch/tests/2026-12-10__marker-points-snap-empty-and-right-panel-nav",
+  "created_at": "2026-12-10T11:27:44.297Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T11:27:44.297Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T11:44:08.109Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T11:44:08.326Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T11:45:12.439Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-10T11:45:12.874Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/pick-colour-match-web-side-bar",
+        "base": "feat/vercel-analytics"
+      }
+    },
+    {
+      "at": "2026-12-10T11:45:12.910Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-core-pick-colour-match.md",
+        "02-plan/tickets/02-web-side-bar.md",
+        "02-plan/tickets/03-web-eyedropper.md"
+      ],
+      "detail": {
+        "tickets": 3
+      }
+    }
+  ],
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/pick-colour-match-web-side-bar",
+    "base_branch": "feat/vercel-analytics",
+    "branch_created_at": "2026-12-10T11:45:12.874Z",
+    "pr_url": null
+  }
+}
