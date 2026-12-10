@@ -346,13 +346,13 @@ impl App {
         self.save_settings();
     }
 
-    /// View toolbar: Snap of Calibration clicks and moves on or off. Saved, and applied now.
+    /// Toolbar: Snap of Calibration clicks and moves on or off. Saved, and applied now.
     fn set_snap(&mut self, on: bool) {
         self.settings.snap = on;
         self.save_settings();
     }
 
-    /// View toolbar or Settings: one Snap option (0 Grid, 1 Lines, 2 Markers) on or off. Saved,
+    /// Toolbar popup or Settings: one Snap option (0 Grid, 1 Lines, 2 Markers) on or off. Saved,
     /// and applied now.
     fn set_snap_option(&mut self, option: i32, on: bool) {
         match option {
@@ -5271,6 +5271,58 @@ fn open_url(url: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use digiplot_core::ProjectError;
+
+    /// The body of the Toolbar's `IconButton { .. }` whose tooltip starts with `tip`.
+    fn toolbar_button(tip: &str) -> &'static str {
+        let slint = include_str!("../ui/app.slint");
+        let start = slint
+            .find(&format!("tip: \"{tip}"))
+            .unwrap_or_else(|| panic!("the Toolbar has no button \"{tip}\""));
+        let body = &slint[start..];
+        &body[..body.find("hover(").expect("a button reports its hover")]
+    }
+
+    /// The Toolbar's Save button runs what Ctrl+S runs: both reach `Ctx::save`, through the
+    /// `save-project` callback and the `Command::Save` of the canvas's key handler.
+    #[test]
+    fn the_toolbar_save_runs_the_ctrl_s_action() {
+        assert_eq!(state::shortcut("s", true, false), Some(Command::Save));
+        assert!(toolbar_button("Save (Ctrl+S)").contains("root.save-project();"));
+        // Not asserted as one literal: this test's own text is part of the source it reads.
+        let main = include_str!("main.rs");
+        for wiring in [
+            concat!("ui.on_save_project(move || c.", "save());"),
+            concat!("Command::Save => c.", "save(),"),
+        ] {
+            assert_eq!(main.matches(wiring).count(), 1, "{wiring}");
+        }
+    }
+
+    /// The Toolbar's Snap popup greys out Grid, Lines and Markers while Snap is off (their boxes
+    /// are enabled by `root.snap`), and turning Snap off keeps the three options as they were.
+    #[test]
+    fn snap_off_disables_the_grid_lines_and_markers_boxes() {
+        let slint = include_str!("../ui/app.slint");
+        let popup = &slint[slint.find("snap-popup := PopupWindow").unwrap()..];
+        let popup = &popup[..popup.find("ToolbarSeparator").unwrap()];
+        for name in ["Grid", "Lines", "Markers"] {
+            let at = popup.find(&format!("text: \"{name}\";")).unwrap();
+            let check = &popup[at..];
+            let check = &check[..check.find('}').unwrap()];
+            assert!(check.contains("enabled: root.snap;"), "{name}");
+        }
+        // The magnet toggles Snap, and the options are still the stored ones with Snap off.
+        assert!(toolbar_button("Snap: ").contains("root.snap-set(!root.snap);"));
+        let mut app = App::new(Settings::default(), None);
+        app.set_snap_option(0, false);
+        app.set_snap_option(1, true);
+        app.set_snap_option(2, false);
+        app.set_snap(true);
+        app.set_snap(false);
+        assert!(!app.settings.snap);
+        let options = app.snap_options();
+        assert!(!options.grid && options.lines && !options.markers);
+    }
 
     /// The side toolbar's items send their index (app.slint), and the window shows the panel
     /// whose index `side_panel_index` returns: a click on each index shows that very panel, a

@@ -886,29 +886,57 @@ component SideItem inherits Rectangle {
     }
 }
 
-// A toggle of the View toolbar: a small button that stays highlighted while it is on. `hovered`
-// lets the window draw its tooltip above everything else.
-component ToolbarToggle inherits Rectangle {
-    in property <string> text;
-    in property <bool> on;
-    out property <bool> hovered: touch.has-hover;
-    callback toggled();
-    width: label.preferred-width + 20px;
+// A button of the Toolbar: an icon from assets/icons (in the text colour), an optional label, lit
+// while `active`. It reports the pointer over it with its tooltip text and the place under it, so
+// the window can draw the tooltip above everything else.
+component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    // Space on the left and right of the content.
+    in property <length> pad: 8px;
+    callback clicked();
+    callback hover(on: bool, tip: string, x: length, y: length);
+    width: root.pad * 2 + 18px + (root.label == "" ? 0px : 5px + name.preferred-width);
+    height: 28px;
+    opacity: root.enabled ? 1 : 0.4;
     Rectangle {
-        y: (parent.height - self.height) / 2;
-        height: 24px;
         border-radius: 4px;
         border-width: 1px;
-        border-color: root.on ? Brand.accent : Brand.border;
-        background: root.on ? Brand.selection : (touch.has-hover ? Palette.foreground.transparentize(90%) : transparent);
-        label := Text {
-            text: root.text;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+        border-color: root.active ? Brand.accent : transparent;
+        background: root.active ? Brand.selection : (touch.has-hover ? Palette.foreground.transparentize(90%) : transparent);
+    }
+    Image {
+        x: root.pad;
+        y: (root.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        colorize: Palette.foreground;
+    }
+    name := Text {
+        x: root.pad + 18px + 5px;
+        height: root.height;
+        text: root.label;
+        vertical-alignment: center;
     }
     touch := TouchArea {
-        clicked => { root.toggled(); }
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            root.hover(self.has-hover, root.tip, root.absolute-position.x, root.absolute-position.y + root.height + 2px);
+        }
+    }
+}
+
+// The thin line between groups of the Toolbar.
+component ToolbarSeparator inherits Rectangle {
+    width: 9px;
+    Rectangle {
+        width: 1px;
+        background: Brand.border;
     }
 }
 
@@ -1016,9 +1044,9 @@ export component AppWindow inherits Window {
     in property <float> loupe-iy;
     in property <int> loupe-factor;
     in-out property <bool> loupe-always;
-    // Snap of Calibration clicks and moves (View toolbar), from the settings.
+    // Snap of Calibration clicks and moves (Toolbar), from the settings.
     in property <bool> snap;
-    // The Snap options (View toolbar and Settings): Grid, Lines, Markers.
+    // The Snap options (Toolbar popup and Settings): Grid, Lines, Markers.
     in-out property <bool> snap-grid;
     in-out property <bool> snap-lines;
     in-out property <bool> snap-markers;
@@ -1419,54 +1447,6 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
-        // View toolbar under the menu bar: view controls that stay within reach (the Loupe for now).
-        Rectangle {
-            height: 30px;
-            background: Brand.bar;
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 4px;
-                alignment: start;
-                Text {
-                    text: "Loupe";
-                    vertical-alignment: center;
-                }
-                for f in [0, 2, 4, 8]: Button {
-                    text: f == 0 ? "Off" : f + "×";
-                    primary: root.loupe-factor == f;
-                    clicked => { root.loupe-set-factor(f); root.focus-canvas(); }
-                }
-                CheckBox {
-                    text: "always on";
-                    checked <=> root.loupe-always;
-                    toggled => { root.loupe-set-always(self.checked); root.focus-canvas(); }
-                }
-                snap-toggle := ToolbarToggle {
-                    text: "Snap";
-                    on: root.snap;
-                    toggled => { root.snap-set(!root.snap); root.focus-canvas(); }
-                }
-                CheckBox {
-                    text: "Grid";
-                    checked <=> root.snap-grid;
-                    enabled: root.snap;
-                    toggled => { root.snap-option-set(0, self.checked); root.focus-canvas(); }
-                }
-                CheckBox {
-                    text: "Lines";
-                    checked <=> root.snap-lines;
-                    enabled: root.snap;
-                    toggled => { root.snap-option-set(1, self.checked); root.focus-canvas(); }
-                }
-                CheckBox {
-                    text: "Markers";
-                    checked <=> root.snap-markers;
-                    enabled: root.snap;
-                    toggled => { root.snap-option-set(2, self.checked); root.focus-canvas(); }
-                }
-            }
-        }
         // The tab strip: one tab per open Project (a Start page tab is empty), `+` after the last
         // shown tab, and the ▾ button listing every tab once they no longer fit.
         tab-strip := Rectangle {
@@ -1578,62 +1558,185 @@ export component AppWindow inherits Window {
             }
         }
 
+        // The Toolbar under the tabs, as on the web page: Undo, Redo | Calibrate | Navigate, Pick,
+        // Marker, Zone | the Snap split button | Save. Disabled while the tab has no Project.
+        Rectangle {
+            height: 36px;
+            background: Brand.bar;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 4px;
+                alignment: start;
+                IconButton {
+                    icon: @image-url("../../../assets/icons/undo.svg");
+                    tip: "Undo (Ctrl+Z)";
+                    enabled: root.has-project && root.can-undo;
+                    clicked => { root.undo(); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+                IconButton {
+                    icon: @image-url("../../../assets/icons/redo.svg");
+                    tip: "Redo (Ctrl+Y)";
+                    enabled: root.has-project && root.can-redo;
+                    clicked => { root.redo(); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+                ToolbarSeparator { }
+                IconButton {
+                    icon: @image-url("../../../assets/icons/calibrate.svg");
+                    label: "Calibrate";
+                    tip: "Calibrate";
+                    active: root.mode == Mode.calibrate;
+                    enabled: root.has-project;
+                    clicked => { root.set-mode(Mode.calibrate); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+                ToolbarSeparator { }
+                IconButton {
+                    icon: @image-url("../../../assets/icons/navigate.svg");
+                    label: "Navigate";
+                    tip: "Navigate";
+                    active: root.mode == Mode.navigate;
+                    enabled: root.has-project;
+                    clicked => { root.set-mode(Mode.navigate); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+                IconButton {
+                    icon: @image-url("../../../assets/icons/pick.svg");
+                    label: "Pick";
+                    tip: "Pick";
+                    active: root.mode == Mode.pick;
+                    enabled: root.has-project;
+                    clicked => { root.set-mode(Mode.pick); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+                IconButton {
+                    icon: @image-url("../../../assets/icons/marker.svg");
+                    label: "Marker";
+                    tip: "Marker";
+                    active: root.mode == Mode.marker;
+                    enabled: root.has-project;
+                    clicked => { root.set-mode(Mode.marker); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+                IconButton {
+                    icon: @image-url("../../../assets/icons/zone.svg");
+                    label: "Zone";
+                    tip: "Zone";
+                    active: root.mode == Mode.zone;
+                    enabled: root.has-project;
+                    clicked => { root.set-mode(Mode.zone); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+                ToolbarSeparator { }
+                // The Snap split button: the magnet toggles Snap, the chevron opens its three options.
+                snap-split := Rectangle {
+                    width: snap-magnet.width + snap-more.width;
+                    snap-magnet := IconButton {
+                        x: 0px;
+                        icon: @image-url("../../../assets/icons/magnet.svg");
+                        tip: "Snap: calibration clicks and cross drags snap to lines and crossings (Grid);\na Pick click snaps to a Marker symbol (Markers; a marker of the Dataset's Marker list\nwhen it has one) or else a curve (Lines) of the Dataset colour, or is refused;\na dragged Point lands where it is dropped; hold Alt to place freely";
+                        active: root.snap;
+                        enabled: root.has-project;
+                        clicked => { root.snap-set(!root.snap); root.focus-canvas(); }
+                        hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                    }
+                    snap-more := IconButton {
+                        x: snap-magnet.width;
+                        icon: @image-url("../../../assets/icons/chevron-down.svg");
+                        pad: 4px;
+                        tip: "Snap options: Grid, Lines, Markers";
+                        enabled: root.has-project;
+                        clicked => { root.show-tip(false, "", 0px, 0px); snap-popup.show(); }
+                        hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                    }
+                    // Grid, Lines and Markers: greyed out while Snap is off.
+                    snap-popup := PopupWindow {
+                        x: 0px;
+                        y: parent.height + 2px;
+                        width: 130px;
+                        height: 108px;
+                        close-policy: close-on-click-outside;
+                        Rectangle {
+                            background: Brand.surface;
+                            border-width: 1px;
+                            border-color: Brand.border;
+                            border-radius: 4px;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 2px;
+                                alignment: center;
+                                CheckBox {
+                                    text: "Grid";
+                                    checked <=> root.snap-grid;
+                                    enabled: root.snap;
+                                    toggled => { root.snap-option-set(0, self.checked); }
+                                }
+                                CheckBox {
+                                    text: "Lines";
+                                    checked <=> root.snap-lines;
+                                    enabled: root.snap;
+                                    toggled => { root.snap-option-set(1, self.checked); }
+                                }
+                                CheckBox {
+                                    text: "Markers";
+                                    checked <=> root.snap-markers;
+                                    enabled: root.snap;
+                                    toggled => { root.snap-option-set(2, self.checked); }
+                                }
+                            }
+                        }
+                    }
+                }
+                ToolbarSeparator { }
+                IconButton {
+                    icon: @image-url("../../../assets/icons/save.svg");
+                    tip: "Save (Ctrl+S)";
+                    enabled: root.has-project;
+                    clicked => { root.save-project(); root.focus-canvas(); }
+                    hover(on, tip, x, y) => { root.show-tip(on, tip, x, y); }
+                }
+            }
+        }
+        // The options row under the Toolbar: the Loupe (always on) and the cursor readout.
+        Rectangle {
+            height: 30px;
+            background: Brand.bar;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 4px;
+                Text {
+                    text: "Loupe";
+                    vertical-alignment: center;
+                }
+                for f in [0, 2, 4, 8]: Button {
+                    text: f == 0 ? "Off" : f + "×";
+                    primary: root.loupe-factor == f;
+                    clicked => { root.loupe-set-factor(f); root.focus-canvas(); }
+                }
+                CheckBox {
+                    text: "always on";
+                    checked <=> root.loupe-always;
+                    toggled => { root.loupe-set-always(self.checked); root.focus-canvas(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: root.cursor-info;
+                    vertical-alignment: center;
+                    color: Palette.foreground.transparentize(25%);
+                }
+            }
+        }
+
         // The shown tab: its Project, or the Start page when the tab is empty.
         Rectangle {
             vertical-stretch: 1;
             VerticalLayout {
                 visible: root.has-project;
-                HorizontalBox {
-                    alignment: start;
-                    Button {
-                        text: "Undo";
-                        enabled: root.can-undo;
-                        clicked => { root.undo(); canvas.take-focus(); }
-                    }
-                    Button {
-                        text: "Redo";
-                        enabled: root.can-redo;
-                        clicked => { root.redo(); canvas.take-focus(); }
-                    }
-                    Rectangle { width: 8px; }
-                    Button {
-                        text: "Navigate";
-                        primary: root.mode == Mode.navigate;
-                        enabled: root.has-project;
-                        clicked => { root.set-mode(Mode.navigate); canvas.take-focus(); }
-                    }
-                    Button {
-                        text: "Calibrate";
-                        primary: root.mode == Mode.calibrate;
-                        enabled: root.has-project;
-                        clicked => { root.set-mode(Mode.calibrate); canvas.take-focus(); }
-                    }
-                    Button {
-                        text: "Pick";
-                        primary: root.mode == Mode.pick;
-                        enabled: root.has-project;
-                        clicked => { root.set-mode(Mode.pick); canvas.take-focus(); }
-                    }
-                    Button {
-                        text: "Zone";
-                        primary: root.mode == Mode.zone;
-                        enabled: root.has-project;
-                        clicked => { root.set-mode(Mode.zone); canvas.take-focus(); }
-                    }
-                    Button {
-                        text: "Marker";
-                        primary: root.mode == Mode.marker;
-                        enabled: root.has-project;
-                        clicked => { root.set-mode(Mode.marker); canvas.take-focus(); }
-                    }
-                    Rectangle { width: 8px; }
-                    Text {
-                        text: root.cursor-info;
-                        vertical-alignment: center;
-                        color: Palette.foreground.transparentize(25%);
-                    }
-                }
-
                 HorizontalLayout {
                     vertical-stretch: 1;
                     canvas := ImageCanvas {
@@ -2726,18 +2829,28 @@ export component AppWindow inherits Window {
         }
     }
 
-    // The tooltip of the Snap toggle, over the tab strip below the toolbar.
-    if snap-toggle.hovered: Rectangle {
-        x: snap-toggle.absolute-position.x;
-        y: snap-toggle.absolute-position.y + snap-toggle.height + 2px;
-        width: snap-tip.preferred-width + 16px;
-        height: snap-tip.preferred-height + 10px;
+    // The tooltip of the Toolbar button the pointer is over, under it.
+    property <bool> tip-on;
+    property <string> tip-text;
+    property <length> tip-x;
+    property <length> tip-y;
+    function show-tip(on: bool, tip: string, x: length, y: length) {
+        root.tip-on = on;
+        root.tip-text = tip;
+        root.tip-x = x;
+        root.tip-y = y;
+    }
+    if root.tip-on: Rectangle {
+        x: Math.max(0px, Math.min(root.tip-x, root.width - self.width));
+        y: root.tip-y;
+        width: toolbar-tip.preferred-width + 16px;
+        height: toolbar-tip.preferred-height + 10px;
         background: Brand.surface;
         border-width: 1px;
         border-color: Brand.border;
         border-radius: 3px;
-        snap-tip := Text {
-            text: "Snap on or off. Grid: Calibration only (lines and crossings of the plot). A Pick click snaps to a Marker symbol (Markers; the Marker list of a Dataset that has one) or else a curve (Lines) of the Dataset colour, or is refused; a dragged Point lands where it is dropped; Alt places freely";
+        toolbar-tip := Text {
+            text: root.tip-text;
             font-size: 11px;
             horizontal-alignment: center;
             vertical-alignment: center;
