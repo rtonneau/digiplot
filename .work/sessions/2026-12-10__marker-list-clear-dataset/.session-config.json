@@ -1,0 +1,77 @@
+{
+  "session_id": "2026-12-10__marker-list-clear-dataset",
+  "feature_name": "marker-list-clear-dataset",
+  "scratch_dir": ".scratch/tests/2026-12-10__marker-list-clear-dataset",
+  "created_at": "2026-12-10T08:34:59.263Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T08:34:59.263Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T08:45:02.067Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T08:45:02.187Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T08:49:05.224Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-10T08:49:05.523Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/marker-list-clear-points",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-10T08:49:05.566Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-shared-marker-detector.md",
+        "02-plan/tickets/02-clear-points.md",
+        "02-plan/tickets/03-marker-list-model-ops.md",
+        "02-plan/tickets/04-marker-snap-and-mode.md",
+        "02-plan/tickets/05-marker-list-mcp.md",
+        "02-plan/tickets/06-desktop-marker-list.md",
+        "02-plan/tickets/07-web-marker-list.md"
+      ],
+      "detail": {
+        "tickets": 7
+      }
+    }
+  ],
+  "current_phase": "ship",
+  "git": {
+    "branch": "feat/marker-list-clear-points",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-10T08:49:05.523Z",
+    "pr_url": null
+  }
+}
