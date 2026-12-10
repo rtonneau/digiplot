@@ -841,15 +841,30 @@ fn headless_marker_list_detects_boxes_removes_and_turns_into_points() {
         "{o}"
     );
 
-    // A box round a symbol the detector missed adds a boxed marker; a box over a listed one
-    // selects it instead.
+    // A box over white holds no pixel of the dataset colour: refused, nothing added.
+    let e = c.call(
+        "add_marker",
+        json!({"dataset": "OH", "x": 140, "y": 200, "width": 30, "height": 20}),
+    );
+    assert!(
+        e.error().contains("no pixel of the Dataset colour"),
+        "{}",
+        e.text()
+    );
+    let o = c.call("list_markers", json!({"dataset": "OH"})).json();
+    assert_eq!(o["markers"].as_array().unwrap().len(), 3, "{o}");
+
+    // A box round a symbol that is not listed (here a removed detection) adds a boxed marker; a
+    // box over a listed one selects it instead.
+    c.call("remove_marker", json!({"dataset": "OH", "index": 2}))
+        .json();
     let o = c
         .call(
             "add_marker",
-            json!({"dataset": "OH", "x": 140, "y": 200, "width": 30, "height": 20}),
+            json!({"dataset": "OH", "x": 195, "y": 145, "width": 20, "height": 20}),
         )
         .json();
-    assert_eq!(o["new_marker"], 3, "{o}");
+    assert_eq!(o["new_marker"], 2, "{o}");
     let o = c
         .call(
             "add_marker",
@@ -859,13 +874,21 @@ fn headless_marker_list_detects_boxes_removes_and_turns_into_points() {
     assert_eq!(o["selected_marker"], 0, "{o}");
     assert_eq!(o["changed"], false);
     let o = c.call("list_markers", json!({"dataset": "OH"})).json();
-    assert_eq!(o["markers"].as_array().unwrap().len(), 4);
-    assert_eq!(o["markers"][3]["kind"], "boxed");
+    assert_eq!(o["markers"].as_array().unwrap().len(), 3);
+    assert_eq!(o["markers"][2]["kind"], "boxed");
 
     // remove_marker drops one; a re-detect does not bring it back.
     c.call("remove_marker", json!({"dataset": "OH", "index": 1}))
         .json();
     c.call("detect_markers", json!({"dataset": "OH"})).json();
+    let o = c.call("list_markers", json!({"dataset": "OH"})).json();
+    assert_eq!(o["markers"].as_array().unwrap().len(), 2, "{o}");
+    // Box the removed symbol: it is listed again, as a boxed marker.
+    c.call(
+        "add_marker",
+        json!({"dataset": "OH", "x": 295, "y": 95, "width": 20, "height": 20}),
+    )
+    .json();
     let o = c.call("list_markers", json!({"dataset": "OH"})).json();
     assert_eq!(o["markers"].as_array().unwrap().len(), 3, "{o}");
     let err = c.call("remove_marker", json!({"dataset": "OH", "index": 9}));

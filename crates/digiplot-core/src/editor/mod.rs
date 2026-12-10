@@ -81,6 +81,22 @@ impl Default for Brush {
     }
 }
 
+impl Brush {
+    /// The brush of one Zone drag, given the modifier keys held at its start: Shift erases, Ctrl
+    /// (or Cmd) excludes (Shift wins when both are held); else the chosen brush. Only this drag
+    /// changes: the chosen brush does not.
+    pub fn for_drag(self, ctrl: bool, shift: bool) -> Brush {
+        let mode = if shift {
+            ZoneMode::Erase
+        } else if ctrl {
+            ZoneMode::Exclude
+        } else {
+            self.mode
+        };
+        Brush { mode, ..self }
+    }
+}
+
 /// The brush mode of the panel's button `index` (Include, Exclude, Eraser); out of range reads
 /// as Include.
 pub fn brush_mode(index: i32) -> ZoneMode {
@@ -998,7 +1014,7 @@ const fn help_command(keys: &'static str, action: &'static str, command: Command
 
 /// The keyboard and mouse shortcuts of the canvas, as the Help > Shortcuts dialog lists them.
 /// Every command [`shortcut`] accepts has a line here (a test checks it).
-pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
+pub const SHORTCUT_HELP: [ShortcutHelp; 19] = [
     help("Mouse wheel", "Zoom at the cursor"),
     help("Middle or right drag, Space + drag", "Pan"),
     help("Left drag (Navigate)", "Pan"),
@@ -1028,6 +1044,14 @@ pub const SHORTCUT_HELP: [ShortcutHelp; 17] = [
         "Ctrl+V",
         "Make a Project from the image on the clipboard",
         Command::Paste,
+    ),
+    help(
+        "Ctrl + drag (Zone)",
+        "Paint Exclude for that drag, whatever brush is chosen (Cmd on a Mac)",
+    ),
+    help(
+        "Shift + drag (Zone)",
+        "Erase for that drag, whatever brush is chosen; Shift wins when Ctrl is held too",
     ),
     help(
         "Click (Pick)",
@@ -1932,6 +1956,7 @@ pub fn status_figure(project: &crate::Project, active_figure: usize) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePanel {
     Project,
+    Figure,
     Calibration,
     Datasets,
     Metadata,
@@ -1946,20 +1971,22 @@ impl SidePanel {
     pub fn index(self) -> i32 {
         match self {
             Self::Project => 0,
-            Self::Calibration => 1,
-            Self::Datasets => 2,
-            Self::Metadata => 3,
-            Self::Export => 4,
+            Self::Figure => 1,
+            Self::Calibration => 2,
+            Self::Datasets => 3,
+            Self::Metadata => 4,
+            Self::Export => 5,
         }
     }
 
     pub fn from_index(index: i32) -> Option<Self> {
         match index {
             0 => Some(Self::Project),
-            1 => Some(Self::Calibration),
-            2 => Some(Self::Datasets),
-            3 => Some(Self::Metadata),
-            4 => Some(Self::Export),
+            1 => Some(Self::Figure),
+            2 => Some(Self::Calibration),
+            3 => Some(Self::Datasets),
+            4 => Some(Self::Metadata),
+            5 => Some(Self::Export),
             _ => None,
         }
     }
@@ -1972,6 +1999,21 @@ pub fn side_panel_after_click(shown: Option<SidePanel>, clicked: SidePanel) -> O
         None
     } else {
         Some(clicked)
+    }
+}
+
+/// The panel shown once the mode is `mode`: entering Crop mode opens Figure (Crop is its button)
+/// and entering Calibrate mode opens Calibration; any other change leaves the panel as it is.
+pub fn side_panel_after_mode(
+    shown: Option<SidePanel>,
+    previous: Mode,
+    mode: Mode,
+) -> Option<SidePanel> {
+    match mode {
+        _ if mode == previous => shown,
+        Mode::Crop => Some(SidePanel::Figure),
+        Mode::Calibrate => Some(SidePanel::Calibration),
+        _ => shown,
     }
 }
 
@@ -2808,6 +2850,50 @@ mod tests {
         assert_eq!(slider_radius(0.2), MIN_BRUSH_RADIUS);
         assert_eq!(slider_radius(12.4), 12.0);
         assert_eq!(slider_radius(500.0), MAX_BRUSH_RADIUS);
+    }
+
+    #[test]
+    fn zone_drag_modifiers_override_the_chosen_brush_for_that_drag_only() {
+        let p = figure();
+        let v = View::new(60.0, 60.0);
+        let chosen = Brush {
+            mode: ZoneMode::Include,
+            radius: 7.0,
+        };
+        // (ctrl, shift) -> the mode of the stroke a press builds: Shift (erase) wins over Ctrl.
+        for (ctrl, shift, mode) in [
+            (false, false, ZoneMode::Include),
+            (true, false, ZoneMode::Exclude),
+            (false, true, ZoneMode::Erase),
+            (true, true, ZoneMode::Erase),
+        ] {
+            let s = Scene {
+                brush: chosen.for_drag(ctrl, shift),
+                ..scene(Mode::Zone, &v, &p)
+            };
+            let (d, _) = Drag::press(&s, false, BUTTON_LEFT, (10.0, 10.0));
+            let (dataset, stamp) = d.painting().unwrap();
+            assert_eq!(
+                (dataset, stamp.mode),
+                (0, mode),
+                "ctrl {ctrl} shift {shift}"
+            );
+            assert!(matches!(
+                stamp.shape,
+                ZoneShape::Stroke { radius, .. } if radius == 7.0
+            ));
+        }
+        // The chosen brush is what it was; the override holds from another chosen brush too.
+        assert_eq!(chosen.mode, ZoneMode::Include);
+        let erase = Brush {
+            mode: ZoneMode::Erase,
+            ..chosen
+        };
+        assert_eq!(erase.for_drag(true, false).mode, ZoneMode::Exclude);
+        assert_eq!(erase.for_drag(false, false), erase);
+
+        let keys: Vec<_> = SHORTCUT_HELP.iter().map(|h| h.keys).collect();
+        assert!(keys.contains(&"Ctrl + drag (Zone)") && keys.contains(&"Shift + drag (Zone)"));
     }
 
     #[test]
@@ -3918,7 +4004,24 @@ mod tests {
     #[test]
     fn side_panel_starts_on_calibration() {
         assert_eq!(SidePanel::STARTUP, SidePanel::Calibration);
-        assert_eq!(side_panel_index(Some(SidePanel::STARTUP)), 1);
+        assert_eq!(side_panel_index(Some(SidePanel::STARTUP)), 2);
+    }
+
+    #[test]
+    fn side_panel_follows_crop_and_calibrate_modes() {
+        let shown = Some(SidePanel::Datasets);
+        assert_eq!(
+            side_panel_after_mode(shown, Mode::Navigate, Mode::Crop),
+            Some(SidePanel::Figure)
+        );
+        assert_eq!(
+            side_panel_after_mode(None, Mode::Pick, Mode::Calibrate),
+            Some(SidePanel::Calibration)
+        );
+        // Staying in the mode, or entering another one, leaves the panel as the user set it.
+        assert_eq!(side_panel_after_mode(shown, Mode::Crop, Mode::Crop), shown);
+        assert_eq!(side_panel_after_mode(None, Mode::Crop, Mode::Crop), None);
+        assert_eq!(side_panel_after_mode(shown, Mode::Crop, Mode::Pick), shown);
     }
 
     #[test]
@@ -3959,7 +4062,7 @@ mod tests {
         }
         assert_eq!(side_panel_index(None), -1);
         assert_eq!(SidePanel::from_index(-1), None);
-        assert_eq!(SidePanel::from_index(5), None);
+        assert_eq!(SidePanel::from_index(6), None);
     }
 
     /// A Project "paper" of two Figures: "fig-a" (one Dataset of 2 Points, one of none) and
@@ -4161,8 +4264,9 @@ mod tests {
         assert_eq!(status_figure(&project, 7), "");
     }
 
-    const ALL_PANELS: [SidePanel; 5] = [
+    const ALL_PANELS: [SidePanel; 6] = [
         SidePanel::Project,
+        SidePanel::Figure,
         SidePanel::Calibration,
         SidePanel::Datasets,
         SidePanel::Metadata,

@@ -94,7 +94,12 @@ export class ZonesPanel {
     last.className = "row";
     last.append(this.info, this.clear);
 
-    el.append(title, modes, shapes, radius, last);
+    const hint = document.createElement("p");
+    hint.className = "place";
+    hint.dataset.testid = "zone-hint";
+    hint.textContent = "Drag: chosen brush · Ctrl: exclude · Shift: erase";
+
+    el.append(title, modes, shapes, radius, hint, last);
   }
 
   private button(label: string, title: string, testid: string, run: () => void): HTMLButtonElement {

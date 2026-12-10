@@ -21,7 +21,7 @@ export class CanvasView {
   /** How Zone mode paints: the core's brush, or a rectangle or circle dragged out here. */
   zoneShape: ZoneShape = "brush";
   /** A rectangle or circle being dragged (screen pixels); the binding adds it when released. */
-  private shapeDrag: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  private shapeDrag: { x0: number; y0: number; x1: number; y1: number; ctrl: boolean; shift: boolean } | null = null;
   private zoneKey = "";
   private zoneBitmap: ImageBitmap | null = null;
   private zoneRect: Rect | null = null;
@@ -99,11 +99,12 @@ export class CanvasView {
     const [x, y] = this.at(e);
     this.canvas.setPointerCapture(e.pointerId);
     if (e.button === 0 && !this.spaceHeld && this.zoneShape !== "brush" && this.editor.mode() === "zone" && !this.editor.eyedropperArmed()) {
-      this.shapeDrag = { x0: x, y0: y, x1: x, y1: y };
+      // Ctrl (or Cmd) and Shift at the start choose Exclude and Erase for this drag only.
+      this.shapeDrag = { x0: x, y0: y, x1: x, y1: y, ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey };
       this.invalidate();
       return;
     }
-    this.editor.pointerDown(e.button, x, y, this.spaceHeld);
+    this.editor.pointerDown(e.button, x, y, this.spaceHeld, e.ctrlKey || e.metaKey, e.shiftKey);
     this.changed();
   }
 
@@ -126,7 +127,7 @@ export class CanvasView {
       if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
       // A click that did not drag adds nothing.
       if (Math.hypot(x - drag.x0, y - drag.y0) >= 3) {
-        this.editor.addZoneShape(this.zoneShape, drag.x0, drag.y0, x, y);
+        this.editor.addZoneShape(this.zoneShape, drag.x0, drag.y0, x, y, drag.ctrl, drag.shift);
       }
       this.changed();
       return;

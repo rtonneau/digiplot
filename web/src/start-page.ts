@@ -1,5 +1,7 @@
 // The Start page: shown while no tab is open (or beside the others in a new tab). Wording follows
 // crates/digiplot/ui/app.slint. There is no Recent Projects here.
+import { buildText } from "./build-info";
+
 export interface StartHandlers {
   onOpenImage(): void;
   onPaste(): void;
@@ -38,7 +40,11 @@ export function createStartPage(handlers: StartHandlers): HTMLElement {
   );
 
   zone.append(text, hint, buttons);
-  page.append(zone);
+  const footer = document.createElement("p");
+  footer.className = "build-date";
+  footer.dataset.testid = "build-date";
+  footer.textContent = buildText();
+  page.append(zone, footer);
   return page;
 }
 

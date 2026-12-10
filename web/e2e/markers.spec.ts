@@ -94,7 +94,9 @@ test("Detect lists the open rings; a row pans to its marker; Marker mode boxes o
 
   // Marker mode: drag a box round the ring at (80, 70): it is listed again, as a boxed marker, and
   // selected. (Fit first: the row click panned the view.)
-  await page.getByRole("button", { name: "Fit", exact: true }).click();
+  await openPanel(page, "figure");
+  await page.getByTestId("fit").click();
+  await openPanel(page, "datasets");
   await page.getByTestId("mode-marker").click();
   await expect(page.getByTestId("hint")).toContainText("Marker:");
   await drag(page, [55, 45], [105, 95]);
@@ -145,4 +147,19 @@ test("Pick snaps a click onto a listed marker", async ({ page }) => {
   const point = (await scene(page)).points[0];
   expect(Math.abs(point.x - 180.5)).toBeLessThan(0.5);
   expect(Math.abs(point.y - 110.5)).toBeLessThan(0.5);
+});
+
+test("A box over white in Marker mode adds no marker and the status says why", async ({ page }) => {
+  await open(page);
+  await page.getByTestId("view-markers").click();
+  await page.getByTestId("marker-detect").click();
+  await expect(rows(page)).toHaveCount(5);
+  await page.getByTestId("mode-marker").click();
+
+  // An empty corner of the image, away from every ring.
+  await drag(page, [200, 20], [250, 60]);
+  await expect(page.getByTestId("status")).toHaveClass(/error/);
+  await expect(page.getByTestId("status")).toContainText("no pixel of the Dataset colour");
+  await expect(rows(page)).toHaveCount(5);
+  expect((await scene(page)).markers).toHaveLength(5);
 });

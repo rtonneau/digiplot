@@ -56,7 +56,7 @@ The four clicks that place X1, X2, Y1 and Y2 in that order, then one Apply of th
 _Avoid_: calibration wizard, calibration sequence
 
 **Snap**:
-Moving a Calibration click (or a dragged Calibration cross), or in Pick mode a click, onto a target in the image chosen by the enabled Snap options; the main switch on the View toolbar, on by default, Alt held places freely. With Snap on, a Pick click that finds no Marker symbol or curve of the Dataset colour adds nothing; a dragged Point is never snapped, it stays where it is dropped.
+Moving a Calibration click (or a dragged Calibration cross), or in Pick mode a click, onto a target in the image chosen by the enabled Snap options; the main switch is the magnet button of the Toolbar (its ▾ panel holds the Snap options), on by default, Alt held places freely. With Snap on, a Pick click that finds no Marker symbol or curve of the Dataset colour adds nothing; a dragged Point is never snapped, it stays where it is dropped.
 _Avoid_: magnet, auto-place, tick snap (the narrower axis-only snap it replaces)
 
 **Snap option**:
@@ -68,7 +68,7 @@ One small shape drawn in the figure to mark a data value (a dot, circle, square,
 _Avoid_: marker (alone), symbol, glyph
 
 **Marker list**:
-A Dataset's reviewed list of the Marker symbols of its colour, saved in the Project: the detected ones (rebuilt by Detect), the boxed ones (added by drawing a box in Marker mode), and the removed positions that Detect must not bring back; when present, it is what Snap's Markers option snaps onto (ADR 0013).
+A Dataset's reviewed list of the Marker symbols of its colour, saved in the Project: the detected ones (rebuilt by Detect), the boxed ones (added by drawing a box in Marker mode; a box with no pixel of the Dataset colour adds nothing), and the removed positions that Detect must not bring back; when present, it is what Snap's Markers option snaps onto (ADR 0013).
 _Avoid_: detections, marker table, symbol list
 
 **Export folder**:
@@ -99,6 +99,10 @@ _Avoid_: palette (that is digiplot's own fixed colours)
 A floating magnifier that follows the cursor over the canvas and shows the image, Points and Calibration points around it at 2×, 4× or 8× the view.
 _Avoid_: zoom view, magnifier window
 
+**Toolbar**:
+The one row of buttons above the canvas: Undo, Redo, Calibrate, the Navigate, Pick, Marker and Zone modes, Snap with its ▾ panel, and Save; the same on the web page and the desktop. Crop, Clear crop and Fit are in the Figure side panel instead.
+_Avoid_: nav bar, mode bar, View toolbar
+
 **Tab**:
 One open Project in the window, with its own Save, undo/redo and dirty mark; an empty tab shows the Start page.
 _Avoid_: document, page
@@ -108,7 +112,7 @@ What an empty tab shows: a drop zone, Open image, Paste, Open Project and Recent
 _Avoid_: welcome screen, home
 
 **Trace zone**:
-A region painted on the image for one Dataset, either include (green: Auto-trace searches only there) or exclude (red: never searched, even over include); saved in the Project as ordered stamps (brush strokes, rectangles, circles; include, exclude or erase).
+A region painted on the image for one Dataset, either include (green: Auto-trace searches only there) or exclude (red: never searched, even over include); saved in the Project as ordered stamps (brush strokes, rectangles, circles; include, exclude or erase). In Zone mode a drag paints with the brush chosen in the Trace zone panel (Include by default); Ctrl+drag excludes and Shift+drag erases, for that drag only.
 _Avoid_: mask, area, region of interest
 
 **Colour metric**:

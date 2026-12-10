@@ -346,13 +346,13 @@ impl App {
         self.save_settings();
     }
 
-    /// View toolbar: Snap of Calibration clicks and moves on or off. Saved, and applied now.
+    /// Toolbar: Snap of Calibration clicks and moves on or off. Saved, and applied now.
     fn set_snap(&mut self, on: bool) {
         self.settings.snap = on;
         self.save_settings();
     }
 
-    /// View toolbar or Settings: one Snap option (0 Grid, 1 Lines, 2 Markers) on or off. Saved,
+    /// Toolbar popup or Settings: one Snap option (0 Grid, 1 Lines, 2 Markers) on or off. Saved,
     /// and applied now.
     fn set_snap_option(&mut self, option: i32, on: bool) {
         match option {
@@ -381,8 +381,10 @@ impl App {
     }
 
     /// A click on an item of the side toolbar: open its panel, or collapse the one shown.
-    fn side_panel_click(&mut self, panel: SidePanel) {
-        self.side_panel = state::side_panel_after_click(self.side_panel, panel);
+    fn side_panel_click(&mut self, index: i32) {
+        if let Some(panel) = SidePanel::from_index(index) {
+            self.side_panel = state::side_panel_after_click(self.side_panel, panel);
+        }
     }
 
     /// Export panel: the column layout of Export CSV. Saved.
@@ -707,6 +709,7 @@ impl App {
         }
         // Only entering or leaving Crop mode changes the region shown; keep the zoom otherwise.
         let reframe = (mode == state::Mode::Crop) != (self.tab().mode == state::Mode::Crop);
+        self.side_panel = state::side_panel_after_mode(self.side_panel, self.tab().mode, mode);
         // Leaving Calibrate mode drops a run; entering it starts one if there is no Calibration.
         let tab = self.tabs.active_mut();
         tab.mode = mode;
@@ -860,23 +863,42 @@ impl App {
         }
     }
 
-    fn drag_start(&mut self, ui: &AppWindow, pan: bool, button: i32, at: (f64, f64)) {
+    fn drag_start(
+        &mut self,
+        ui: &AppWindow,
+        pan: bool,
+        button: i32,
+        at: (f64, f64),
+        ctrl: bool,
+        shift: bool,
+    ) {
+        let action = self.begin_drag(pan, button, at, ctrl, shift);
+        self.apply(ui, action);
+    }
+
+    /// The press of a drag, without the window: starts `tab.drag` and returns what to do at once.
+    /// `ctrl`, `shift`: the modifiers held at the press, which pick the brush of a Zone drag.
+    fn begin_drag(
+        &mut self,
+        pan: bool,
+        button: i32,
+        at: (f64, f64),
+        ctrl: bool,
+        shift: bool,
+    ) -> Action {
         if self.tab().drag != Drag::None {
-            return;
+            return Action::None;
         }
         self.end_nudge_run();
         if self.tab().eyedropper && !pan && button == state::BUTTON_LEFT {
             self.sample_colour(at);
-            return;
+            return Action::None;
         }
-        let (placing, marker_scale, brush) = (
-            self.placing(),
-            self.settings.marker_size.scale(),
-            self.brush,
-        );
+        let (placing, marker_scale) = (self.placing(), self.settings.marker_size.scale());
+        let brush = self.brush.for_drag(ctrl, shift);
         let tab = self.tabs.active_mut();
         let Some(s) = tab.session.as_ref() else {
-            return;
+            return Action::None;
         };
         let scene = Scene {
             mode: tab.mode,
@@ -889,7 +911,7 @@ impl App {
         };
         let (drag, action) = Drag::press(&scene, pan, button, at);
         tab.drag = drag;
-        self.apply(ui, action);
+        action
     }
 
     fn pointer_moved(&mut self, at: (f64, f64), alt: bool) {
@@ -4911,8 +4933,10 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         })
     });
     let c = ctx.clone();
-    ui.on_canvas_drag_start(move |pan, button, x, y| {
-        c.update(move |ui, app| app.drag_start(ui, pan, button, (f64::from(x), f64::from(y))))
+    ui.on_canvas_drag_start(move |pan, button, x, y, ctrl, shift| {
+        c.update(move |ui, app| {
+            app.drag_start(ui, pan, button, (f64::from(x), f64::from(y)), ctrl, shift)
+        })
     });
     let c = ctx.clone();
     ui.on_report_bug(move || {
@@ -4985,11 +5009,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
         }
     });
     let c = ctx.clone();
-    ui.on_side_panel_click(move |index| {
-        if let Some(panel) = SidePanel::from_index(index) {
-            c.update(move |_, app| app.side_panel_click(panel));
-        }
-    });
+    ui.on_side_panel_click(move |index| c.update(move |_, app| app.side_panel_click(index)));
     let c = ctx.clone();
     ui.on_loupe_set_always(move |on| c.update(move |_, app| app.loupe_always = on));
     let c = ctx.clone();
@@ -5252,6 +5272,110 @@ mod tests {
     use super::*;
     use digiplot_core::ProjectError;
 
+    /// The body of the Toolbar's `IconButton { .. }` whose tooltip starts with `tip`.
+    fn toolbar_button(tip: &str) -> &'static str {
+        let slint = include_str!("../ui/app.slint");
+        let start = slint
+            .find(&format!("tip: \"{tip}"))
+            .unwrap_or_else(|| panic!("the Toolbar has no button \"{tip}\""));
+        let body = &slint[start..];
+        &body[..body.find("hover(").expect("a button reports its hover")]
+    }
+
+    /// The Toolbar's Save button runs what Ctrl+S runs: both reach `Ctx::save`, through the
+    /// `save-project` callback and the `Command::Save` of the canvas's key handler.
+    #[test]
+    fn the_toolbar_save_runs_the_ctrl_s_action() {
+        assert_eq!(state::shortcut("s", true, false), Some(Command::Save));
+        assert!(toolbar_button("Save (Ctrl+S)").contains("root.save-project();"));
+        // Not asserted as one literal: this test's own text is part of the source it reads.
+        let main = include_str!("main.rs");
+        for wiring in [
+            concat!("ui.on_save_project(move || c.", "save());"),
+            concat!("Command::Save => c.", "save(),"),
+        ] {
+            assert_eq!(main.matches(wiring).count(), 1, "{wiring}");
+        }
+    }
+
+    /// The Toolbar's Snap popup greys out Grid, Lines and Markers while Snap is off (their boxes
+    /// are enabled by `root.snap`), and turning Snap off keeps the three options as they were.
+    #[test]
+    fn snap_off_disables_the_grid_lines_and_markers_boxes() {
+        let slint = include_str!("../ui/app.slint");
+        let popup = &slint[slint.find("snap-popup := PopupWindow").unwrap()..];
+        let popup = &popup[..popup.find("ToolbarSeparator").unwrap()];
+        for name in ["Grid", "Lines", "Markers"] {
+            let at = popup.find(&format!("text: \"{name}\";")).unwrap();
+            let check = &popup[at..];
+            let check = &check[..check.find('}').unwrap()];
+            assert!(check.contains("enabled: root.snap;"), "{name}");
+        }
+        // The magnet toggles Snap, and the options are still the stored ones with Snap off.
+        assert!(toolbar_button("Snap: ").contains("root.snap-set(!root.snap);"));
+        let mut app = App::new(Settings::default(), None);
+        app.set_snap_option(0, false);
+        app.set_snap_option(1, true);
+        app.set_snap_option(2, false);
+        app.set_snap(true);
+        app.set_snap(false);
+        assert!(!app.settings.snap);
+        let options = app.snap_options();
+        assert!(!options.grid && options.lines && !options.markers);
+    }
+
+    /// The side toolbar's items send their index (app.slint), and the window shows the panel
+    /// whose index `side_panel_index` returns: a click on each index shows that very panel, a
+    /// second one collapses it. A shift of the indexes in only one of the two would fail here.
+    #[test]
+    fn a_click_on_each_side_index_shows_that_panel() {
+        let mut app = App::new(Settings::default(), None);
+        let order = [
+            (SidePanel::Project, "Project"),
+            (SidePanel::Figure, "Figure"),
+            (SidePanel::Calibration, "Calibration"),
+            (SidePanel::Datasets, "Datasets"),
+            (SidePanel::Metadata, "Metadata"),
+            (SidePanel::Export, "Export"),
+        ];
+        // Each SideItem of the window sends its panel's index and is active on it.
+        let slint = include_str!("../ui/app.slint");
+        for (panel, name) in order {
+            let item = &slint[slint.find(&format!("name: \"{name}\";")).unwrap()..];
+            let item = &item[..item.find("focus-canvas").unwrap()];
+            let n = panel.index();
+            assert!(
+                item.contains(&format!("active: root.side-panel == {n};")),
+                "{name}"
+            );
+            assert!(
+                item.contains(&format!("root.side-panel-click({n});")),
+                "{name}"
+            );
+            assert!(
+                slint.contains(&format!("visible: root.side-panel == {n};")),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            state::side_panel_index(app.side_panel),
+            2,
+            "startup is Calibration"
+        );
+        for (index, (panel, _)) in order.into_iter().enumerate() {
+            let index = index as i32;
+            app.side_panel_click(index);
+            assert_eq!(app.side_panel, Some(panel));
+            assert_eq!(state::side_panel_index(app.side_panel), index);
+            app.side_panel_click(index);
+            assert_eq!(app.side_panel, None);
+            assert_eq!(state::side_panel_index(app.side_panel), -1);
+        }
+        // An index no item has changes nothing.
+        app.side_panel_click(6);
+        assert_eq!(app.side_panel, None);
+    }
+
     #[test]
     fn an_import_reports_its_failures_once() {
         let failed = vec![
@@ -5489,6 +5613,31 @@ mod tests {
         app.cursor = Some((22.0, 19.0));
         app.tab_mut().mode = state::Mode::Navigate;
         assert!(app.point_snap_now().preview.is_none());
+    }
+
+    #[test]
+    fn ctrl_and_shift_at_the_drag_start_pick_the_zone_brush_for_that_drag_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_red_marker(dir.path());
+        app.tab_mut().mode = state::Mode::Zone;
+        // The chosen brush is Include; (ctrl, shift) -> the mode of the stamp the stroke adds.
+        let cases = [
+            (false, false, ZoneMode::Include),
+            (true, false, ZoneMode::Exclude),
+            (false, true, ZoneMode::Erase),
+            (true, true, ZoneMode::Erase),
+        ];
+        for (i, (ctrl, shift, mode)) in cases.into_iter().enumerate() {
+            let action = app.begin_drag(false, state::BUTTON_LEFT, (10.0, 10.0), ctrl, shift);
+            assert_eq!(action, Action::None);
+            let (dataset, stamp) = app.tab().drag.painting().expect("a stroke is under way");
+            app.tab_mut().drag = Drag::None;
+            app.paint_zone(dataset, stamp);
+            let zones = &app.session().unwrap().project().figures[0].datasets[dataset].zones;
+            assert_eq!(zones.len(), i + 1);
+            assert_eq!(zones[i].mode, mode, "ctrl {ctrl} shift {shift}");
+            assert_eq!(app.brush.mode, ZoneMode::Include, "the panel's brush stays");
+        }
     }
 
     fn image_file(path: &Path, width: u32, height: u32) {
@@ -5970,6 +6119,16 @@ mod tests {
         // A box with no area is refused on the status line, the list unchanged.
         app.add_marker_box(0, [5.0, 5.0, 0.0, 4.0]);
         assert!(app.status_error, "{}", app.status);
+        // A box over white: refused, with the reason, the list unchanged.
+        let lists = marker_lists(&app);
+        app.add_marker_box(0, [30.0, 2.0, 6.0, 6.0]);
+        assert!(app.status_error, "{}", app.status);
+        assert!(
+            app.status.contains("no pixel of the Dataset colour"),
+            "{}",
+            app.status
+        );
+        assert_eq!(marker_lists(&app), lists);
     }
 
     #[test]

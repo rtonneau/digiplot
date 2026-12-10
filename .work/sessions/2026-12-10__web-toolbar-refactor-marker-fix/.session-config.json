@@ -1,0 +1,255 @@
+{
+  "session_id": "2026-12-10__web-toolbar-refactor-marker-fix",
+  "feature_name": "web-toolbar-refactor-marker-fix",
+  "scratch_dir": ".scratch/tests/2026-12-10__web-toolbar-refactor-marker-fix",
+  "created_at": "2026-12-10T13:32:55.985Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-10T13:32:55.985Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T13:47:01.047Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T13:47:01.310Z",
+      "event": "plan_started",
+      "phase": "plan",
+      "files": [
+        "02-plan/plan.md"
+      ]
+    },
+    {
+      "at": "2026-12-10T13:50:30.685Z",
+      "event": "auto_started",
+      "phase": "plan",
+      "detail": {
+        "target": "finish",
+        "steps": "write:plan → ship → finish",
+        "shipMode": "delegate"
+      }
+    },
+    {
+      "at": "2026-12-10T13:50:31.144Z",
+      "event": "branch_created",
+      "phase": "plan",
+      "detail": {
+        "branch": "feat/icon-toolbar-figure-panel",
+        "base": "main"
+      }
+    },
+    {
+      "at": "2026-12-10T13:50:31.186Z",
+      "event": "plan_written",
+      "phase": "ship",
+      "files": [
+        "02-plan/plan.md",
+        "02-plan/tickets/01-marker-box-needs-colour.md",
+        "02-plan/tickets/02-zone-drag-modifiers.md",
+        "02-plan/tickets/03-figure-side-panel.md",
+        "02-plan/tickets/04-web-icon-toolbar.md",
+        "02-plan/tickets/05-desktop-icon-toolbar.md",
+        "02-plan/tickets/06-web-build-date.md"
+      ],
+      "detail": {
+        "tickets": 6
+      }
+    },
+    {
+      "at": "2026-12-10T13:50:40.289Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/01-marker-box-needs-colour.md",
+        "03-implement/01-marker-box-needs-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-marker-box-needs-colour"
+      }
+    },
+    {
+      "at": "2026-12-10T14:02:04.963Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/01-marker-box-needs-colour/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "01-marker-box-needs-colour",
+        "commit": "f2af969"
+      }
+    },
+    {
+      "at": "2026-12-10T14:02:14.163Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/02-zone-drag-modifiers.md",
+        "03-implement/02-zone-drag-modifiers/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-zone-drag-modifiers"
+      }
+    },
+    {
+      "at": "2026-12-10T14:11:06.074Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/02-zone-drag-modifiers/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "02-zone-drag-modifiers",
+        "commit": "e3a15d6"
+      }
+    },
+    {
+      "at": "2026-12-10T14:11:14.919Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/03-figure-side-panel.md",
+        "03-implement/03-figure-side-panel/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-figure-side-panel"
+      }
+    },
+    {
+      "at": "2026-12-10T14:21:15.793Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/03-figure-side-panel/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "03-figure-side-panel",
+        "commit": "a645e07"
+      }
+    },
+    {
+      "at": "2026-12-10T14:21:16.383Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/04-web-icon-toolbar.md",
+        "03-implement/04-web-icon-toolbar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-web-icon-toolbar"
+      }
+    },
+    {
+      "at": "2026-12-10T14:30:13.222Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/04-web-icon-toolbar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "04-web-icon-toolbar",
+        "commit": "054a4b5"
+      }
+    },
+    {
+      "at": "2026-12-10T14:30:13.822Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/05-desktop-icon-toolbar.md",
+        "03-implement/05-desktop-icon-toolbar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-desktop-icon-toolbar"
+      }
+    },
+    {
+      "at": "2026-12-10T14:38:44.505Z",
+      "event": "ticket_done",
+      "phase": "ship",
+      "files": [
+        "03-implement/05-desktop-icon-toolbar/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "05-desktop-icon-toolbar",
+        "commit": "d89de9b"
+      }
+    },
+    {
+      "at": "2026-12-10T14:38:45.136Z",
+      "event": "ticket_started",
+      "phase": "ship",
+      "files": [
+        "02-plan/tickets/06-web-build-date.md",
+        "03-implement/06-web-build-date/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-web-build-date"
+      }
+    },
+    {
+      "at": "2026-12-10T14:40:18.484Z",
+      "event": "ticket_done",
+      "phase": "finish-pending",
+      "files": [
+        "03-implement/06-web-build-date/commit-log.md"
+      ],
+      "detail": {
+        "ticket": "06-web-build-date",
+        "commit": "c5c780d"
+      }
+    },
+    {
+      "at": "2026-12-10T14:43:01.285Z",
+      "event": "changelog_written",
+      "phase": "finish-pending",
+      "detail": {
+        "bump": "minor"
+      }
+    },
+    {
+      "at": "2026-12-10T14:43:09.091Z",
+      "event": "pr_opened",
+      "phase": "finish-pending",
+      "detail": {
+        "url": "https://github.com/rtonneau/digiplot/pull/20"
+      }
+    },
+    {
+      "at": "2026-12-10T14:43:02.061Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "start_commit": "c95c7805f21597c37a0e92834cb4e240dcddc778",
+  "current_phase": "finished",
+  "git": {
+    "branch": "feat/icon-toolbar-figure-panel",
+    "base_branch": "main",
+    "branch_created_at": "2026-12-10T13:50:31.144Z",
+    "pr_url": "https://github.com/rtonneau/digiplot/pull/20"
+  },
+  "ship_mode": "inline",
+  "changelog": {
+    "bump": "minor",
+    "floor": "minor",
+    "reason": null,
+    "bullets": 5,
+    "path": ".work/changelog/2026-12-10__web-toolbar-refactor-marker-fix.md",
+    "written_at": "2026-12-10T14:43:01.268Z"
+  },
+  "finished_at": "2026-12-10T14:43:02.061Z"
+}
