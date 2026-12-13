@@ -122,7 +122,7 @@ pub trait Executor: Send {
 }
 
 const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its axes, find its \
-    curves and write an Export that LiterArthur imports. Tools act on the current Project, a \
+    curves and write an Export that Merlit imports. Tools act on the current Project, a \
     folder `<name>.digiplot` holding project.json and one folder per Figure (`figures/<slug>/`, with \
     its figure.json and a copy of its image): new_project creates one from a PNG or JPEG, \
     open_project opens one. A Project holds one or more Figures (images, e.g. the figures of one \
@@ -139,7 +139,7 @@ const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its a
     each axis and read the tick labels: the values come only from the labels you read. \
     5. set_calibration with two x ticks and two y ticks far apart, pixel from detect_axes and \
     value from the label (log10 for a log axis). 6. image_colours, then add_dataset per curve \
-    with its colour, named as the LiterArthur record text (species, reaction, particle). \
+    with its colour, named as the Merlit record text (species, reaction, particle). \
     7. auto_trace (a line, or markers) or add_points by hand; fix with move_point and \
     remove_point; detect_markers, list_markers, add_marker, remove_marker and markers_to_points \
     curate a dataset's markers before they become points. add_zone (include, exclude) keeps \
@@ -147,11 +147,11 @@ const INSTRUCTIONS: &str = "Digitise a plot image with digiplot: calibrate its a
     them. 8. view again and project_state to check the Points and their values against \
     the figure. 9. set_metadata (paper, page, figure, source, record_type, x_condition, x_unit, \
     y_unit, note, snap_x). 10. export: writes the Export and the Overlay into the Figure's folder \
-    and returns the `literarthur digitise …` line, which you run yourself (digiplot never runs \
-    literarthur); export_csv writes the points as a CSV beside it, export_all writes the JSON, CSV \
+    and returns the `merlit digitise …` line, which you run yourself (digiplot never runs \
+    merlit); export_csv writes the points as a CSV beside it, export_all writes the JSON, CSV \
     and Overlay of every calibrated Figure into one folder. set_shared_origin puts X1 and Y1 on \
     one pixel when the axes meet at the origin. A human then compares the Overlay with the figure on the PDF page before \
-    LiterArthur's `verified` is set; never set it yourself.\n";
+    Merlit's `verified` is set; never set it yourself.\n";
 
 const HEADLESS: &str = "Headless mode: this server works on Project folders, with no window. \
     Every change is saved to the Project files (project.json and each Figure's figure.json) at \
@@ -493,7 +493,7 @@ struct RotationArgs {
 struct AddDatasetArgs {
     #[serde(flatten)]
     target: Target,
-    /// The dataset (curve) name, unique, as the LiterArthur record text will be (species,
+    /// The dataset (curve) name, unique, as the Merlit record text will be (species,
     /// reaction, particle).
     name: String,
     /// The curve's colour in the image, e.g. from image_colours: `#rrggbb` or `[r, g, b]`.
@@ -880,7 +880,7 @@ impl AddZoneArgs {
 struct SetMetadataArgs {
     #[serde(flatten)]
     target: Target,
-    /// Fields to set, all or none: `paper` (LiterArthur paper key or folder), `page` (PDF page
+    /// Fields to set, all or none: `paper` (Merlit paper key or folder), `page` (PDF page
     /// index), `source` (`main` or `si`), `figure` (e.g. "Fig. 3"), `record_type` (`gvalue`,
     /// `rate`, `beam` or `amount`), `x_condition` (`dose`, `dose_rate`, `dpp`, `pulse_length`,
     /// `frequency`, `o2`, `ph`, `temperature` or `time`), `x_unit`, `y_unit`, `note` (e.g. the
@@ -1013,7 +1013,7 @@ fn to_text<T: Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| format!("cannot serialise the result: {e}"))
 }
 
-/// What a LiterArthur import of this Project still lacks, and the reminder about verification.
+/// What a Merlit import of this Project still lacks, and the reminder about verification.
 fn export_notes(info: &ProjectInfo) -> Vec<String> {
     let m = &info.state.metadata;
     let mut notes = Vec::new();
@@ -1028,7 +1028,7 @@ fn export_notes(info: &ProjectInfo) -> Vec<String> {
     if blank(&m.paper) {
         notes.push(
             "metadata `paper` is not set, so the line has `<paper>`: set_metadata paper (the \
-             LiterArthur paper key or folder) and export again"
+             Merlit paper key or folder) and export again"
                 .to_string(),
         );
     }
@@ -1050,7 +1050,7 @@ fn export_notes(info: &ProjectInfo) -> Vec<String> {
     }
     if !missing.is_empty() {
         notes.push(format!(
-            "metadata not set, which literarthur digitise will need: {}",
+            "metadata not set, which merlit digitise will need: {}",
             missing.join(", ")
         ));
     }
@@ -1115,7 +1115,7 @@ impl DigiplotMcp {
 
     #[tool(
         description = "Create a Project from a PNG or JPEG image (a figure, or a page rendered by \
-                       `literarthur page --png`): makes `<image name>.digiplot` inside `parent` \
+                       `merlit page --png`): makes `<image name>.digiplot` inside `parent` \
                        with a copy of the image and makes it the current Project. Next: view, \
                        then detect_axes.",
         annotations(read_only_hint = false)
@@ -1270,7 +1270,7 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "Add an empty dataset (one per curve) named as the LiterArthur record text \
+        description = "Add an empty dataset (one per curve) named as the Merlit record text \
                        will be (species, reaction, particle), with the curve's colour in the \
                        image (take it from image_colours) so auto_trace can follow it. Returns \
                        its index.",
@@ -1600,7 +1600,7 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "Set metadata fields for the LiterArthur import, all or none, in one undo \
+        description = "Set metadata fields for the Merlit import, all or none, in one undo \
                        step: paper, page, source, figure, record_type, x_condition, x_unit, \
                        y_unit, note, snap_x. null or blank text unsets a field.",
         annotations(read_only_hint = false)
@@ -1733,13 +1733,13 @@ impl DigiplotMcp {
     }
 
     #[tool(
-        description = "Write the Export (WebPlotDigitizer JSON that LiterArthur imports) and the \
+        description = "Write the Export (WebPlotDigitizer JSON that Merlit imports) and the \
                        Overlay (PNG of the Calibration and the points over the figure) of one \
-                       Figure into its folder (`figures/<slug>/`), and return their paths and the `literarthur digitise …` \
+                       Figure into its folder (`figures/<slug>/`), and return their paths and the `merlit digitise …` \
                        line, plus notes on missing metadata. Needs a complete Calibration. In \
                        Live mode it exports what the window shows, saved or not. Run \
-                       the line yourself; digiplot never runs literarthur. A human must then \
-                       compare the Overlay with the figure on the PDF page before LiterArthur's \
+                       the line yourself; digiplot never runs merlit. A human must then \
+                       compare the Overlay with the figure on the PDF page before Merlit's \
                        `verified` is set; never set it yourself.",
         annotations(read_only_hint = false)
     )]
@@ -1974,7 +1974,7 @@ mod tests {
         let live = instructions(Mode::Live { port: 7995 });
         for text in [&headless, &live] {
             assert!(
-                text.contains("detect_axes") && text.contains("literarthur digitise"),
+                text.contains("detect_axes") && text.contains("merlit digitise"),
                 "{text}"
             );
         }

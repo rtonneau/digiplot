@@ -9,7 +9,7 @@ image, the points and the Exports stay in the browser.
 Open an image (file, drop or paste), calibrate the axes, pick or Auto-trace points, use Trace
 zones and Image colours, work in several tabs with undo and redo, and write the Exports (JSON,
 CSV, Figures, Export all as a zip). A Project is saved and opened as a Project file (a zip of the
-Project folder), the same layout the desktop app and LiterArthur read.
+Project folder), the same layout the desktop app and Merlit read.
 
 ## Exclusions
 

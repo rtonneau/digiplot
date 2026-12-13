@@ -183,14 +183,14 @@ pub struct Saved {
     pub folder: PathBuf,
 }
 
-/// The files an export wrote and the line that imports them into LiterArthur.
+/// The files an export wrote and the line that imports them into Merlit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Exported {
     /// The Export (WebPlotDigitizer JSON subset).
     pub export: PathBuf,
     /// The Overlay (verification evidence for a human).
     pub overlay: PathBuf,
-    /// `literarthur digitise …`, quoted for a POSIX shell or PowerShell.
+    /// `merlit digitise …`, quoted for a POSIX shell or PowerShell.
     pub digitise_command: String,
 }
 
@@ -1742,11 +1742,7 @@ mod tests {
         figure.add_point(d, 30.0, 20.0).unwrap();
         let exported = Exported::write(figure, &folder).unwrap();
         assert!(exported.export.is_file() && exported.overlay.is_file());
-        assert!(
-            exported
-                .digitise_command
-                .starts_with("literarthur digitise")
-        );
+        assert!(exported.digitise_command.starts_with("merlit digitise"));
     }
 
     fn write_png(path: &Path, width: u32, height: u32) {

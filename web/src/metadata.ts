@@ -1,4 +1,4 @@
-// The metadata panel: the six fields LiterArthur reads, of the shown Figure (Metadata) and of the
+// The metadata panel: the six fields Merlit reads, of the shown Figure (Metadata) and of the
 // Project (Shared metadata, which new Figures start with). The text rules, the choices and the offer
 // to update the Figures that hold the old Shared value come from core.
 import type { Editor, MetaFieldInfo, SharedOffer } from "./wasm";

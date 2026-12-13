@@ -230,7 +230,7 @@ impl ColourSpec {
 
 /// The value of a metadata field in `set_metadata`: text, a number (a page, a snap-x value), a
 /// list of numbers (snap-x) or `null` to unset the field. Parsed by the same rules as the GUI's
-/// metadata panel ([`set_field`]); an enum field takes LiterArthur's values as text.
+/// metadata panel ([`set_field`]); an enum field takes Merlit's values as text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MetaValue {

@@ -180,7 +180,7 @@ fn key(folder: &Path) -> PathBuf {
 }
 
 /// A user-given path made absolute (not canonical: no `\\?\` prefix on Windows), so the paths
-/// returned and written into the `literarthur digitise` line work from any directory.
+/// returned and written into the `merlit digitise` line work from any directory.
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -940,8 +940,7 @@ mod tests {
         let e = h.export(None, None).unwrap();
         assert!(e.export.is_file() && e.overlay.is_file());
         assert!(
-            e.digitise_command
-                .starts_with("literarthur digitise '<paper>' "),
+            e.digitise_command.starts_with("merlit digitise '<paper>' "),
             "{}",
             e.digitise_command
         );

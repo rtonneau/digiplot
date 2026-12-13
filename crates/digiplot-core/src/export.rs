@@ -1,7 +1,7 @@
-//! Export: the WebPlotDigitizer (WPD) 4.x JSON that `literarthur digitise` imports, and the
-//! `literarthur digitise …` command line that imports it.
+//! Export: the WebPlotDigitizer (WPD) 4.x JSON that `merlit digitise` imports, and the
+//! `merlit digitise …` command line that imports it.
 //!
-//! The shape (see `docs/literarthur-interface.md`; LiterArthur reads only a non-empty `axesColl`,
+//! The shape (see `docs/merlit-interface.md`; Merlit reads only a non-empty `axesColl`,
 //! `datasetColl[].name` and `datasetColl[].data[].value`):
 //!
 //! ```text
@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Every number is rounded to 6 significant digits and written as a JSON float (ADR 0003): `10.0`,
-//! never `10`, because LiterArthur keeps a JSON integer an integer record. The text depends only on
+//! never `10`, because Merlit keeps a JSON integer an integer record. The text depends only on
 //! the Figure, so exporting twice, or after save and reopen, gives the same bytes.
 
 use std::collections::{BTreeMap, HashSet};
@@ -968,15 +968,15 @@ pub fn export_all(
     Ok(report)
 }
 
-/// The arguments of `literarthur digitise` for this Figure's Export at `export_path`, starting
-/// with `literarthur`, `digitise`: the paper (`<paper>` when unset), the file, then one option per
+/// The arguments of `merlit digitise` for this Figure's Export at `export_path`, starting
+/// with `merlit`, `digitise`: the paper (`<paper>` when unset), the file, then one option per
 /// metadata field that is set (`--page`, `--type`, `--x`, `--x-unit`, `--y-unit`, `--figure`,
 /// `--source`, `--note`, `--snap-x`…). A blank text field counts as unset. A value starting with
 /// `-` goes in one `--name=value` argument, so it is not read as an option.
 pub fn digitise_args(figure: &Figure, export_path: &Path) -> Vec<String> {
     let m = &figure.metadata;
     let mut args = vec![
-        "literarthur".to_string(),
+        "merlit".to_string(),
         "digitise".to_string(),
         text(&m.paper).unwrap_or("<paper>").to_string(),
         export_path.to_string_lossy().into_owned(),
@@ -1521,7 +1521,7 @@ mod tests {
         let path = Path::new("out/fig-35.json");
         assert_eq!(
             digitise_command(&p, path),
-            "literarthur digitise '<paper>' out/fig-35.json"
+            "merlit digitise '<paper>' out/fig-35.json"
         );
         let m = &mut p.metadata;
         m.paper = Some("Smith_2020".into());
@@ -1536,7 +1536,7 @@ mod tests {
         m.snap_x = vec![1.0, 0.5, -2.0];
         assert_eq!(
             digitise_command(&p, Path::new("D:\\a b\\fig-35.json")),
-            "literarthur digitise Smith_2020 'D:\\a b\\fig-35.json' --page 7 --type gvalue \
+            "merlit digitise Smith_2020 'D:\\a b\\fig-35.json' --page 7 --type gvalue \
              --x dose_rate --x-unit Gy/s --y-unit 'molecules/100 eV' --figure 'Fig. 35' \
              --source si --note \"read-off ±2 %, Smith's fit\" --snap-x 1 --snap-x 0.5 \
              --snap-x=-2"
@@ -1554,7 +1554,7 @@ mod tests {
         assert!(!args.contains(&"--x-unit".to_string()) && !args.contains(&"--note".into()));
         assert_eq!(
             args[..4],
-            ["literarthur", "digitise", "Smith_2020", "out/fig-35.json"]
+            ["merlit", "digitise", "Smith_2020", "out/fig-35.json"]
         );
     }
 

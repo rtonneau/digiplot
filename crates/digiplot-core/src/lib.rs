@@ -2,11 +2,11 @@
 //!
 //! The model: a [`Project`] holds the Shared metadata and one or more [`Figure`]s. A Figure holds
 //! a [`Calibration`] (pixel to data value, linear or log10 axes), named [`Dataset`]s of picked
-//! [`Point`]s (stored as pixels), an optional [`CropRegion`] and LiterArthur [`Metadata`]; the
+//! [`Point`]s (stored as pixels), an optional [`CropRegion`] and Merlit [`Metadata`]; the
 //! per-image work (Operations, Export, Overlay, Agent view) is on a Figure. [`History`] gives
 //! undo/redo over Project snapshots. [`export_wpd`] writes the Export, the WebPlotDigitizer JSON
-//! subset that LiterArthur imports (see `docs/literarthur-interface.md`), and [`digitise_command`]
-//! the `literarthur digitise` line.
+//! subset that Merlit imports (see `docs/merlit-interface.md`), and [`digitise_command`]
+//! the `merlit digitise` line.
 //!
 //! [`Operation`] is the vocabulary an agent changes a Figure with, applied to a [`History`] by
 //! [`apply`] (one undo step each); [`ProjectState`] summarises a Figure for it, and

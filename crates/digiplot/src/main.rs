@@ -5172,7 +5172,7 @@ fn connect(ui: &AppWindow, ctx: &Ctx) {
     });
     let c = ctx.clone();
     ui.on_command_copied(move || {
-        c.update(|_, app| app.info("The literarthur digitise command is in the clipboard."))
+        c.update(|_, app| app.info("The merlit digitise command is in the clipboard."))
     });
 
     let c = ctx.clone();

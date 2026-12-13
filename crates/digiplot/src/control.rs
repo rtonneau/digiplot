@@ -1622,7 +1622,7 @@ mod tests {
         match handled.reply {
             Reply::Exported(e) => {
                 assert!(e.export.is_absolute() && e.export.is_file() && e.overlay.is_file());
-                assert!(e.digitise_command.starts_with("literarthur digitise"));
+                assert!(e.digitise_command.starts_with("merlit digitise"));
             }
             other => panic!("{other:?}"),
         }

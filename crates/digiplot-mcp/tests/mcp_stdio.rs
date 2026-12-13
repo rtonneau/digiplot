@@ -244,7 +244,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
     assert!(
         init["instructions"]
             .as_str()
-            .is_some_and(|i| i.contains("detect_axes") && i.contains("literarthur digitise")),
+            .is_some_and(|i| i.contains("detect_axes") && i.contains("merlit digitise")),
         "instructions teach the workflow: {init}"
     );
     let listed = c.request("tools/list", json!({}));
@@ -668,7 +668,7 @@ fn digitises_a_synthetic_plot_over_stdio() {
     assert!(overlay.is_file());
     let line = exported["digitise_command"].as_str().unwrap();
     assert!(
-        line.starts_with("literarthur digitise Doe_2020 ")
+        line.starts_with("merlit digitise Doe_2020 ")
             && line.contains("--page 7")
             && line.contains("--type gvalue"),
         "{line}"

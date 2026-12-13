@@ -1,14 +1,14 @@
 //! The committed Export fixture `tests/fixtures/fig-1.json` and its import by the real
-//! `literarthur digitise`.
+//! `merlit digitise`.
 //!
 //! `fixture_is_current` checks the exporter still writes the fixture byte for byte (run with
 //! `DIGIPLOT_BLESS=1` to rewrite it after an intended format change, which is also a change on the
-//! LiterArthur side: see `docs/literarthur-interface.md`).
+//! Merlit side: see `docs/merlit-interface.md`).
 //!
-//! `literarthur_imports_the_fixture` (ignored: it needs the `literarthur` binary, from
-//! `$LITERARTHUR_BIN`, else `PATH`) builds a scratch base in a temp directory, imports the fixture
+//! `merlit_imports_the_fixture` (ignored: it needs the `merlit` binary, from
+//! `$MERLIT_BIN`, else `PATH`) builds a scratch base in a temp directory, imports the fixture
 //! with the arguments of `digitise_args`, checks the reported record count, that a second import
-//! adds nothing, and that `literarthur check --paper` reports no error for the paper (records kind
+//! adds nothing, and that `merlit check --paper` reports no error for the paper (records kind
 //! included: every record matches a point of the copied file).
 
 use std::fs;
@@ -100,14 +100,14 @@ fn fixture_is_current() {
     );
 }
 
-fn literarthur() -> PathBuf {
-    std::env::var_os("LITERARTHUR_BIN")
+fn merlit() -> PathBuf {
+    std::env::var_os("MERLIT_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("literarthur"))
+        .unwrap_or_else(|| PathBuf::from("merlit"))
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
-    let bin = literarthur();
+    let bin = merlit();
     let out = Command::new(&bin)
         .arg("--root")
         .arg(root)
@@ -116,18 +116,18 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .output()
         .unwrap_or_else(|e| {
             panic!(
-                "cannot run `{}` (set LITERARTHUR_BIN or put literarthur on PATH): {e}",
+                "cannot run `{}` (set MERLIT_BIN or put merlit on PATH): {e}",
                 bin.display()
             )
         });
-    println!("$ literarthur --root <tmp> {}", args.join(" "));
+    println!("$ merlit --root <tmp> {}", args.join(" "));
     print!("{}", String::from_utf8_lossy(&out.stdout));
     eprint!("{}", String::from_utf8_lossy(&out.stderr));
     out
 }
 
 /// A minimal base: `tags.toml` and one paper folder whose card, `.lite.md` (with the page marker
-/// the records need) and `assets/` satisfy `literarthur check --paper`.
+/// the records need) and `assets/` satisfy `merlit check --paper`.
 fn scratch_base(root: &Path) {
     fs::write(root.join("tags.toml"), "[tags]\ntest = \"A test tag\"\n").unwrap();
     let paper = root.join("papers").join(PAPER_FOLDER);
@@ -148,8 +148,8 @@ fn scratch_base(root: &Path) {
 }
 
 #[test]
-#[ignore = "needs the literarthur binary ($LITERARTHUR_BIN or PATH)"]
-fn literarthur_imports_the_fixture() {
+#[ignore = "needs the merlit binary ($MERLIT_BIN or PATH)"]
+fn merlit_imports_the_fixture() {
     let project = fixture_project();
     let expected = point_count(&project);
     let tmp = tempfile::tempdir().unwrap();
@@ -157,11 +157,11 @@ fn literarthur_imports_the_fixture() {
     scratch_base(root);
 
     let args = digitise_args(&project, &fixture_path());
-    assert_eq!(args[..3], ["literarthur", "digitise", PAPER_KEY]);
+    assert_eq!(args[..3], ["merlit", "digitise", PAPER_KEY]);
     let args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
 
     let out = run(root, &args);
-    assert!(out.status.success(), "literarthur digitise failed");
+    assert!(out.status.success(), "merlit digitise failed");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains(&format!("added {expected} record(s), skipped 0")),
@@ -189,7 +189,7 @@ fn literarthur_imports_the_fixture() {
 
     // A repeated import adds nothing.
     let out = run(root, &args);
-    assert!(out.status.success(), "second literarthur digitise failed");
+    assert!(out.status.success(), "second merlit digitise failed");
     assert!(
         String::from_utf8_lossy(&out.stdout)
             .contains(&format!("added 0 record(s), skipped {expected}"))
@@ -200,7 +200,7 @@ fn literarthur_imports_the_fixture() {
     assert_eq!(
         report["errors"],
         serde_json::json!([]),
-        "literarthur check --paper reports errors"
+        "merlit check --paper reports errors"
     );
     assert_eq!(report["papers"], 1);
     assert!(out.status.success());

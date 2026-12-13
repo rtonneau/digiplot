@@ -22,7 +22,7 @@ digiplot works on its own. It is also the digitisation tool of
 [Merlit](https://github.com/rtonneau/Merlit), the research knowledge base of scientific papers:
 its Dashboard opens a figure in digiplot and imports the saved points as records
 (`merlit figures import`). What the knowledge base expects is in
-[docs/literarthur-interface.md](docs/literarthur-interface.md).
+[docs/merlit-interface.md](docs/merlit-interface.md).
 
 ## Features
 
@@ -34,9 +34,9 @@ its Dashboard opens a figure in digiplot and imports the saved points as records
   live.
 - **Projects of several Figures**, in tabs, with drafts so a Figure is never lost. A Project is a
   plain folder (`<name>.digiplot/`) that holds a copy of the image and its JSON files.
-- **Export** the points as JSON (the WebPlotDigitizer JSON subset that LiterArthur imports) or
+- **Export** the points as JSON (the WebPlotDigitizer JSON subset that Merlit imports) or
   CSV, plus an **Overlay** PNG that draws the Points on the figure. The panel shows the
-  ready-to-paste `literarthur digitise` command.
+  ready-to-paste `merlit digitise` command.
 - **Undo and redo** for every change.
 - **AI-assisted digitising** through an [MCP server](#ai-assistants-mcp): an agent can drive a
   window or work on Project folders without one.
@@ -95,7 +95,7 @@ notices, in Teams), use `scripts/package-windows.ps1`: [docs/release.md](docs/re
   Point freely.
 - **Trace**: fill the active Dataset from its colour, as a line or as markers.
 - **Ctrl+Z** / **Ctrl+Y** (or Ctrl+Shift+Z): undo and redo. **Ctrl+S** saves.
-- **Metadata**: the fields `literarthur digitise` asks for. **Copy command** puts the command in
+- **Metadata**: the fields `merlit digitise` asks for. **Copy command** puts the command in
   the clipboard.
 - **Export JSON** / **Export Overlay** write `<figure>.json` and `<figure>.overlay.png` into the
   Project folder.

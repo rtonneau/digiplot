@@ -478,7 +478,7 @@ impl Project {
 }
 
 /// A one-Figure shorthand: a Project reads and writes as its first Figure, so code written for
-/// one image per Project (and `tests/literarthur_import.rs`, which stays as it was) works on a
+/// one image per Project (and `tests/merlit_import.rs`, which stays as it was) works on a
 /// Project of one Figure as before. Code that can meet several Figures names the one it means
 /// with [`Project::figure`] or an index into `figures`.
 ///

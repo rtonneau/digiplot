@@ -1,5 +1,5 @@
 //! Per-user settings, kept in `settings.json` in the config directory (on Windows
-//! `%LOCALAPPDATA%\digiplot`). Not part of any Project and not LiterArthur-facing.
+//! `%LOCALAPPDATA%\digiplot`). Not part of any Project and not Merlit-facing.
 
 use std::path::{Component, Path, PathBuf};
 

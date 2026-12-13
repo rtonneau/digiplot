@@ -1,7 +1,7 @@
 # digiplot-mcp
 
 An MCP server that lets an AI agent digitise a plot with digiplot: view the image, find the axes,
-calibrate, trace the curves, and write the Export that LiterArthur imports. The tools are the
+calibrate, trace the curves, and write the Export that Merlit imports. The tools are the
 same in both modes; each one is an Operation or a query on the current Project. Design:
 `.work/adr/0005-mcp-server-headless-and-live.md`.
 
@@ -131,7 +131,7 @@ For Live mode use `"args": ["--connect", "7994"]`; for a given folder,
 | `undo` | Undo the last change. |
 | `redo` | Redo the last undone change. |
 | `save` | Write the Project files, `project.json` and each `figure.json` (refused if one changed on disk). |
-| `export` | Write the Export and the Overlay of one Figure into its folder; return the `literarthur digitise` line and notes on missing metadata. |
+| `export` | Write the Export and the Overlay of one Figure into its folder; return the `merlit digitise` line and notes on missing metadata. |
 | `export_csv` | Write one Figure's points as `<export name>.csv` in its folder, in `layout` `long` (the default: `dataset,x,y`) or `wpd` (names row, `X,Y` row, datasets side by side); return the path and the text. |
 | `export_all` | Write `<name>.json`, `<name>.csv` (in `layout`) and `<name>.overlay.png` of every calibrated Figure with points into `folder`; `skipped` lists the Figures left out with the reason. An error when nothing could be exported. |
 
@@ -303,9 +303,9 @@ loads with none. The Export is unchanged.
 9. `set_metadata`.
 10. `export`, then for the whole Project `export_csv` or `export_all` if a CSV is wanted.
 
-## LiterArthur rules
+## Merlit rules
 
-- digiplot never runs `literarthur`. The agent runs the returned `literarthur digitise ...` line
+- digiplot never runs `merlit`. The agent runs the returned `merlit digitise ...` line
   itself.
-- A human compares the Overlay with the figure on the PDF page before LiterArthur's `verified` is
+- A human compares the Overlay with the figure on the PDF page before Merlit's `verified` is
   set. The agent never sets it.

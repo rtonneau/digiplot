@@ -1,8 +1,8 @@
 # digiplot
 
 Rust figure digitiser: calibrate a plot's axes on an image, pick curve points, export them.
-Standalone first; later the digitisation tool of LiterArthur
-(`${DEV_DIR}/AICODE/LiterArthur`).
+Standalone, and the digitisation tool of Merlit
+(`${DEV_DIR}/LITERATURE/Merlit`).
 
 ## Layout
 
@@ -18,7 +18,7 @@ Standalone first; later the digitisation tool of LiterArthur
   binding in `web/pkg`. `npm run build` -> `web/dist/`, `npm test` (Vitest, jsdom), `npx playwright
   test` (Chromium, Firefox, WebKit; against the dev server, where `window.__digiplot` is the test
   hook, absent from production builds).
-- `docs/literarthur-interface.md`: what LiterArthur needs from digiplot. Read it before any
+- `docs/merlit-interface.md`: what Merlit needs from digiplot. Read it before any
   change to the export format, calibration or point model.
 - `scripts/package-windows.ps1`, `packaging/` (START-HERE.txt, release notes per version),
   `about.toml` and `about.hbs` (licence notices): the Windows Package colleagues get from Teams.
@@ -27,11 +27,11 @@ Standalone first; later the digitisation tool of LiterArthur
 
 ## Rules
 
-- Keep every LiterArthur-facing behaviour in `digiplot-core`, so the base can later link it or
+- Keep every Merlit-facing behaviour in `digiplot-core`, so the base can later link it or
   call the binary without the UI.
-- The export must stay readable by LiterArthur's importer as it is today (the WebPlotDigitizer
+- The export must stay readable by Merlit's importer as it is today (the WebPlotDigitizer
   JSON subset of the interface doc). A format change there is a change in both repositories.
-- Never write into a LiterArthur repository from here, except through its own `literarthur`
+- Never write into a Merlit Data root or repository from here, except through its own `merlit`
   command. Its rules (`AGENTS.md` there) decide what may be written.
 - Before claiming work is done: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`.
