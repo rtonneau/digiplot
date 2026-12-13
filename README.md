@@ -19,8 +19,9 @@ check against the original.
 **Try it now in your browser, nothing to install: <https://digiplot-seven.vercel.app/>**
 
 digiplot works on its own. It is also the digitisation tool of
-[LiterArthur](../../AICODE/LiterArthur), the research knowledge base, whose `literarthur digitise`
-command imports digitised curves as records. What LiterArthur expects is in
+[Merlit](https://github.com/rtonneau/Merlit), the research knowledge base of scientific papers:
+its Dashboard opens a figure in digiplot and imports the saved points as records
+(`merlit figures import`). What the knowledge base expects is in
 [docs/literarthur-interface.md](docs/literarthur-interface.md).
 
 ## Features
