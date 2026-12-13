@@ -1,0 +1,52 @@
+{
+  "session_id": "2026-12-13__readme-web-demo-link",
+  "feature_name": "readme-web-demo-link",
+  "scratch_dir": ".scratch/tests/2026-12-13__readme-web-demo-link",
+  "created_at": "2026-12-13T14:01:45.695Z",
+  "template_version": 2,
+  "history": [
+    {
+      "at": "2026-12-13T14:01:45.695Z",
+      "event": "session_started",
+      "phase": "grill",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-13T14:04:59.853Z",
+      "event": "grill_written",
+      "phase": "plan-not-started",
+      "files": [
+        "01-grill/resume.md"
+      ]
+    },
+    {
+      "at": "2026-12-13T14:05:05.088Z",
+      "event": "changelog_written",
+      "phase": "plan-not-started",
+      "detail": {
+        "bump": "patch"
+      }
+    },
+    {
+      "at": "2026-12-13T14:05:08.904Z",
+      "event": "session_finished",
+      "phase": "finished",
+      "files": [
+        "INDEX.md"
+      ]
+    }
+  ],
+  "start_commit": "c09ca152928d4e85cc38ef318085973e9e439716",
+  "current_phase": "finished",
+  "changelog": {
+    "bump": "patch",
+    "floor": "patch",
+    "reason": null,
+    "bullets": 1,
+    "path": ".work/changelog/2026-12-13__readme-web-demo-link.md",
+    "written_at": "2026-12-13T14:05:05.085Z"
+  },
+  "finished_at": "2026-12-13T14:05:08.904Z"
+}
