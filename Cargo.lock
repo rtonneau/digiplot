@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "digiplot"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "digiplot-core",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "digiplot-core"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "digiplot-mcp"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "digiplot-core",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "digiplot-wasm"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "digiplot-core",
  "serde",
