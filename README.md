@@ -6,6 +6,7 @@
   <a href="#licence"><img alt="Licence: MIT OR Apache-2.0" src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-56D9CF?labelColor=10242E"></a>
   <img alt="Rust edition 2024" src="https://img.shields.io/badge/rust-edition%202024-FFB47B?labelColor=10242E">
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-79949D?labelColor=10242E">
+  <a href="https://digiplot-seven.vercel.app/"><img alt="Try it in your browser" src="https://img.shields.io/badge/try%20it-in%20your%20browser-56D9CF?labelColor=10242E"></a>
   <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-9CB3BC?labelColor=10242E">
 </p>
 
@@ -14,6 +15,8 @@
 **Turn a figure from a paper into data.** Load the image of a plot, calibrate its axes, pick or
 auto-trace the points of each curve, and export them as JSON, CSV and an overlay image you can
 check against the original.
+
+**Try it now in your browser, nothing to install: <https://digiplot-seven.vercel.app/>**
 
 digiplot works on its own. It is also the digitisation tool of
 [LiterArthur](../../AICODE/LiterArthur), the research knowledge base, whose `literarthur digitise`
